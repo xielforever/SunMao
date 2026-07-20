@@ -3,7 +3,7 @@
 # Stage 2: 最小运行时镜像
 
 # === Build Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.88-slim AS builder
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.96-slim AS builder
 
 # 使用华为云镜像源加速 apt
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \

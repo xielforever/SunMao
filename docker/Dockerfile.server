@@ -15,16 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # 配置 Cargo 使用中科大镜像源加速 crates.io
-RUN mkdir -p /usr/local/cargo && cat > /usr/local/cargo/config.toml << 'EOF'
-[source.crates-io]
-replace-with = 'ustc'
-
-[source.ustc]
-registry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"
-
-[net]
-git-fetch-with-cli = true
-EOF
+RUN mkdir -p /usr/local/cargo && \
+    printf '[source.crates-io]\nreplace-with = "ustc"\n\n[source.ustc]\nregistry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"\n\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml
 
 WORKDIR /app
 

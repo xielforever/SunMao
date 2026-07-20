@@ -8,13 +8,13 @@ FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/node:22-alpine AS builder
 WORKDIR /app
 
 # 先复制依赖文件利用层缓存
-COPY package.json pnpm-lock.yaml ./
+COPY package.json package-lock.json ./
 
-RUN corepack enable && pnpm install --frozen-lockfile
+RUN npm ci --no-audit --no-fund
 
 # 复制源码并构建
 COPY . .
-RUN pnpm build
+RUN npm run build
 
 # === Runtime Stage ===
 FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine

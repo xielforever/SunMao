@@ -5,6 +5,10 @@
 # === Build Stage ===
 FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.85-slim AS builder
 
+# 使用华为云镜像源加速 apt
+RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list 2>/dev/null || true
+
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
     libssl-dev \
@@ -40,6 +44,10 @@ RUN touch crates/sunmao-shared/src/lib.rs \
 
 # === Runtime Stage ===
 FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:bookworm-slim
+
+# 使用华为云镜像源加速 apt
+RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list 2>/dev/null || true
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

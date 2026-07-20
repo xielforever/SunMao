@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Descriptions, Space, message, Card, Steps, Popconfirm } from 'antd';
+import { Button, Descriptions, Space, message, Card, Steps, Popconfirm, Tabs } from 'antd';
 import { ArrowLeftOutlined, StopOutlined } from '@ant-design/icons';
 import { getBuild, cancelBuild, getBuildLogsUrl } from '../api/builds';
 import { useSSE } from '../hooks/useSSE';
@@ -26,6 +26,7 @@ const BuildDetail: React.FC = () => {
 
   const isRunning = build?.status === 'running' || build?.status === 'pending';
   const { lines } = useSSE(isRunning ? getBuildLogsUrl(buildId!) : null);
+  const [activeStep, setActiveStep] = useState<string>('all');
 
   const cancelMut = useMutation({
     mutationFn: () => cancelBuild(buildId!),
@@ -94,7 +95,21 @@ const BuildDetail: React.FC = () => {
       )}
 
       <Card title="构建日志" size="small">
-        <LogViewer lines={lines} />
+        {build?.steps && build.steps.length > 0 && (
+          <Tabs
+            activeKey={activeStep}
+            onChange={setActiveStep}
+            size="small"
+            style={{ marginBottom: 8 }}
+            items={[
+              { key: 'all', label: '全部' },
+              ...build.steps.map((s) => ({ key: s.step_name, label: s.step_name })),
+            ]}
+          />
+        )}
+        <LogViewer
+          lines={activeStep === 'all' ? lines : lines.filter((l) => l.data.step_name === activeStep)}
+        />
       </Card>
     </div>
   );

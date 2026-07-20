@@ -7,11 +7,21 @@ use crate::event::{EventBus, PipelineEvent};
 use crate::log_capture::LogCapture;
 use crate::steps;
 use sqlx::PgPool;
+use std::collections::HashMap;
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::BuildStatus;
 use sunmao_shared::pipeline::{PipelineDef, StepDef};
 use tracing::{error, info};
 use uuid::Uuid;
+
+/// 替换字符串中的环境变量 ${VAR}
+fn substitute_env(s: &str, env: &HashMap<String, String>) -> String {
+    let mut result = s.to_string();
+    for (key, value) in env {
+        result = result.replace(&format!("${{{}}}", key), value);
+    }
+    result
+}
 
 /// Pipeline 执行器
 pub struct PipelineRunner {
@@ -75,7 +85,8 @@ impl PipelineRunner {
             let mut log_capture = LogCapture::new(build_id, step_name.clone(), self.event_bus.clone());
 
             // 执行步骤
-            let result = self.execute_step(build_id, step, &mut log_capture).await;
+            let env = pipeline_def.env.clone().unwrap_or_default();
+            let result = self.execute_step(build_id, step, &env, &mut log_capture).await;
 
             // 刷出剩余日志
             log_capture.flush();
@@ -120,6 +131,7 @@ impl PipelineRunner {
         &self,
         build_id: Uuid,
         step: &StepDef,
+        env: &HashMap<String, String>,
         log: &mut LogCapture,
     ) -> anyhow::Result<()> {
         match step {
@@ -127,10 +139,32 @@ impl PipelineRunner {
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                 steps::git_clone::execute(url, branch.as_deref(), &work_dir, log).await
             }
-            StepDef::KanikoBuild { name: _, dockerfile, context, destination, resources, timeout_secs, .. } => {
+            StepDef::KanikoBuild { name: _, dockerfile, context, destination, credential, resources, timeout_secs, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Kubernetes client not available for Kaniko build")
                 })?;
+
+                // Substitute environment variables
+                let dockerfile = substitute_env(dockerfile, env);
+                let context = substitute_env(context, env);
+                let destination = substitute_env(destination, env);
+                let credential = substitute_env(credential, env);
+
+                // Look up credential and create K8s secret
+                let swr_secret = match self.lookup_and_create_swr_secret(kube, &credential).await {
+                    Ok(secret_name) => Some(secret_name),
+                    Err(e) => {
+                        tracing::warn!("Failed to create SWR secret: {}, proceeding without auth", e);
+                        None
+                    }
+                };
+
+                // Extract git repo from context if it's a git URL
+                let git_repo = if context.starts_with("git://") || context.starts_with("https://") && context.ends_with(".git") {
+                    Some(context.clone())
+                } else {
+                    None
+                };
 
                 let params = steps::kaniko_build::KanikoBuildParams {
                     build_id,
@@ -143,7 +177,9 @@ impl PipelineRunner {
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "4Gi".to_string()),
                     timeout_secs: timeout_secs.unwrap_or(600),
                     branch: String::from("master"),
-                    swr_secret_name: Some("swr-auth".to_string()),
+                    swr_secret_name: swr_secret,
+                    git_repo,
+                    git_image: Some(self.executor_config.git_image.clone()),
                 };
 
                 steps::kaniko_build::execute(kube, &params, log).await
@@ -153,17 +189,30 @@ impl PipelineRunner {
                     anyhow::anyhow!("Kubernetes client not available for deploy")
                 })?;
 
-                steps::deploy::execute(kube, namespace, deployment, image_overrides, log).await
+                let namespace = substitute_env(namespace, env);
+                let deployment = substitute_env(deployment, env);
+                let image_overrides: Vec<_> = image_overrides.iter().map(|io| {
+                    sunmao_shared::pipeline::ImageOverride {
+                        container: io.container.clone(),
+                        image: substitute_env(&io.image, env),
+                    }
+                }).collect();
+
+                steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, log).await
             }
             StepDef::HealthCheck { name: _, namespace, deployment, http_url, timeout_secs, poll_interval_secs } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Kubernetes client not available for health check")
                 })?;
 
+                let namespace = substitute_env(namespace, env);
+                let deployment = substitute_env(deployment, env);
+                let http_url = http_url.as_ref().map(|u| substitute_env(u, env));
+
                 steps::health_check::execute(
                     kube,
-                    namespace,
-                    deployment,
+                    &namespace,
+                    &deployment,
                     http_url.as_deref(),
                     timeout_secs.unwrap_or(120),
                     poll_interval_secs.unwrap_or(5),
@@ -216,5 +265,37 @@ impl PipelineRunner {
             .await?;
 
         Ok(())
+    }
+
+    /// 从 DB 查找凭证并在 K8s 中创建 docker-registry Secret
+    async fn lookup_and_create_swr_secret(
+        &self,
+        kube: &KubeClient,
+        cred_name: &str,
+    ) -> anyhow::Result<String> {
+        let row: (serde_json::Value,) = sqlx::query_as(
+            "SELECT data FROM credentials WHERE name = $1"
+        )
+        .bind(cred_name)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| anyhow::anyhow!("Credential '{}' not found: {}", cred_name, e))?;
+
+        let data = &row.0;
+        let registry = data["registry"].as_str().unwrap_or("swr.cn-east-2.myhuaweicloud.com");
+        let username = data["username"].as_str().ok_or_else(|| anyhow::anyhow!("Missing username in credential"))?;
+        let password = data["password"].as_str().ok_or_else(|| anyhow::anyhow!("Missing password in credential"))?;
+
+        let docker_config = steps::kaniko_build::generate_swr_docker_config(registry, username, password);
+        let secret_name = format!("swr-{}", cred_name.replace('_', "-"));
+
+        kube.create_docker_registry_secret(
+            &self.executor_config.build_namespace,
+            &secret_name,
+            &docker_config,
+        ).await?;
+
+        info!(cred_name, secret_name, "SWR secret created/updated in K8s");
+        Ok(secret_name)
     }
 }

@@ -32,6 +32,10 @@ pub struct KanikoBuildParams {
     pub branch: String,
     /// SWR 认证 Secret 名称
     pub swr_secret_name: Option<String>,
+    /// Git 仓库 URL（用于 initContainer clone）
+    pub git_repo: Option<String>,
+    /// Git 镜像（用于 initContainer）
+    pub git_image: Option<String>,
 }
 
 /// 执行 Kaniko 构建
@@ -50,27 +54,28 @@ pub async fn execute(
 
     log.append(&format!("[kaniko] Creating build pod: {}\n", pod_name));
     log.append(&format!("[kaniko] Destination: {}\n", params.destination));
-    log.append(&format!("[kaniko] Context: {}\n", params.context));
     log.append(&format!("[kaniko] Dockerfile: {}\n", params.dockerfile));
 
+    // Determine context: use dir:///workspace if git_repo is specified
+    let context = if params.git_repo.is_some() {
+        log.append(&format!("[kaniko] Git repo: {}\n", params.git_repo.as_ref().unwrap()));
+        "dir:///workspace".to_string()
+    } else {
+        log.append(&format!("[kaniko] Context: {}\n", params.context));
+        params.context.clone()
+    };
+
     // 构建 Kaniko 参数
-    let mut args = vec![
+    let args = vec![
         format!("--dockerfile={}", params.dockerfile),
         format!("--destination={}", params.destination),
-        format!("--context={}", params.context),
+        format!("--context={}", context),
         "--cache=true".to_string(),
         format!("--cache-repo={}/cache", 
             params.destination.rsplit_once('/').map(|(r, _)| r).unwrap_or(&params.destination)
         ),
         "--verbosity=info".to_string(),
     ];
-
-    // 如果使用 SWR secret，挂载 docker config
-    if let Some(_secret_name) = &params.swr_secret_name {
-        // Kaniko 默认从 /kaniko/.docker/config.json 读取认证
-        // 通过 env 指定 DOCKER_CONFIG 路径
-        args.push(format!("--docker-config=/kaniko/.docker"));
-    }
 
     // 创建 Pod
     let pod = build_kaniko_pod(
@@ -80,6 +85,10 @@ pub async fn execute(
         args,
         &params.cpu,
         &params.memory,
+        params.swr_secret_name.as_deref(),
+        params.git_repo.as_deref(),
+        Some(&params.branch),
+        params.git_image.as_deref(),
         params.swr_secret_name.as_deref(),
     );
 

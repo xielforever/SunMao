@@ -3,7 +3,7 @@
 # Stage 2: 最小运行时镜像
 
 # === Build Stage ===
-FROM rust:1.85-slim AS builder
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.85-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config \
@@ -39,7 +39,7 @@ RUN touch crates/sunmao-shared/src/lib.rs \
     && cargo build --release --package sunmao-server
 
 # === Runtime Stage ===
-FROM debian:bookworm-slim
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

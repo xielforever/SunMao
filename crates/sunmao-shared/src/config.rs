@@ -112,6 +112,10 @@ pub struct ExecutorConfig {
     #[serde(default = "default_kaniko_image")]
     pub kaniko_image: String,
 
+    /// Git 镜像地址（用于 initContainer clone）
+    #[serde(default = "default_git_image")]
+    pub git_image: String,
+
     /// 构建命名空间
     #[serde(default = "default_build_namespace")]
     pub build_namespace: String,
@@ -126,6 +130,7 @@ impl Default for ExecutorConfig {
         Self {
             work_dir: default_work_dir(),
             kaniko_image: default_kaniko_image(),
+            git_image: default_git_image(),
             build_namespace: default_build_namespace(),
             max_concurrent: default_max_concurrent(),
         }
@@ -138,6 +143,10 @@ fn default_work_dir() -> String {
 
 fn default_kaniko_image() -> String {
     "gcr.io/kaniko-project/executor:v1.23.2".to_string()
+}
+
+fn default_git_image() -> String {
+    "alpine/git:latest".to_string()
 }
 
 fn default_build_namespace() -> String {

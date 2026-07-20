@@ -3,6 +3,7 @@ import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button, Input, Space, message, Card } from 'antd';
 import { SaveOutlined, ArrowLeftOutlined } from '@ant-design/icons';
+import * as yaml from 'js-yaml';
 import { getPipeline, createPipeline, updatePipeline } from '../api/pipelines';
 import YamlEditor from '../components/YamlEditor';
 
@@ -30,7 +31,7 @@ const PipelineEditor: React.FC = () => {
   const isNew = !pipelineId || pipelineId === 'new';
 
   const [name, setName] = useState('');
-  const [yaml, setYaml] = useState(DEFAULT_YAML);
+  const [yamlContent, setYamlContent] = useState(DEFAULT_YAML);
 
   const { data: pipeline } = useQuery({
     queryKey: ['pipeline', pipelineId],
@@ -41,23 +42,22 @@ const PipelineEditor: React.FC = () => {
   useEffect(() => {
     if (pipeline) {
       setName(pipeline.name);
-      // Convert definition JSON back to YAML-like display
-      setYaml(JSON.stringify(pipeline.definition, null, 2));
+      setYamlContent(yaml.dump(pipeline.definition, { lineWidth: 120, noRefs: true }));
     }
   }, [pipeline]);
 
   const saveMut = useMutation({
     mutationFn: async () => {
-      let definition: unknown;
+      // Validate YAML syntax before sending
       try {
-        definition = JSON.parse(yaml);
-      } catch {
-        throw new Error('定义格式错误：请输入有效的 JSON（后续支持 YAML）');
+        yaml.load(yamlContent);
+      } catch (e: unknown) {
+        throw new Error(`YAML 解析错误: ${(e as Error).message}`);
       }
       if (isNew) {
-        return createPipeline(projectId!, { name, definition });
+        return createPipeline(projectId!, { name, definition_yaml: yamlContent });
       }
-      return updatePipeline(pipelineId!, { name, definition });
+      return updatePipeline(pipelineId!, { name, definition_yaml: yamlContent });
     },
     onSuccess: () => {
       message.success('保存成功');
@@ -100,8 +100,8 @@ const PipelineEditor: React.FC = () => {
         </Space>
       </Card>
 
-      <Card title="Pipeline 定义 (JSON)" size="small">
-        <YamlEditor value={yaml} onChange={setYaml} height={500} />
+      <Card title="Pipeline 定义 (YAML)" size="small">
+        <YamlEditor value={yamlContent} onChange={setYamlContent} height={500} />
       </Card>
     </div>
   );

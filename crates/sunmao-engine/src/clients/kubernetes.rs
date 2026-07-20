@@ -5,7 +5,7 @@
 use k8s_openapi::api::core::v1::{Pod, PodSpec, Container, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, DeleteParams, LogParams, PostParams, WatchEvent, WatchParams};
+use kube::api::{Api, DeleteParams, LogParams, PostParams};
 use kube::Client;
 use std::collections::BTreeMap;
 use tracing::{debug, info};
@@ -58,7 +58,7 @@ impl KubeClient {
 
     /// 等待 Pod 完成（Succeeded 或 Failed）
     ///
-    /// 返回 Pod 最终状态。超时返回错误。
+    /// 使用轮询方式检查 Pod 状态，避免 WatchParams timeout 限制。
     pub async fn wait_pod_completion(
         &self,
         namespace: &str,
@@ -66,26 +66,16 @@ impl KubeClient {
         timeout_secs: u64,
     ) -> anyhow::Result<PodPhase> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
-
-        let wp = WatchParams::default()
-            .fields(&format!("metadata.name={}", name))
-            .timeout(timeout_secs as u32);
-
-        let mut stream = pods.watch(&wp, "0").await?.boxed();
-
-        use futures_util::StreamExt;
         let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(timeout_secs);
+        let poll_interval = tokio::time::Duration::from_secs(3);
 
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            if tokio::time::Instant::now() > deadline {
                 return Err(anyhow::anyhow!("Timeout waiting for pod {}/{} to complete", namespace, name));
             }
 
-            let event = tokio::time::timeout(remaining, stream.next()).await;
-
-            match event {
-                Ok(Some(Ok(WatchEvent::Modified(pod)))) | Ok(Some(Ok(WatchEvent::Added(pod)))) => {
+            match pods.get(name).await {
+                Ok(pod) => {
                     if let Some(status) = &pod.status {
                         if let Some(phase) = &status.phase {
                             match phase.as_str() {
@@ -102,37 +92,15 @@ impl KubeClient {
                         }
                     }
                 }
-                Ok(Some(Ok(WatchEvent::Deleted(_)))) => {
-                    return Err(anyhow::anyhow!("Pod {}/{} was deleted unexpectedly", namespace, name));
+                Err(kube::Error::Api(e)) if e.code == 404 => {
+                    return Err(anyhow::anyhow!("Pod {}/{} not found (may have been deleted)", namespace, name));
                 }
-                Ok(Some(Ok(WatchEvent::Error(e)))) => {
-                    return Err(anyhow::anyhow!("Watch error for pod {}/{}: {:?}", namespace, name, e));
-                }
-                Ok(Some(Ok(WatchEvent::Bookmark(_)))) => {
-                    // Bookmark events are just for bookkeeping, ignore
-                }
-                Ok(Some(Err(e))) => {
-                    return Err(anyhow::anyhow!("Watch stream error: {}", e));
-                }
-                Ok(None) => {
-                    // stream ended, check pod status directly
-                    break;
-                }
-                Err(_) => {
-                    return Err(anyhow::anyhow!("Timeout waiting for pod {}/{} to complete", namespace, name));
+                Err(e) => {
+                    debug!(namespace, name, error = %e, "Transient error polling pod");
                 }
             }
-        }
 
-        // Fallback: get pod status directly
-        let pod = pods.get(name).await?;
-        match pod.status.and_then(|s| s.phase) {
-            Some(phase) if phase == "Succeeded" => Ok(PodPhase::Succeeded),
-            Some(phase) if phase == "Failed" => Ok(PodPhase::Failed {
-                reason: String::new(),
-                message: String::new(),
-            }),
-            _ => Err(anyhow::anyhow!("Pod {}/{} did not complete in time", namespace, name)),
+            tokio::time::sleep(poll_interval).await;
         }
     }
 
@@ -272,7 +240,7 @@ pub enum PodPhase {
     Failed { reason: String, message: String },
 }
 
-/// 构建 Kaniko Pod 定义
+/// 构建 Kaniko Pod 定义（带 git clone initContainer）
 pub fn build_kaniko_pod(
     name: &str,
     namespace: &str,
@@ -281,6 +249,10 @@ pub fn build_kaniko_pod(
     cpu: &str,
     memory: &str,
     image_pull_secret: Option<&str>,
+    git_repo: Option<&str>,
+    git_branch: Option<&str>,
+    git_image: Option<&str>,
+    docker_config_secret: Option<&str>,
 ) -> Pod {
     let mut resources_map = BTreeMap::new();
     resources_map.insert("cpu".to_string(), Quantity(cpu.to_string()));
@@ -289,6 +261,70 @@ pub fn build_kaniko_pod(
     let mut limits = BTreeMap::new();
     limits.insert("cpu".to_string(), Quantity(cpu.to_string()));
     limits.insert("memory".to_string(), Quantity(memory.to_string()));
+
+    // Volume mounts for kaniko container
+    let mut volume_mounts = vec![];
+    let mut volumes = vec![];
+
+    // If git repo is specified, add initContainer and workspace volume
+    let init_containers = if let (Some(repo), Some(git_img)) = (git_repo, git_image) {
+        let branch = git_branch.unwrap_or("master");
+        volume_mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+            name: "workspace".to_string(),
+            mount_path: "/workspace".to_string(),
+            ..Default::default()
+        });
+        volumes.push(k8s_openapi::api::core::v1::Volume {
+            name: "workspace".to_string(),
+            empty_dir: Some(k8s_openapi::api::core::v1::EmptyDirVolumeSource::default()),
+            ..Default::default()
+        });
+
+        Some(vec![k8s_openapi::api::core::v1::Container {
+            name: "git-clone".to_string(),
+            image: Some(git_img.to_string()),
+            command: Some(vec!["git".to_string()]),
+            args: Some(vec![
+                "clone".to_string(),
+                "--depth".to_string(),
+                "1".to_string(),
+                "--branch".to_string(),
+                branch.to_string(),
+                repo.to_string(),
+                "/workspace".to_string(),
+            ]),
+            volume_mounts: Some(vec![k8s_openapi::api::core::v1::VolumeMount {
+                name: "workspace".to_string(),
+                mount_path: "/workspace".to_string(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        }])
+    } else {
+        None
+    };
+
+    // Add docker config volume if secret is specified
+    if let Some(secret_name) = docker_config_secret {
+        volume_mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+            name: "docker-config".to_string(),
+            mount_path: "/kaniko/.docker".to_string(),
+            ..Default::default()
+        });
+        volumes.push(k8s_openapi::api::core::v1::Volume {
+            name: "docker-config".to_string(),
+            secret: Some(k8s_openapi::api::core::v1::SecretVolumeSource {
+                secret_name: Some(secret_name.to_string()),
+                items: Some(vec![k8s_openapi::api::core::v1::KeyToPath {
+                    key: ".dockerconfigjson".to_string(),
+                    path: "config.json".to_string(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
 
     let container = Container {
         name: "kaniko".to_string(),
@@ -299,6 +335,7 @@ pub fn build_kaniko_pod(
             requests: Some(resources_map),
             ..Default::default()
         }),
+        volume_mounts: if volume_mounts.is_empty() { None } else { Some(volume_mounts) },
         ..Default::default()
     };
 
@@ -321,7 +358,9 @@ pub fn build_kaniko_pod(
         spec: Some(PodSpec {
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
+            init_containers,
             image_pull_secrets,
+            volumes: if volumes.is_empty() { None } else { Some(volumes) },
             ..Default::default()
         }),
         ..Default::default()

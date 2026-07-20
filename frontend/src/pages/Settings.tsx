@@ -8,7 +8,7 @@ import dayjs from 'dayjs';
 
 async function getCredentials(): Promise<Credential[]> {
   const { data } = await client.get('/credentials');
-  return data;
+  return data.items ?? data;
 }
 
 async function createCredential(payload: {

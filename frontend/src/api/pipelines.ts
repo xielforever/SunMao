@@ -3,7 +3,7 @@ import type { Pipeline } from '../types';
 
 export async function getPipelines(projectId: string): Promise<Pipeline[]> {
   const { data } = await client.get(`/projects/${projectId}/pipelines`);
-  return data;
+  return data.items ?? data;
 }
 
 export async function getPipeline(id: string): Promise<Pipeline> {
@@ -13,7 +13,7 @@ export async function getPipeline(id: string): Promise<Pipeline> {
 
 export async function createPipeline(
   projectId: string,
-  payload: { name: string; definition: unknown }
+  payload: { name: string; definition_yaml: string }
 ): Promise<Pipeline> {
   const { data } = await client.post(`/projects/${projectId}/pipelines`, payload);
   return data;
@@ -21,7 +21,7 @@ export async function createPipeline(
 
 export async function updatePipeline(
   id: string,
-  payload: { name?: string; definition?: unknown }
+  payload: { name?: string; definition_yaml?: string }
 ): Promise<Pipeline> {
   const { data } = await client.put(`/pipelines/${id}`, payload);
   return data;

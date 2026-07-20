@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ConfigProvider } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import AppLayout from './components/Layout';
+import ErrorBoundary from './components/ErrorBoundary';
 import ProjectList from './pages/ProjectList';
 import PipelineDetail from './pages/PipelineDetail';
 import PipelineEditor from './pages/PipelineEditor';
@@ -24,7 +25,8 @@ const App: React.FC = () => {
   return (
     <QueryClientProvider client={queryClient}>
       <ConfigProvider locale={zhCN}>
-        <BrowserRouter>
+        <ErrorBoundary>
+          <BrowserRouter>
           <Routes>
             <Route element={<AppLayout />}>
               <Route path="/" element={<ProjectList />} />
@@ -36,7 +38,8 @@ const App: React.FC = () => {
               <Route path="/settings" element={<Settings />} />
             </Route>
           </Routes>
-        </BrowserRouter>
+          </BrowserRouter>
+        </ErrorBoundary>
       </ConfigProvider>
     </QueryClientProvider>
   );

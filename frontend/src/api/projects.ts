@@ -3,7 +3,7 @@ import type { Project } from '../types';
 
 export async function getProjects(): Promise<Project[]> {
   const { data } = await client.get('/projects');
-  return data;
+  return data.items ?? data;
 }
 
 export async function getProject(id: string): Promise<Project> {

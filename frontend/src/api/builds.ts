@@ -3,7 +3,7 @@ import type { Build, BuildStep } from '../types';
 
 export async function getBuilds(pipelineId: string): Promise<Build[]> {
   const { data } = await client.get(`/pipelines/${pipelineId}/builds`);
-  return data;
+  return data.items ?? data;
 }
 
 export async function getBuild(id: string): Promise<Build & { steps: BuildStep[] }> {

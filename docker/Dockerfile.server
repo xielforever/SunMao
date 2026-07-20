@@ -1,0 +1,62 @@
+# SunMao Server - 多阶段构建
+# Stage 1: Rust 编译
+# Stage 2: 最小运行时镜像
+
+# === Build Stage ===
+FROM rust:1.85-slim AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 先复制 Cargo 文件利用 Docker 层缓存
+COPY Cargo.toml Cargo.lock ./
+COPY crates/sunmao-shared/Cargo.toml crates/sunmao-shared/
+COPY crates/sunmao-engine/Cargo.toml crates/sunmao-engine/
+COPY crates/sunmao-server/Cargo.toml crates/sunmao-server/
+
+# 创建空 src 用于预编译依赖
+RUN mkdir -p crates/sunmao-shared/src \
+    && echo "pub fn placeholder() {}" > crates/sunmao-shared/src/lib.rs \
+    && mkdir -p crates/sunmao-engine/src \
+    && echo "pub fn placeholder() {}" > crates/sunmao-engine/src/lib.rs \
+    && mkdir -p crates/sunmao-server/src \
+    && echo "fn main() {}" > crates/sunmao-server/src/main.rs \
+    && cargo build --release 2>/dev/null || true
+
+# 复制实际源码
+COPY crates/ crates/
+COPY config/ config/
+COPY migrations/ migrations/
+
+# 编译 release
+RUN touch crates/sunmao-shared/src/lib.rs \
+    && touch crates/sunmao-engine/src/lib.rs \
+    && touch crates/sunmao-server/src/main.rs \
+    && cargo build --release --package sunmao-server
+
+# === Runtime Stage ===
+FROM debian:bookworm-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -s /bin/false sunmao
+
+WORKDIR /app
+
+COPY --from=builder /app/target/release/sunmao-server /app/sunmao-server
+COPY --from=builder /app/config/ /app/config/
+COPY --from=builder /app/migrations/ /app/migrations/
+
+USER sunmao
+
+EXPOSE 8080
+
+ENV SUNMAO_CONFIG=/app/config/production.toml
+
+ENTRYPOINT ["/app/sunmao-server"]

@@ -1,0 +1,122 @@
+//! 数据库行映射模型
+//!
+//! 与 PostgreSQL 表结构一一对应，使用 sqlx::FromRow 派生。
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
+use uuid::Uuid;
+
+/// 项目
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct Project {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub repo_url: String,
+    pub default_branch: String,
+    pub credential_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 流水线
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct Pipeline {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub name: String,
+    pub definition: serde_json::Value,
+    pub version: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 构建
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct Build {
+    pub id: Uuid,
+    pub pipeline_id: Uuid,
+    pub number: i32,
+    pub status: String,
+    pub branch: String,
+    pub commit_sha: Option<String>,
+    pub commit_msg: Option<String>,
+    pub triggered_by: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 构建步骤
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct BuildStep {
+    pub id: Uuid,
+    pub build_id: Uuid,
+    pub step_name: String,
+    pub step_type: String,
+    pub step_order: i16,
+    pub status: String,
+    pub log_output: String,
+    pub metadata: serde_json::Value,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
+/// 凭证
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct Credential {
+    pub id: Uuid,
+    pub name: String,
+    pub cred_type: String,
+    pub data: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 构建状态枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildStatus {
+    Pending,
+    Running,
+    Success,
+    Failed,
+    Cancelled,
+}
+
+impl BuildStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Success => "success",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self, Self::Success | Self::Failed | Self::Cancelled)
+    }
+}
+
+impl std::fmt::Display for BuildStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for BuildStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pending" => Ok(Self::Pending),
+            "running" => Ok(Self::Running),
+            "success" => Ok(Self::Success),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(format!("unknown build status: {}", s)),
+        }
+    }
+}

@@ -1,0 +1,45 @@
+name: sunmao-self-build
+description: "构建并部署 SunMao 平台自身"
+
+env:
+  SWR_REGISTRY: swr.cn-north-4.myhuaweicloud.com
+  SWR_ORG: sunmao
+  K8S_NAMESPACE: sunmao-system
+
+steps:
+  - type: kaniko_build
+    name: build-backend
+    dockerfile: docker/Dockerfile.server
+    context: .
+    destination: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-server:${COMMIT_SHA_SHORT}
+    credential: swr-auth
+    resources:
+      cpu: "2"
+      memory: 4Gi
+    timeout_secs: 600
+
+  - type: kaniko_build
+    name: build-frontend
+    dockerfile: docker/Dockerfile.frontend
+    context: ./frontend
+    destination: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-frontend:${COMMIT_SHA_SHORT}
+    credential: swr-auth
+    timeout_secs: 300
+
+  - type: deploy
+    name: deploy-to-cce
+    namespace: ${K8S_NAMESPACE}
+    deployment: sunmao
+    image_overrides:
+      - container: sunmao-server
+        image: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-server:${COMMIT_SHA_SHORT}
+      - container: sunmao-frontend
+        image: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-frontend:${COMMIT_SHA_SHORT}
+
+  - type: health_check
+    name: verify-deployment
+    namespace: ${K8S_NAMESPACE}
+    deployment: sunmao
+    http_url: http://sunmao.sunmao-system.svc:8080/healthz
+    timeout_secs: 180
+    poll_interval_secs: 5

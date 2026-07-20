@@ -1,0 +1,40 @@
+import client from './client';
+import type { Pipeline } from '../types';
+
+export async function getPipelines(projectId: string): Promise<Pipeline[]> {
+  const { data } = await client.get(`/projects/${projectId}/pipelines`);
+  return data;
+}
+
+export async function getPipeline(id: string): Promise<Pipeline> {
+  const { data } = await client.get(`/pipelines/${id}`);
+  return data;
+}
+
+export async function createPipeline(
+  projectId: string,
+  payload: { name: string; definition: unknown }
+): Promise<Pipeline> {
+  const { data } = await client.post(`/projects/${projectId}/pipelines`, payload);
+  return data;
+}
+
+export async function updatePipeline(
+  id: string,
+  payload: { name?: string; definition?: unknown }
+): Promise<Pipeline> {
+  const { data } = await client.put(`/pipelines/${id}`, payload);
+  return data;
+}
+
+export async function deletePipeline(id: string): Promise<void> {
+  await client.delete(`/pipelines/${id}`);
+}
+
+export async function triggerBuild(
+  pipelineId: string,
+  payload?: { branch?: string }
+): Promise<{ id: string; number: number }> {
+  const { data } = await client.post(`/pipelines/${pipelineId}/trigger`, payload || {});
+  return data;
+}

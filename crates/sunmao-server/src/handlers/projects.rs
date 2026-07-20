@@ -1,0 +1,131 @@
+//! 项目管理 API
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::Json;
+use uuid::Uuid;
+
+use crate::app_state::AppState;
+use sunmao_shared::dto::{CreateProjectRequest, ListResponse, ProjectResponse, UpdateProjectRequest};
+use sunmao_shared::error::AppResult;
+use sunmao_shared::models::Project;
+
+/// GET /api/projects
+pub async fn list(State(state): State<AppState>) -> AppResult<Json<ListResponse<ProjectResponse>>> {
+    let rows = sqlx::query_as::<_, Project>(
+        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects ORDER BY created_at DESC"
+    )
+    .fetch_all(&state.db)
+    .await?;
+
+    let total = rows.len() as i64;
+    let items = rows.into_iter().map(ProjectResponse::from).collect();
+
+    Ok(Json(ListResponse { items, total }))
+}
+
+/// GET /api/projects/:id
+pub async fn get(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<ProjectResponse>> {
+    let project = sqlx::query_as::<_, Project>(
+        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects WHERE id = $1"
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+
+    Ok(Json(ProjectResponse::from(project)))
+}
+
+/// POST /api/projects
+pub async fn create(
+    State(state): State<AppState>,
+    Json(req): Json<CreateProjectRequest>,
+) -> AppResult<(StatusCode, Json<ProjectResponse>)> {
+    // 校验必填字段
+    if req.name.trim().is_empty() {
+        return Err(sunmao_shared::AppError::Validation("name is required".into()));
+    }
+    if req.repo_url.trim().is_empty() {
+        return Err(sunmao_shared::AppError::Validation("repo_url is required".into()));
+    }
+
+    let project = sqlx::query_as::<_, Project>(
+        r#"INSERT INTO projects (name, description, repo_url, default_branch, credential_id)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, name, description, repo_url, default_branch, credential_id, created_at, updated_at"#
+    )
+    .bind(&req.name)
+    .bind(&req.description)
+    .bind(&req.repo_url)
+    .bind(&req.default_branch)
+    .bind(req.credential_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if let Some(db_err) = e.as_database_error() {
+            if db_err.code().as_deref() == Some("23505") {
+                return sunmao_shared::AppError::Conflict(format!("project name '{}' already exists", req.name));
+            }
+        }
+        sunmao_shared::AppError::from(e)
+    })?;
+
+    Ok((StatusCode::CREATED, Json(ProjectResponse::from(project))))
+}
+
+/// PUT /api/projects/:id
+pub async fn update(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<UpdateProjectRequest>,
+) -> AppResult<Json<ProjectResponse>> {
+    // 先确认存在
+    let _existing = sqlx::query("SELECT 1 FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+
+    let project = sqlx::query_as::<_, Project>(
+        r#"UPDATE projects SET
+             name = COALESCE($2, name),
+             description = COALESCE($3, description),
+             repo_url = COALESCE($4, repo_url),
+             default_branch = COALESCE($5, default_branch),
+             credential_id = COALESCE($6, credential_id),
+             updated_at = now()
+           WHERE id = $1
+           RETURNING id, name, description, repo_url, default_branch, credential_id, created_at, updated_at"#
+    )
+    .bind(id)
+    .bind(&req.name)
+    .bind(&req.description)
+    .bind(&req.repo_url)
+    .bind(&req.default_branch)
+    .bind(req.credential_id)
+    .fetch_one(&state.db)
+    .await?;
+
+    Ok(Json(ProjectResponse::from(project)))
+}
+
+/// DELETE /api/projects/:id
+pub async fn remove(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<StatusCode> {
+    let result = sqlx::query("DELETE FROM projects WHERE id = $1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+
+    if result.rows_affected() == 0 {
+        return Err(sunmao_shared::AppError::NotFound(format!("project {} not found", id)));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}

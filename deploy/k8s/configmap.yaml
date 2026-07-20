@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: sunmao-config
+  namespace: sunmao-system
+data:
+  production.toml: |
+    [server]
+    host = "0.0.0.0"
+    port = 8080
+
+    [database]
+    # DATABASE_URL 通过环境变量注入
+    max_connections = 10
+    min_connections = 2
+
+    [executor]
+    max_concurrent = 3
+    queue_size = 16
+    poll_interval_secs = 2
+
+    [kaniko]
+    image = "swr.cn-north-4.myhuaweicloud.com/sunmao/kaniko-executor:v1.23.2"
+    namespace = "sunmao-builds"
+    default_timeout_secs = 600
+
+    [swr]
+    registry = "swr.cn-north-4.myhuaweicloud.com"
+    organization = "sunmao"

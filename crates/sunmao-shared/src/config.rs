@@ -1,0 +1,298 @@
+//! 应用配置模块
+//!
+//! 支持从 TOML 文件加载配置，并可通过环境变量覆盖。
+//! 配置文件查找顺序：
+//! 1. 环境变量 `SUNMAO_CONFIG` 指定的路径
+//! 2. `config/default.toml`
+//! 3. 内置默认值
+
+use serde::Deserialize;
+use std::path::Path;
+use tracing::info;
+
+/// 应用主配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct AppConfig {
+    /// HTTP 服务器配置
+    #[serde(default)]
+    pub server: ServerConfig,
+
+    /// 数据库配置
+    #[serde(default)]
+    pub database: DatabaseConfig,
+
+    /// 执行器配置
+    #[serde(default)]
+    pub executor: ExecutorConfig,
+
+    /// Gitee 集成配置
+    #[serde(default)]
+    pub gitee: GiteeConfig,
+
+    /// 华为云 SWR 配置
+    #[serde(default)]
+    pub swr: SwrConfig,
+}
+
+/// HTTP 服务器配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerConfig {
+    /// 监听地址
+    #[serde(default = "default_host")]
+    pub host: String,
+
+    /// 监听端口
+    #[serde(default = "default_port")]
+    pub port: u16,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            host: default_host(),
+            port: default_port(),
+        }
+    }
+}
+
+fn default_host() -> String {
+    "0.0.0.0".to_string()
+}
+
+fn default_port() -> u16 {
+    8080
+}
+
+/// 数据库配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct DatabaseConfig {
+    /// PostgreSQL 连接 URL
+    #[serde(default = "default_database_url")]
+    pub url: String,
+
+    /// 最大连接数
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+
+    /// 最小连接数
+    #[serde(default = "default_min_connections")]
+    pub min_connections: u32,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: default_database_url(),
+            max_connections: default_max_connections(),
+            min_connections: default_min_connections(),
+        }
+    }
+}
+
+fn default_database_url() -> String {
+    "postgres://sunmao:sunmao@localhost:5432/sunmao".to_string()
+}
+
+fn default_max_connections() -> u32 {
+    10
+}
+
+fn default_min_connections() -> u32 {
+    2
+}
+
+/// 执行器配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecutorConfig {
+    /// 构建工作目录
+    #[serde(default = "default_work_dir")]
+    pub work_dir: String,
+
+    /// Kaniko 镜像地址
+    #[serde(default = "default_kaniko_image")]
+    pub kaniko_image: String,
+
+    /// 构建命名空间
+    #[serde(default = "default_build_namespace")]
+    pub build_namespace: String,
+
+    /// 最大并行构建数
+    #[serde(default = "default_max_concurrent")]
+    pub max_concurrent: usize,
+}
+
+impl Default for ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            work_dir: default_work_dir(),
+            kaniko_image: default_kaniko_image(),
+            build_namespace: default_build_namespace(),
+            max_concurrent: default_max_concurrent(),
+        }
+    }
+}
+
+fn default_work_dir() -> String {
+    "/tmp/sunmao-builds".to_string()
+}
+
+fn default_kaniko_image() -> String {
+    "gcr.io/kaniko-project/executor:v1.23.2".to_string()
+}
+
+fn default_build_namespace() -> String {
+    "sunmao-builds".to_string()
+}
+
+fn default_max_concurrent() -> usize {
+    3
+}
+
+/// Gitee 集成配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct GiteeConfig {
+    /// Gitee API 基础地址
+    #[serde(default = "default_gitee_api_base")]
+    pub api_base: String,
+}
+
+impl Default for GiteeConfig {
+    fn default() -> Self {
+        Self {
+            api_base: default_gitee_api_base(),
+        }
+    }
+}
+
+fn default_gitee_api_base() -> String {
+    "https://gitee.com/api/v5".to_string()
+}
+
+/// 华为云 SWR 配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct SwrConfig {
+    /// SWR 区域
+    #[serde(default = "default_swr_region")]
+    pub region: String,
+
+    /// SWR 仓库地址
+    #[serde(default = "default_swr_registry")]
+    pub registry: String,
+
+    /// SWR 组织名
+    #[serde(default)]
+    pub organization: String,
+}
+
+impl Default for SwrConfig {
+    fn default() -> Self {
+        Self {
+            region: default_swr_region(),
+            registry: default_swr_registry(),
+            organization: String::new(),
+        }
+    }
+}
+
+fn default_swr_region() -> String {
+    "cn-north-4".to_string()
+}
+
+fn default_swr_registry() -> String {
+    "swr.cn-north-4.myhuaweicloud.com".to_string()
+}
+
+impl AppConfig {
+    /// 从配置文件和环境变量加载配置
+    ///
+    /// 优先级：环境变量 > 配置文件 > 默认值
+    pub fn load() -> anyhow::Result<Self> {
+        // 确定配置文件路径
+        let config_path = std::env::var("SUNMAO_CONFIG")
+            .unwrap_or_else(|_| "config/default.toml".to_string());
+
+        let config = if Path::new(&config_path).exists() {
+            info!("Loading config from: {}", config_path);
+            let content = std::fs::read_to_string(&config_path)?;
+            toml::from_str(&content)?
+        } else {
+            info!("Config file not found at {}, using defaults", config_path);
+            AppConfig::default()
+        };
+
+        // 环境变量覆盖
+        let config = Self::apply_env_overrides(config);
+
+        Ok(config)
+    }
+
+    /// 应用环境变量覆盖
+    fn apply_env_overrides(mut config: Self) -> Self {
+        // 数据库 URL 覆盖
+        if let Ok(url) = std::env::var("DATABASE_URL") {
+            config.database.url = url;
+        }
+
+        // 服务器端口覆盖
+        if let Ok(port) = std::env::var("PORT") {
+            if let Ok(port) = port.parse() {
+                config.server.port = port;
+            }
+        }
+
+        // 服务器主机覆盖
+        if let Ok(host) = std::env::var("HOST") {
+            config.server.host = host;
+        }
+
+        config
+    }
+
+    /// 获取服务器监听地址
+    pub fn listen_addr(&self) -> String {
+        format!("{}:{}", self.server.host, self.server.port)
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            database: DatabaseConfig::default(),
+            executor: ExecutorConfig::default(),
+            gitee: GiteeConfig::default(),
+            swr: SwrConfig::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_default_config() {
+        let config = AppConfig::default();
+        assert_eq!(config.server.host, "0.0.0.0");
+        assert_eq!(config.server.port, 8080);
+        assert_eq!(config.listen_addr(), "0.0.0.0:8080");
+    }
+
+    #[test]
+    fn test_config_from_toml() {
+        let toml_str = r#"
+[server]
+host = "127.0.0.1"
+port = 3000
+
+[database]
+url = "postgres://user:pass@db:5432/mydb"
+"#;
+        let config: AppConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.server.host, "127.0.0.1");
+        assert_eq!(config.server.port, 3000);
+        assert_eq!(config.database.url, "postgres://user:pass@db:5432/mydb");
+        // 其他字段使用默认值
+        assert_eq!(config.executor.max_concurrent, 3);
+    }
+}

@@ -1,0 +1,90 @@
+import React from 'react';
+import { useParams, useNavigate } from 'react-router-dom';
+import { useQuery } from '@tanstack/react-query';
+import { Table, Button, Space } from 'antd';
+import { ArrowLeftOutlined } from '@ant-design/icons';
+import { getBuilds } from '../api/builds';
+import StatusBadge from '../components/StatusBadge';
+import type { Build } from '../types';
+import dayjs from 'dayjs';
+
+const BuildHistory: React.FC = () => {
+  const { pipelineId } = useParams<{ pipelineId: string }>();
+  const navigate = useNavigate();
+
+  const { data: builds, isLoading } = useQuery({
+    queryKey: ['builds', pipelineId],
+    queryFn: () => getBuilds(pipelineId!),
+    enabled: !!pipelineId,
+    refetchInterval: 5000,
+  });
+
+  const columns = [
+    {
+      title: '#',
+      dataIndex: 'number',
+      key: 'number',
+      width: 60,
+      render: (n: number, record: Build) => (
+        <a onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+      ),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      key: 'status',
+      width: 100,
+      render: (s: string) => <StatusBadge status={s} />,
+    },
+    { title: '分支', dataIndex: 'branch', key: 'branch', width: 100 },
+    {
+      title: 'Commit',
+      dataIndex: 'commit_sha',
+      key: 'commit_sha',
+      width: 100,
+      render: (v: string | null) => (v ? v.slice(0, 8) : '-'),
+    },
+    { title: '提交信息', dataIndex: 'commit_msg', key: 'commit_msg', ellipsis: true },
+    { title: '触发', dataIndex: 'triggered_by', key: 'triggered_by', width: 80 },
+    {
+      title: '开始时间',
+      dataIndex: 'started_at',
+      key: 'started_at',
+      width: 160,
+      render: (v: string | null) => (v ? dayjs(v).format('MM-DD HH:mm:ss') : '-'),
+    },
+    {
+      title: '耗时',
+      key: 'duration',
+      width: 80,
+      render: (_: unknown, record: Build) => {
+        if (!record.started_at || !record.finished_at) return '-';
+        const secs = dayjs(record.finished_at).diff(dayjs(record.started_at), 'second');
+        return secs >= 60 ? `${Math.floor(secs / 60)}m${secs % 60}s` : `${secs}s`;
+      },
+    },
+  ];
+
+  return (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+        <Space>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
+            返回
+          </Button>
+          <h2 style={{ margin: 0 }}>构建历史</h2>
+        </Space>
+      </div>
+
+      <Table
+        rowKey="id"
+        columns={columns}
+        dataSource={builds}
+        loading={isLoading}
+        pagination={{ pageSize: 20 }}
+      />
+    </div>
+  );
+};
+
+export default BuildHistory;

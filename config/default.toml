@@ -1,0 +1,25 @@
+# SunMao 默认配置
+# 环境变量可覆盖: DATABASE_URL, PORT, HOST
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[database]
+url = "postgres://sunmao:sunmao@localhost:5432/sunmao"
+max_connections = 10
+min_connections = 2
+
+[executor]
+work_dir = "/tmp/sunmao-builds"
+kaniko_image = "gcr.io/kaniko-project/executor:v1.23.2"
+build_namespace = "sunmao-builds"
+max_concurrent = 3
+
+[gitee]
+api_base = "https://gitee.com/api/v5"
+
+[swr]
+region = "cn-north-4"
+registry = "swr.cn-north-4.myhuaweicloud.com"
+organization = "sunmao"

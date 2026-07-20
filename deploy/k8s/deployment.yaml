@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sunmao
+  namespace: sunmao-system
+  labels:
+    app: sunmao
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: sunmao
+  template:
+    metadata:
+      labels:
+        app: sunmao
+    spec:
+      serviceAccountName: sunmao-server
+      imagePullSecrets:
+        - name: swr-pull-secret
+      containers:
+        - name: sunmao-server
+          image: swr.cn-north-4.myhuaweicloud.com/sunmao/sunmao-server:latest
+          ports:
+            - containerPort: 8080
+              name: http
+          env:
+            - name: SUNMAO_CONFIG
+              value: /etc/sunmao/production.toml
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: sunmao-db-secret
+                  key: url
+          volumeMounts:
+            - name: config
+              mountPath: /etc/sunmao
+              readOnly: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 512Mi
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            initialDelaySeconds: 3
+            periodSeconds: 5
+
+        - name: sunmao-frontend
+          image: swr.cn-north-4.myhuaweicloud.com/sunmao/sunmao-frontend:latest
+          ports:
+            - containerPort: 80
+              name: web
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 80
+            initialDelaySeconds: 3
+            periodSeconds: 10
+
+      volumes:
+        - name: config
+          configMap:
+            name: sunmao-config

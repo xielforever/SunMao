@@ -30,7 +30,7 @@ COPY migrations/ migrations/
 RUN cargo build --release --package sunmao-server
 
 # === Runtime Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:bookworm-slim
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:trixie-slim
 
 # 使用华为云镜像源加速 apt
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \

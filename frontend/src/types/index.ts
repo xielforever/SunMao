@@ -1,3 +1,10 @@
+export interface PaginatedResponse<T> {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -27,10 +34,10 @@ export interface PipelineDef {
 }
 
 export type StepDef =
-  | { type: 'git_clone'; name: string; url: string; branch?: string; credential?: string }
-  | { type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential: string; resources?: { cpu: string; memory: string }; timeout_secs?: number }
-  | { type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] }
-  | { type: 'health_check'; name: string; namespace: string; deployment: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number };
+  | { type: 'git_clone'; name: string; url: string; branch?: string; credential?: string; parallel_group?: string }
+  | { type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential: string; resources?: { cpu: string; memory: string }; timeout_secs?: number; parallel_group?: string }
+  | { type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[]; parallel_group?: string }
+  | { type: 'health_check'; name: string; namespace: string; deployment: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number; parallel_group?: string };
 
 export type BuildStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled';
 

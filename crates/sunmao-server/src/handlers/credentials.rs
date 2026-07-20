@@ -1,27 +1,35 @@
 //! 凭证管理 API
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use sunmao_shared::dto::{CreateCredentialRequest, CredentialResponse, ListResponse};
+use sunmao_shared::dto::{CreateCredentialRequest, CredentialResponse, ListResponse, PaginationParams};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Credential;
 
 /// GET /api/credentials
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<ListResponse<CredentialResponse>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    Query(pagination): Query<PaginationParams>,
+) -> AppResult<Json<ListResponse<CredentialResponse>>> {
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM credentials")
+        .fetch_one(&state.db)
+        .await?;
+
     let rows = sqlx::query_as::<_, Credential>(
-        "SELECT id, name, cred_type, data, created_at FROM credentials ORDER BY created_at DESC"
+        "SELECT id, name, cred_type, data, created_at FROM credentials ORDER BY created_at DESC LIMIT $1 OFFSET $2"
     )
+    .bind(pagination.limit())
+    .bind(pagination.offset())
     .fetch_all(&state.db)
     .await?;
 
-    let total = rows.len() as i64;
     let items = rows.into_iter().map(CredentialResponse::from).collect();
 
-    Ok(Json(ListResponse { items, total }))
+    Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
 }
 
 /// POST /api/credentials
@@ -36,6 +44,13 @@ pub async fn create(
         return Err(sunmao_shared::AppError::Validation("cred_type is required".into()));
     }
 
+    // 加密敏感字段（如果配置了加密密钥）
+    let mut data = req.data.clone();
+    if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
+            .map_err(|e| sunmao_shared::AppError::Internal(format!("encryption error: {}", e)))?;
+    }
+
     let credential = sqlx::query_as::<_, Credential>(
         r#"INSERT INTO credentials (name, cred_type, data)
            VALUES ($1, $2, $3)
@@ -43,7 +58,7 @@ pub async fn create(
     )
     .bind(&req.name)
     .bind(&req.cred_type)
-    .bind(&req.data)
+    .bind(&data)
     .fetch_one(&state.db)
     .await
     .map_err(|e| {

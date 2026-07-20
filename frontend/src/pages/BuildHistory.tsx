@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Table, Button, Space } from 'antd';
@@ -11,10 +11,11 @@ import dayjs from 'dayjs';
 const BuildHistory: React.FC = () => {
   const { pipelineId } = useParams<{ pipelineId: string }>();
   const navigate = useNavigate();
+  const [page, setPage] = useState(1);
 
-  const { data: builds, isLoading } = useQuery({
-    queryKey: ['builds', pipelineId],
-    queryFn: () => getBuilds(pipelineId!),
+  const { data, isLoading } = useQuery({
+    queryKey: ['builds', pipelineId, page],
+    queryFn: () => getBuilds(pipelineId!, page),
     enabled: !!pipelineId,
     refetchInterval: 5000,
   });
@@ -79,9 +80,15 @@ const BuildHistory: React.FC = () => {
       <Table
         rowKey="id"
         columns={columns}
-        dataSource={builds}
+        dataSource={data?.items}
         loading={isLoading}
-        pagination={{ pageSize: 20 }}
+        pagination={{
+          current: page,
+          pageSize: 20,
+          total: data?.total ?? 0,
+          onChange: (p) => setPage(p),
+          showTotal: (t) => `共 ${t} 条`,
+        }}
       />
     </div>
   );

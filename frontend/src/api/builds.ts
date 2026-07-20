@@ -1,9 +1,11 @@
 import client from './client';
-import type { Build, BuildStep } from '../types';
+import type { Build, BuildStep, PaginatedResponse } from '../types';
 
-export async function getBuilds(pipelineId: string): Promise<Build[]> {
-  const { data } = await client.get(`/pipelines/${pipelineId}/builds`);
-  return data.items ?? data;
+export async function getBuilds(pipelineId: string, page = 1, pageSize = 20): Promise<PaginatedResponse<Build>> {
+  const { data } = await client.get(`/pipelines/${pipelineId}/builds`, {
+    params: { page, page_size: pageSize },
+  });
+  return data;
 }
 
 export async function getBuild(id: string): Promise<Build & { steps: BuildStep[] }> {
@@ -13,6 +15,11 @@ export async function getBuild(id: string): Promise<Build & { steps: BuildStep[]
 
 export async function cancelBuild(id: string): Promise<void> {
   await client.post(`/builds/${id}/cancel`);
+}
+
+export async function retryBuild(id: string): Promise<Build & { steps: BuildStep[] }> {
+  const { data } = await client.post(`/builds/${id}/retry`);
+  return data;
 }
 
 export function getBuildLogsUrl(buildId: string): string {

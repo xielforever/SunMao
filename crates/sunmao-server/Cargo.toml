@@ -9,6 +9,10 @@ license.workspace = true
 name = "sunmao-server"
 path = "src/main.rs"
 
+[lib]
+name = "sunmao_server"
+path = "src/lib.rs"
+
 [dependencies]
 sunmao-shared = { workspace = true }
 sunmao-engine = { workspace = true }
@@ -30,3 +34,8 @@ tracing-subscriber = { workspace = true }
 sqlx = { workspace = true }
 async-stream = { workspace = true }
 futures-util = { workspace = true }
+jsonwebtoken = { workspace = true }
+reqwest = { workspace = true }
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

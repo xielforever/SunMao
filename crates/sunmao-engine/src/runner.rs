@@ -6,21 +6,28 @@ use crate::clients::kubernetes::KubeClient;
 use crate::event::{EventBus, PipelineEvent};
 use crate::log_capture::LogCapture;
 use crate::steps;
+use regex::Regex;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::LazyLock;
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::BuildStatus;
 use sunmao_shared::pipeline::{PipelineDef, StepDef};
+use tokio::sync::watch;
 use tracing::{error, info};
 use uuid::Uuid;
 
-/// 替换字符串中的环境变量 ${VAR}
+/// 环境变量替换正则：匹配 ${VAR_NAME}
+static ENV_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap()
+});
+
+/// 替换字符串中的环境变量 ${VAR}，未定义的变量保留原样
 fn substitute_env(s: &str, env: &HashMap<String, String>) -> String {
-    let mut result = s.to_string();
-    for (key, value) in env {
-        result = result.replace(&format!("${{{}}}", key), value);
-    }
-    result
+    ENV_PATTERN.replace_all(s, |caps: &regex::Captures| {
+        let key = &caps[1];
+        env.get(key).cloned().unwrap_or_else(|| caps[0].to_string())
+    }).to_string()
 }
 
 /// Pipeline 执行器
@@ -57,60 +64,158 @@ impl PipelineRunner {
     /// 执行一个构建
     ///
     /// 按顺序执行所有步骤，任一步骤失败则终止。
-    pub async fn run(&self, build_id: Uuid, pipeline_def: &PipelineDef) -> anyhow::Result<()> {
+    /// 支持通过 cancel_rx 接收取消信号。
+    pub async fn run(
+        &self,
+        build_id: Uuid,
+        pipeline_def: &PipelineDef,
+        branch: &str,
+        cancel_rx: Option<watch::Receiver<bool>>,
+    ) -> anyhow::Result<()> {
         info!(build_id = %build_id, pipeline = %pipeline_def.name, "Starting pipeline execution");
 
-        // 更新构建状态为 running
-        self.update_build_status(build_id, BuildStatus::Running).await?;
+        // 发布构建开始事件（状态已由 worker 通过乐观锁更新为 running）
         self.event_bus.publish(PipelineEvent::BuildStarted { build_id });
 
         let mut success = true;
+        // 全局环境变量（跨步骤持久，支持动态注入 COMMIT_SHA 等）
+        let mut env = pipeline_def.env.clone().unwrap_or_default();
 
-        // 顺序执行步骤
-        for (i, step) in pipeline_def.steps.iter().enumerate() {
-            let step_name = step.name().to_string();
-            let step_order = i as i16;
+        // 注入内置变量
+        env.insert("TIMESTAMP".to_string(), chrono::Utc::now().format("%Y%m%d%H%M%S").to_string());
+        if let Ok((build_number,)) = sqlx::query_as::<_, (i32,)>(
+            "SELECT number FROM builds WHERE id = $1"
+        ).bind(build_id).fetch_one(&self.db).await {
+            env.insert("BUILD_NUMBER".to_string(), build_number.to_string());
+        }
 
-            info!(build_id = %build_id, step = %step_name, "Executing step");
+        // 按 parallel_group 分组执行步骤
+        let mut i = 0;
+        while i < pipeline_def.steps.len() {
+            // 检查取消信号
+            if let Some(rx) = &cancel_rx {
+                if *rx.borrow() {
+                    info!(build_id = %build_id, "Build cancelled before step {}", pipeline_def.steps[i].name());
+                    self.update_build_status(build_id, BuildStatus::Cancelled).await?;
+                    self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success: false });
+                    return Ok(());
+                }
+            }
 
-            // 更新步骤状态
-            self.update_step_status(build_id, &step_name, "running").await?;
-            self.event_bus.publish(PipelineEvent::StepStarted {
-                build_id,
-                step_name: step_name.clone(),
-                step_order,
-            });
+            let step = &pipeline_def.steps[i];
+            let group = step.parallel_group();
 
-            // 创建日志采集器
-            let mut log_capture = LogCapture::new(build_id, step_name.clone(), self.event_bus.clone());
+            // 收集同一并行组的连续步骤
+            let mut group_steps = vec![(i, step)];
+            if let Some(group_name) = group {
+                let mut j = i + 1;
+                while j < pipeline_def.steps.len() {
+                    if pipeline_def.steps[j].parallel_group() == Some(group_name) {
+                        group_steps.push((j, &pipeline_def.steps[j]));
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
 
-            // 执行步骤
-            let env = pipeline_def.env.clone().unwrap_or_default();
-            let result = self.execute_step(build_id, step, &env, &mut log_capture).await;
+            if group_steps.len() == 1 {
+                // 单步骤顺序执行
+                let (idx, step) = group_steps[0];
+                let step_result = self.execute_single_step(build_id, step, idx as i16, &env, branch).await;
+                match step_result {
+                    Ok(commit_info) => {
+                        if let Some(info) = commit_info {
+                            env.insert("COMMIT_SHA".to_string(), info.sha.clone());
+                            env.insert("COMMIT_SHA_SHORT".to_string(), info.sha.chars().take(8).collect());
+                            env.insert("COMMIT_MSG".to_string(), info.message.clone());
+                            let _ = sqlx::query("UPDATE builds SET commit_sha = $1, commit_msg = $2 WHERE id = $3")
+                                .bind(&info.sha).bind(&info.message).bind(build_id)
+                                .execute(&self.db).await;
+                        }
+                    }
+                    Err(_) => {
+                        success = false;
+                        break;
+                    }
+                }
+            } else {
+                // 并行执行同组步骤
+                info!(build_id = %build_id, group = ?group, count = group_steps.len(), "Executing parallel group");
+                let mut set = tokio::task::JoinSet::new();
 
-            // 刷出剩余日志
-            log_capture.flush();
-
-            match result {
-                Ok(()) => {
-                    info!(build_id = %build_id, step = %step_name, "Step completed successfully");
-                    self.update_step_status(build_id, &step_name, "success").await?;
-                    self.event_bus.publish(PipelineEvent::StepFinished {
+                for (idx, step) in &group_steps {
+                    let step_name = step.name().to_string();
+                    let step_order = *idx as i16;
+                    self.update_step_status(build_id, &step_name, "running").await?;
+                    self.event_bus.publish(PipelineEvent::StepStarted {
                         build_id,
-                        step_name,
-                        success: true,
+                        step_name: step_name.clone(),
+                        step_order,
                     });
                 }
-                Err(e) => {
-                    error!(build_id = %build_id, step = %step_name, error = %e, "Step failed");
-                    log_capture.append(&format!("\n[ERROR] {}\n", e));
-                    log_capture.flush();
-                    self.update_step_status(build_id, &step_name, "failed").await?;
-                    self.event_bus.publish(PipelineEvent::StepFinished {
-                        build_id,
-                        step_name,
-                        success: false,
+
+                // 并行执行每个步骤
+                for (idx, step) in &group_steps {
+                    let step_name = step.name().to_string();
+                    let step_order = *idx as i16;
+                    let db = self.db.clone();
+                    let event_bus = self.event_bus.clone();
+                    let kube = self.kube.clone();
+                    let executor_config = self.executor_config.clone();
+                    let env_clone = env.clone();
+                    let branch_str = branch.to_string();
+                    let step_clone = (*step).clone();
+
+                    set.spawn(async move {
+                        let runner = PipelineRunner { db, event_bus, kube, executor_config };
+                        let mut log_capture = LogCapture::new(build_id, step_name.clone(), runner.event_bus.clone());
+                        let result = runner.execute_step(build_id, &step_clone, &env_clone, &mut log_capture, &branch_str).await;
+                        log_capture.flush();
+                        // 持久化日志
+                        let _ = sqlx::query("UPDATE build_steps SET log_output = $1 WHERE build_id = $2 AND step_name = $3")
+                            .bind(log_capture.full_log()).bind(build_id).bind(&step_name)
+                            .execute(&runner.db).await;
+                        (step_name, step_order, result)
                     });
+                }
+
+                // 收集结果
+                let mut group_success = true;
+                while let Some(join_result) = set.join_next().await {
+                    match join_result {
+                        Ok((step_name, _step_order, Ok(commit_info))) => {
+                            if let Some(info) = commit_info {
+                                env.insert("COMMIT_SHA".to_string(), info.sha.clone());
+                                env.insert("COMMIT_SHA_SHORT".to_string(), info.sha.chars().take(8).collect());
+                                let _ = sqlx::query("UPDATE builds SET commit_sha = $1, commit_msg = $2 WHERE id = $3")
+                                    .bind(&info.sha).bind(&info.message).bind(build_id)
+                                    .execute(&self.db).await;
+                            }
+                            self.update_step_status(build_id, &step_name, "success").await?;
+                            self.event_bus.publish(PipelineEvent::StepFinished { build_id, step_name, success: true });
+                        }
+                        Ok((step_name, _step_order, Err(e))) => {
+                            error!(build_id = %build_id, step = %step_name, error = %e, "Parallel step failed");
+                            let metadata = serde_json::json!({ "error": e.to_string() });
+                            let _ = sqlx::query("UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3")
+                                .bind(&metadata).bind(build_id).bind(&step_name)
+                                .execute(&self.db).await;
+                            self.update_step_status(build_id, &step_name, "failed").await?;
+                            self.event_bus.publish(PipelineEvent::StepFinished { build_id, step_name, success: false });
+                            group_success = false;
+                        }
+                        Err(join_err) => {
+                            error!(build_id = %build_id, "Parallel step task panicked: {}", join_err);
+                            group_success = false;
+                        }
+                    }
+                }
+
+                if !group_success {
                     success = false;
                     break;
                 }
@@ -122,22 +227,83 @@ impl PipelineRunner {
         self.update_build_status(build_id, final_status).await?;
         self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success });
 
+        // 发送构建通知（如果配置了 notification_url）
+        self.send_build_notification(build_id, &pipeline_def.name, final_status, &env).await;
+
         info!(build_id = %build_id, status = %final_status, "Pipeline execution finished");
         Ok(())
     }
 
-    /// 执行单个步骤
+    /// 执行单个步骤（包含状态更新、日志、错误处理）
+    async fn execute_single_step(
+        &self,
+        build_id: Uuid,
+        step: &StepDef,
+        step_order: i16,
+        env: &HashMap<String, String>,
+        branch: &str,
+    ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
+        let step_name = step.name().to_string();
+        info!(build_id = %build_id, step = %step_name, "Executing step");
+
+        self.update_step_status(build_id, &step_name, "running").await?;
+        self.event_bus.publish(PipelineEvent::StepStarted {
+            build_id,
+            step_name: step_name.clone(),
+            step_order,
+        });
+
+        let mut log_capture = LogCapture::new(build_id, step_name.clone(), self.event_bus.clone());
+        let result = self.execute_step(build_id, step, env, &mut log_capture, branch).await;
+        log_capture.flush();
+        self.persist_step_log(build_id, &step_name, log_capture.full_log()).await;
+
+        match result {
+            Ok(commit_info) => {
+                info!(build_id = %build_id, step = %step_name, "Step completed successfully");
+                self.update_step_status(build_id, &step_name, "success").await?;
+                self.event_bus.publish(PipelineEvent::StepFinished {
+                    build_id,
+                    step_name,
+                    success: true,
+                });
+                Ok(commit_info)
+            }
+            Err(e) => {
+                error!(build_id = %build_id, step = %step_name, error = %e, "Step failed");
+                let metadata = serde_json::json!({ "error": e.to_string() });
+                let _ = sqlx::query(
+                    "UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3"
+                )
+                .bind(&metadata).bind(build_id).bind(&step_name)
+                .execute(&self.db).await;
+                self.update_step_status(build_id, &step_name, "failed").await?;
+                self.event_bus.publish(PipelineEvent::StepFinished {
+                    build_id,
+                    step_name,
+                    success: false,
+                });
+                Err(e)
+            }
+        }
+    }
+
+    /// 执行单个步骤（底层）
     async fn execute_step(
         &self,
         build_id: Uuid,
         step: &StepDef,
         env: &HashMap<String, String>,
         log: &mut LogCapture,
-    ) -> anyhow::Result<()> {
+        branch: &str,
+    ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
         match step {
-            StepDef::GitClone { name: _, url, branch, .. } => {
+            StepDef::GitClone { name: _, url, branch: step_branch, .. } => {
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
-                steps::git_clone::execute(url, branch.as_deref(), &work_dir, log).await
+                // YAML 中未指定 branch 时 fallback 到构建记录的分支
+                let effective_branch = step_branch.clone().unwrap_or_else(|| branch.to_string());
+                steps::git_clone::execute(url, Some(&effective_branch), &work_dir, log).await?;
+                Ok(None)
             }
             StepDef::KanikoBuild { name: _, dockerfile, context, destination, credential, resources, timeout_secs, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
@@ -160,7 +326,10 @@ impl PipelineRunner {
                 };
 
                 // Extract git repo from context if it's a git URL
-                let git_repo = if context.starts_with("git://") || context.starts_with("https://") && context.ends_with(".git") {
+                let git_repo = if context.starts_with("git://")
+                    || (context.starts_with("https://") && context.ends_with(".git"))
+                    || (context.starts_with("http://") && context.ends_with(".git"))
+                {
                     Some(context.clone())
                 } else {
                     None
@@ -176,7 +345,7 @@ impl PipelineRunner {
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "2".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "4Gi".to_string()),
                     timeout_secs: timeout_secs.unwrap_or(600),
-                    branch: String::from("master"),
+                    branch: branch.to_string(),
                     swr_secret_name: swr_secret,
                     git_repo,
                     git_image: Some(self.executor_config.git_image.clone()),
@@ -184,7 +353,7 @@ impl PipelineRunner {
 
                 steps::kaniko_build::execute(kube, &params, log).await
             }
-            StepDef::Deploy { name: _, namespace, deployment, image_overrides } => {
+            StepDef::Deploy { name: _, namespace, deployment, image_overrides, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Kubernetes client not available for deploy")
                 })?;
@@ -198,9 +367,10 @@ impl PipelineRunner {
                     }
                 }).collect();
 
-                steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, log).await
+                steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, self.executor_config.deploy_timeout_secs, log).await?;
+                Ok(None)
             }
-            StepDef::HealthCheck { name: _, namespace, deployment, http_url, timeout_secs, poll_interval_secs } => {
+            StepDef::HealthCheck { name: _, namespace, deployment, http_url, timeout_secs, poll_interval_secs, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
                     anyhow::anyhow!("Kubernetes client not available for health check")
                 })?;
@@ -217,25 +387,22 @@ impl PipelineRunner {
                     timeout_secs.unwrap_or(120),
                     poll_interval_secs.unwrap_or(5),
                     log,
-                ).await
+                ).await?;
+                Ok(None)
             }
         }
     }
 
     /// 更新构建状态
     async fn update_build_status(&self, build_id: Uuid, status: BuildStatus) -> anyhow::Result<()> {
-        let now_clause = match status {
-            BuildStatus::Running => ", started_at = now()",
-            BuildStatus::Success | BuildStatus::Failed | BuildStatus::Cancelled => ", finished_at = now()",
-            _ => "",
+        let query = match status {
+            BuildStatus::Running => "UPDATE builds SET status = $1, started_at = now() WHERE id = $2",
+            BuildStatus::Success | BuildStatus::Failed | BuildStatus::Cancelled =>
+                "UPDATE builds SET status = $1, finished_at = now() WHERE id = $2",
+            _ => "UPDATE builds SET status = $1 WHERE id = $2",
         };
 
-        let query = format!(
-            "UPDATE builds SET status = $1{} WHERE id = $2",
-            now_clause
-        );
-
-        sqlx::query(&query)
+        sqlx::query(query)
             .bind(status.as_str())
             .bind(build_id)
             .execute(&self.db)
@@ -246,18 +413,14 @@ impl PipelineRunner {
 
     /// 更新步骤状态
     async fn update_step_status(&self, build_id: Uuid, step_name: &str, status: &str) -> anyhow::Result<()> {
-        let now_clause = match status {
-            "running" => ", started_at = now()",
-            "success" | "failed" | "cancelled" => ", finished_at = now()",
-            _ => "",
+        let query = match status {
+            "running" => "UPDATE build_steps SET status = $1, started_at = now() WHERE build_id = $2 AND step_name = $3",
+            "success" | "failed" | "cancelled" =>
+                "UPDATE build_steps SET status = $1, finished_at = now() WHERE build_id = $2 AND step_name = $3",
+            _ => "UPDATE build_steps SET status = $1 WHERE build_id = $2 AND step_name = $3",
         };
 
-        let query = format!(
-            "UPDATE build_steps SET status = $1{} WHERE build_id = $2 AND step_name = $3",
-            now_clause
-        );
-
-        sqlx::query(&query)
+        sqlx::query(query)
             .bind(status)
             .bind(build_id)
             .bind(step_name)
@@ -265,6 +428,67 @@ impl PipelineRunner {
             .await?;
 
         Ok(())
+    }
+
+    /// 持久化步骤日志到数据库
+    async fn persist_step_log(&self, build_id: Uuid, step_name: &str, log_output: &str) {
+        let result = sqlx::query(
+            "UPDATE build_steps SET log_output = $1 WHERE build_id = $2 AND step_name = $3"
+        )
+        .bind(log_output)
+        .bind(build_id)
+        .bind(step_name)
+        .execute(&self.db)
+        .await;
+
+        if let Err(e) = result {
+            tracing::warn!(build_id = %build_id, step = step_name, "Failed to persist step log: {}", e);
+        }
+    }
+
+    /// 发送构建完成通知
+    async fn send_build_notification(
+        &self,
+        build_id: Uuid,
+        pipeline_name: &str,
+        status: BuildStatus,
+        env: &HashMap<String, String>,
+    ) {
+        // 查找 pipeline 的 notification_url
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT p.notification_url FROM pipelines p JOIN builds b ON b.pipeline_id = p.id WHERE b.id = $1"
+        )
+        .bind(build_id)
+        .fetch_optional(&self.db)
+        .await
+        .unwrap_or(None);
+
+        let notification_url = match row {
+            Some((url,)) if !url.is_empty() => url,
+            _ => return,
+        };
+
+        let build_number = env.get("BUILD_NUMBER").cloned().unwrap_or_default();
+        let commit_sha = env.get("COMMIT_SHA").cloned().unwrap_or_default();
+
+        let payload = serde_json::json!({
+            "event": "build_finished",
+            "build_id": build_id.to_string(),
+            "build_number": build_number,
+            "pipeline": pipeline_name,
+            "status": status.as_str(),
+            "commit_sha": commit_sha,
+        });
+
+        let client = reqwest::Client::new();
+        match client.post(&notification_url).json(&payload).send().await {
+            Ok(resp) => {
+                tracing::info!(build_id = %build_id, url = %notification_url, status_code = %resp.status(), "Build notification sent");
+            }
+            Err(e) => {
+                tracing::warn!(build_id = %build_id, url = %notification_url, "Failed to send build notification: {}", e);
+            }
+        }
     }
 
     /// 从 DB 查找凭证并在 K8s 中创建 docker-registry Secret
@@ -281,7 +505,14 @@ impl PipelineRunner {
         .await
         .map_err(|e| anyhow::anyhow!("Credential '{}' not found: {}", cred_name, e))?;
 
-        let data = &row.0;
+        let mut data = row.0;
+
+        // 解密敏感字段（如果配置了加密密钥）
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", cred_name, e))?;
+        }
+
         let registry = data["registry"].as_str().unwrap_or("swr.cn-east-2.myhuaweicloud.com");
         let username = data["username"].as_str().ok_or_else(|| anyhow::anyhow!("Missing username in credential"))?;
         let password = data["password"].as_str().ok_or_else(|| anyhow::anyhow!("Missing password in credential"))?;

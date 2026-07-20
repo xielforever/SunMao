@@ -11,11 +11,12 @@ const ProjectList: React.FC = () => {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [modalOpen, setModalOpen] = useState(false);
+  const [page, setPage] = useState(1);
   const [form] = Form.useForm();
 
-  const { data: projects, isLoading } = useQuery({
-    queryKey: ['projects'],
-    queryFn: getProjects,
+  const { data, isLoading } = useQuery({
+    queryKey: ['projects', page],
+    queryFn: () => getProjects(page),
   });
 
   const createMut = useMutation({
@@ -86,9 +87,15 @@ const ProjectList: React.FC = () => {
       <Table
         rowKey="id"
         columns={columns}
-        dataSource={projects}
+        dataSource={data?.items}
         loading={isLoading}
-        pagination={false}
+        pagination={{
+          current: page,
+          pageSize: 20,
+          total: data?.total ?? 0,
+          onChange: (p) => setPage(p),
+          showTotal: (t) => `共 ${t} 条`,
+        }}
       />
 
       <Modal

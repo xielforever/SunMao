@@ -30,3 +30,7 @@ k8s-openapi = { workspace = true }
 
 # HTTP client
 reqwest = { workspace = true }
+
+# Encoding & text
+base64 = { workspace = true }
+regex = { workspace = true }

@@ -32,6 +32,10 @@ pub struct AppConfig {
     /// 华为云 SWR 配置
     #[serde(default)]
     pub swr: SwrConfig,
+
+    /// 认证配置
+    #[serde(default)]
+    pub auth: AuthConfig,
 }
 
 /// HTTP 服务器配置
@@ -44,6 +48,10 @@ pub struct ServerConfig {
     /// 监听端口
     #[serde(default = "default_port")]
     pub port: u16,
+
+    /// CORS 允许的源
+    #[serde(default = "default_cors_origins")]
+    pub cors_origins: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -51,6 +59,7 @@ impl Default for ServerConfig {
         Self {
             host: default_host(),
             port: default_port(),
+            cors_origins: default_cors_origins(),
         }
     }
 }
@@ -61,6 +70,10 @@ fn default_host() -> String {
 
 fn default_port() -> u16 {
     8080
+}
+
+fn default_cors_origins() -> Vec<String> {
+    vec!["http://localhost:5173".to_string()]
 }
 
 /// 数据库配置
@@ -123,6 +136,14 @@ pub struct ExecutorConfig {
     /// 最大并行构建数
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
+
+    /// 事件总线容量
+    #[serde(default = "default_event_bus_capacity")]
+    pub event_bus_capacity: usize,
+
+    /// 部署超时秒数
+    #[serde(default = "default_deploy_timeout")]
+    pub deploy_timeout_secs: u64,
 }
 
 impl Default for ExecutorConfig {
@@ -133,6 +154,8 @@ impl Default for ExecutorConfig {
             git_image: default_git_image(),
             build_namespace: default_build_namespace(),
             max_concurrent: default_max_concurrent(),
+            event_bus_capacity: default_event_bus_capacity(),
+            deploy_timeout_secs: default_deploy_timeout(),
         }
     }
 }
@@ -157,18 +180,31 @@ fn default_max_concurrent() -> usize {
     3
 }
 
+fn default_event_bus_capacity() -> usize {
+    2048
+}
+
+fn default_deploy_timeout() -> u64 {
+    180
+}
+
 /// Gitee 集成配置
 #[derive(Debug, Clone, Deserialize)]
 pub struct GiteeConfig {
     /// Gitee API 基础地址
     #[serde(default = "default_gitee_api_base")]
     pub api_base: String,
+
+    /// Webhook 验证密钥
+    #[serde(default)]
+    pub webhook_secret: String,
 }
 
 impl Default for GiteeConfig {
     fn default() -> Self {
         Self {
             api_base: default_gitee_api_base(),
+            webhook_secret: String::new(),
         }
     }
 }
@@ -209,6 +245,58 @@ fn default_swr_region() -> String {
 
 fn default_swr_registry() -> String {
     "swr.cn-north-4.myhuaweicloud.com".to_string()
+}
+
+/// 认证配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct AuthConfig {
+    /// 是否启用认证（开发环境可关闭）
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// JWT 签名密钥（从环境变量 SUNMAO_JWT_SECRET 读取）
+    #[serde(default = "default_jwt_secret")]
+    pub jwt_secret: String,
+
+    /// Token 过期时间（秒）
+    #[serde(default = "default_token_expiry")]
+    pub token_expiry_secs: u64,
+
+    /// 管理员用户名
+    #[serde(default = "default_admin_username")]
+    pub admin_username: String,
+
+    /// 管理员密码
+    #[serde(default = "default_admin_password")]
+    pub admin_password: String,
+}
+
+impl Default for AuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            jwt_secret: default_jwt_secret(),
+            token_expiry_secs: default_token_expiry(),
+            admin_username: default_admin_username(),
+            admin_password: default_admin_password(),
+        }
+    }
+}
+
+fn default_jwt_secret() -> String {
+    "sunmao-dev-secret-change-in-production".to_string()
+}
+
+fn default_token_expiry() -> u64 {
+    86400
+}
+
+fn default_admin_username() -> String {
+    "admin".to_string()
+}
+
+fn default_admin_password() -> String {
+    "admin123".to_string()
 }
 
 impl AppConfig {
@@ -254,6 +342,16 @@ impl AppConfig {
             config.server.host = host;
         }
 
+        // JWT 密钥覆盖
+        if let Ok(secret) = std::env::var("SUNMAO_JWT_SECRET") {
+            config.auth.jwt_secret = secret;
+        }
+
+        // 启用认证覆盖
+        if let Ok(enabled) = std::env::var("SUNMAO_AUTH_ENABLED") {
+            config.auth.enabled = enabled == "true" || enabled == "1";
+        }
+
         config
     }
 
@@ -271,6 +369,7 @@ impl Default for AppConfig {
             executor: ExecutorConfig::default(),
             gitee: GiteeConfig::default(),
             swr: SwrConfig::default(),
+            auth: AuthConfig::default(),
         }
     }
 }

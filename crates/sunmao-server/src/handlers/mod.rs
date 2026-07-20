@@ -2,9 +2,14 @@
 //!
 //! 每个子模块对应一组相关的 API 端点。
 
+pub mod audit_logs;
+pub mod auth;
 pub mod builds;
 pub mod credentials;
+pub mod gitee;
 pub mod health;
 pub mod logs;
 pub mod pipelines;
 pub mod projects;
+pub mod templates;
+pub mod webhooks;

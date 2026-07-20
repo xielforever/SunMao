@@ -19,7 +19,7 @@ const PipelineDetail: React.FC = () => {
     enabled: !!projectId,
   });
 
-  const { data: pipelines, isLoading } = useQuery({
+  const { data: pipelinesData, isLoading } = useQuery({
     queryKey: ['pipelines', projectId],
     queryFn: () => getPipelines(projectId!),
     enabled: !!projectId,
@@ -121,7 +121,7 @@ const PipelineDetail: React.FC = () => {
       <Table
         rowKey="id"
         columns={columns}
-        dataSource={pipelines}
+        dataSource={pipelinesData?.items}
         loading={isLoading}
         pagination={false}
       />

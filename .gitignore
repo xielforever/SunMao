@@ -31,3 +31,5 @@ frontend/.vite/
 # Build artifacts
 *.log
 tmp/
+.debug-sse/
+frontend/tsconfig.tsbuildinfo

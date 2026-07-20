@@ -2,10 +2,13 @@
 //!
 //! 包含所有在 handler 之间共享的资源，通过 Axum 的 State 提取器访问。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use sqlx::PgPool;
 use sunmao_engine::event::EventBus;
 use sunmao_shared::AppConfig;
+use tokio::sync::{watch, RwLock};
+use uuid::Uuid;
 
 /// 应用共享状态
 ///
@@ -19,6 +22,8 @@ pub struct AppState {
     pub db: PgPool,
     /// 事件总线（用于 SSE 日志推送）
     pub event_bus: EventBus,
+    /// 构建取消令牌注册表
+    pub cancel_tokens: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
 }
 
 impl AppState {
@@ -40,10 +45,13 @@ impl AppState {
 
         tracing::info!("Database migrations applied");
 
+        let event_bus_capacity = config.executor.event_bus_capacity;
+
         Ok(Self {
             config: Arc::new(config),
             db: pool,
-            event_bus: EventBus::default(),
+            event_bus: EventBus::new(event_bus_capacity),
+            cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 }

@@ -2,8 +2,8 @@ import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Button, Descriptions, Space, message, Card, Steps, Popconfirm, Tabs } from 'antd';
-import { ArrowLeftOutlined, StopOutlined } from '@ant-design/icons';
-import { getBuild, cancelBuild, getBuildLogsUrl } from '../api/builds';
+import { ArrowLeftOutlined, StopOutlined, ReloadOutlined } from '@ant-design/icons';
+import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl } from '../api/builds';
 import { useSSE } from '../hooks/useSSE';
 import LogViewer from '../components/LogViewer';
 import StatusBadge from '../components/StatusBadge';
@@ -25,7 +25,8 @@ const BuildDetail: React.FC = () => {
   });
 
   const isRunning = build?.status === 'running' || build?.status === 'pending';
-  const { lines } = useSSE(isRunning ? getBuildLogsUrl(buildId!) : null);
+  // 始终连接 SSE：运行中获取实时日志，已完成获取历史日志
+  const { lines } = useSSE(buildId ? getBuildLogsUrl(buildId) : null);
   const [activeStep, setActiveStep] = useState<string>('all');
 
   const cancelMut = useMutation({
@@ -33,6 +34,15 @@ const BuildDetail: React.FC = () => {
     onSuccess: () => {
       message.success('构建已取消');
       queryClient.invalidateQueries({ queryKey: ['build', buildId] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const retryMut = useMutation({
+    mutationFn: () => retryBuild(buildId!),
+    onSuccess: (data) => {
+      message.success(`重试构建 #${data.number} 已创建`);
+      navigate(`/builds/${data.id}`);
     },
     onError: (e: Error) => message.error(e.message),
   });
@@ -61,6 +71,16 @@ const BuildDetail: React.FC = () => {
               取消构建
             </Button>
           </Popconfirm>
+        )}
+        {(build?.status === 'failed' || build?.status === 'cancelled') && (
+          <Button
+            type="primary"
+            icon={<ReloadOutlined />}
+            loading={retryMut.isPending}
+            onClick={() => retryMut.mutate()}
+          >
+            重新构建
+          </Button>
         )}
       </div>
 

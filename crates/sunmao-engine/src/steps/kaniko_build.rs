@@ -8,6 +8,13 @@ use crate::log_capture::LogCapture;
 use tracing::warn;
 use uuid::Uuid;
 
+/// Git 提交信息
+#[derive(Debug, Clone)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub message: String,
+}
+
 /// Kaniko 构建参数
 pub struct KanikoBuildParams {
     /// 构建 ID（用于生成 Pod 名称）
@@ -44,12 +51,13 @@ pub struct KanikoBuildParams {
 /// 2. 创建 Pod
 /// 3. 等待 Pod 完成
 /// 4. 获取日志
-/// 5. 清理 Pod
+/// 5. 提取 commit 信息
+/// 6. 清理 Pod
 pub async fn execute(
     kube: &KubeClient,
     params: &KanikoBuildParams,
     log: &mut LogCapture,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<CommitInfo>> {
     let pod_name = format!("kaniko-{}", &params.build_id.to_string()[..8]);
 
     log.append(&format!("[kaniko] Creating build pod: {}\n", pod_name));
@@ -116,6 +124,13 @@ pub async fn execute(
         }
     }
 
+    // 提取 git-clone initContainer 的 commit 信息
+    let commit_info = if params.git_repo.is_some() {
+        extract_commit_info(kube, &params.namespace, &pod_name).await
+    } else {
+        None
+    };
+
     // 清理 Pod
     if let Err(e) = kube.delete_pod(&params.namespace, &pod_name).await {
         warn!("Failed to cleanup kaniko pod {}: {}", pod_name, e);
@@ -125,7 +140,7 @@ pub async fn execute(
     match phase {
         Ok(PodPhase::Succeeded) => {
             log.append("[kaniko] Build completed successfully!\n");
-            Ok(())
+            Ok(commit_info)
         }
         Ok(PodPhase::Failed { reason, message }) => {
             log.append(&format!("[kaniko] Build FAILED: {} - {}\n", reason, message));
@@ -138,6 +153,30 @@ pub async fn execute(
     }
 }
 
+/// 从 git-clone initContainer 日志中提取 commit 信息
+async fn extract_commit_info(kube: &KubeClient, namespace: &str, pod_name: &str) -> Option<CommitInfo> {
+    let logs = kube.get_container_logs(namespace, pod_name, "git-clone").await.ok()?;
+
+    let mut sha = None;
+    let mut message = None;
+
+    for line in logs.lines() {
+        if let Some(val) = line.strip_prefix("COMMIT_SHA=") {
+            sha = Some(val.trim().to_string());
+        } else if let Some(val) = line.strip_prefix("COMMIT_MSG=") {
+            message = Some(val.trim().to_string());
+        }
+    }
+
+    match (sha, message) {
+        (Some(sha), msg) => Some(CommitInfo {
+            sha,
+            message: msg.unwrap_or_default(),
+        }),
+        _ => None,
+    }
+}
+
 /// 生成 SWR Docker Config JSON
 ///
 /// 用于创建 K8s docker-registry Secret
@@ -146,7 +185,8 @@ pub fn generate_swr_docker_config(
     username: &str,
     password: &str,
 ) -> String {
-    let auth = base64_encode(&format!("{}:{}", username, password));
+    use base64::Engine as _;
+    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", username, password));
     serde_json::json!({
         "auths": {
             registry: {
@@ -157,37 +197,4 @@ pub fn generate_swr_docker_config(
         }
     })
     .to_string()
-}
-
-/// 简单 base64 编码
-fn base64_encode(input: &str) -> String {
-    use std::fmt::Write;
-    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let bytes = input.as_bytes();
-    let mut result = String::with_capacity((bytes.len() + 2) / 3 * 4);
-
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-
-        let _ = write!(result, "{}", CHARS[((triple >> 18) & 0x3F) as usize] as char);
-        let _ = write!(result, "{}", CHARS[((triple >> 12) & 0x3F) as usize] as char);
-
-        if chunk.len() > 1 {
-            let _ = write!(result, "{}", CHARS[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-
-        if chunk.len() > 2 {
-            let _ = write!(result, "{}", CHARS[(triple & 0x3F) as usize] as char);
-        } else {
-            result.push('=');
-        }
-    }
-
-    result
 }

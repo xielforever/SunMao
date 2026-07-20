@@ -1,27 +1,35 @@
 //! 项目管理 API
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use sunmao_shared::dto::{CreateProjectRequest, ListResponse, ProjectResponse, UpdateProjectRequest};
+use sunmao_shared::dto::{CreateProjectRequest, ListResponse, PaginationParams, ProjectResponse, UpdateProjectRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Project;
 
 /// GET /api/projects
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<ListResponse<ProjectResponse>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    Query(pagination): Query<PaginationParams>,
+) -> AppResult<Json<ListResponse<ProjectResponse>>> {
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM projects")
+        .fetch_one(&state.db)
+        .await?;
+
     let rows = sqlx::query_as::<_, Project>(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects ORDER BY created_at DESC"
+        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects ORDER BY created_at DESC LIMIT $1 OFFSET $2"
     )
+    .bind(pagination.limit())
+    .bind(pagination.offset())
     .fetch_all(&state.db)
     .await?;
 
-    let total = rows.len() as i64;
     let items = rows.into_iter().map(ProjectResponse::from).collect();
 
-    Ok(Json(ListResponse { items, total }))
+    Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
 }
 
 /// GET /api/projects/:id

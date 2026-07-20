@@ -15,6 +15,7 @@ pub async fn execute(
     namespace: &str,
     deployment: &str,
     image_overrides: &[ImageOverride],
+    timeout_secs: u64,
     log: &mut LogCapture,
 ) -> anyhow::Result<()> {
     log.append(&format!(
@@ -48,8 +49,8 @@ pub async fn execute(
 
     log.append("[deploy] All images patched, waiting for rollout...\n");
 
-    // 等待 rollout 完成（默认 180s 超时）
-    match kube.wait_deployment_ready(namespace, deployment, 180).await {
+    // 等待 rollout 完成
+    match kube.wait_deployment_ready(namespace, deployment, timeout_secs).await {
         Ok(()) => {
             log.append("[deploy] Rollout complete!\n");
             Ok(())

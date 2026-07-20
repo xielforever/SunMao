@@ -32,6 +32,8 @@ pub enum StepDef {
         branch: Option<String>,
         #[serde(default)]
         credential: Option<String>,
+        #[serde(default)]
+        parallel_group: Option<String>,
     },
     /// Kaniko 镜像构建
     KanikoBuild {
@@ -44,6 +46,8 @@ pub enum StepDef {
         resources: Option<ResourceDef>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        #[serde(default)]
+        parallel_group: Option<String>,
     },
     /// 部署到 K8s
     Deploy {
@@ -51,6 +55,8 @@ pub enum StepDef {
         namespace: String,
         deployment: String,
         image_overrides: Vec<ImageOverride>,
+        #[serde(default)]
+        parallel_group: Option<String>,
     },
     /// 健康检查
     HealthCheck {
@@ -63,6 +69,8 @@ pub enum StepDef {
         timeout_secs: Option<u64>,
         #[serde(default)]
         poll_interval_secs: Option<u64>,
+        #[serde(default)]
+        parallel_group: Option<String>,
     },
 }
 
@@ -108,6 +116,16 @@ impl StepDef {
             Self::KanikoBuild { .. } => "kaniko_build",
             Self::Deploy { .. } => "deploy",
             Self::HealthCheck { .. } => "health_check",
+        }
+    }
+
+    /// 获取并行组（同组步骤并行执行）
+    pub fn parallel_group(&self) -> Option<&str> {
+        match self {
+            Self::GitClone { parallel_group, .. } => parallel_group.as_deref(),
+            Self::KanikoBuild { parallel_group, .. } => parallel_group.as_deref(),
+            Self::Deploy { parallel_group, .. } => parallel_group.as_deref(),
+            Self::HealthCheck { parallel_group, .. } => parallel_group.as_deref(),
         }
     }
 }

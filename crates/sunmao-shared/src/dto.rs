@@ -8,11 +8,44 @@ use uuid::Uuid;
 
 // ─── 通用 ───────────────────────────────────────────────
 
+/// 分页参数
+#[derive(Debug, Deserialize)]
+pub struct PaginationParams {
+    /// 页码（从 1 开始）
+    #[serde(default = "default_page")]
+    pub page: i64,
+    /// 每页数量（默认 20，最大 100）
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+}
+
+fn default_page() -> i64 {
+    1
+}
+
+fn default_page_size() -> i64 {
+    20
+}
+
+impl PaginationParams {
+    /// 获取 SQL OFFSET
+    pub fn offset(&self) -> i64 {
+        (self.page.max(1) - 1) * self.limit()
+    }
+
+    /// 获取 SQL LIMIT（限制最大 100）
+    pub fn limit(&self) -> i64 {
+        self.page_size.clamp(1, 100)
+    }
+}
+
 /// 分页列表响应
 #[derive(Debug, Serialize)]
 pub struct ListResponse<T: Serialize> {
     pub items: Vec<T>,
     pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 // ─── Projects ───────────────────────────────────────────
@@ -162,6 +195,26 @@ impl From<crate::models::BuildStep> for BuildStepResponse {
             status: s.status,
             started_at: s.started_at,
             finished_at: s.finished_at,
+        }
+    }
+}
+
+impl BuildResponse {
+    /// 从 Build 和 BuildStep 列表构造响应
+    pub fn from_build_and_steps(build: crate::models::Build, steps: Vec<crate::models::BuildStep>) -> Self {
+        Self {
+            id: build.id,
+            pipeline_id: build.pipeline_id,
+            number: build.number,
+            status: build.status,
+            branch: build.branch,
+            commit_sha: build.commit_sha,
+            commit_msg: build.commit_msg,
+            triggered_by: build.triggered_by,
+            started_at: build.started_at,
+            finished_at: build.finished_at,
+            created_at: build.created_at,
+            steps: steps.into_iter().map(BuildStepResponse::from).collect(),
         }
     }
 }

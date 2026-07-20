@@ -1,12 +1,12 @@
 //! Pipeline 管理 API
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use sunmao_shared::dto::{CreatePipelineRequest, ListResponse, PipelineResponse, UpdatePipelineRequest};
+use sunmao_shared::dto::{CreatePipelineRequest, ListResponse, PaginationParams, PipelineResponse, UpdatePipelineRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Pipeline;
 
@@ -14,18 +14,25 @@ use sunmao_shared::models::Pipeline;
 pub async fn list(
     State(state): State<AppState>,
     Path(project_id): Path<Uuid>,
+    Query(pagination): Query<PaginationParams>,
 ) -> AppResult<Json<ListResponse<PipelineResponse>>> {
+    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pipelines WHERE project_id = $1")
+        .bind(project_id)
+        .fetch_one(&state.db)
+        .await?;
+
     let rows = sqlx::query_as::<_, Pipeline>(
-        "SELECT id, project_id, name, definition, version, created_at, updated_at FROM pipelines WHERE project_id = $1 ORDER BY created_at DESC"
+        "SELECT id, project_id, name, definition, version, created_at, updated_at FROM pipelines WHERE project_id = $1 ORDER BY created_at DESC LIMIT $2 OFFSET $3"
     )
     .bind(project_id)
+    .bind(pagination.limit())
+    .bind(pagination.offset())
     .fetch_all(&state.db)
     .await?;
 
-    let total = rows.len() as i64;
     let items = rows.into_iter().map(PipelineResponse::from).collect();
 
-    Ok(Json(ListResponse { items, total }))
+    Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
 }
 
 /// GET /api/pipelines/:id
@@ -60,6 +67,12 @@ pub async fn create(
     // 解析 YAML 为 JSON 存储
     let definition: serde_json::Value = serde_yaml::from_str(&req.definition_yaml)
         .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid YAML: {}", e)))?;
+
+    // 验证 Pipeline 结构
+    let pipeline_def = sunmao_shared::PipelineDef::from_json(&definition)
+        .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e)))?;
+    pipeline_def.validate()
+        .map_err(sunmao_shared::AppError::Validation)?;
 
     let pipeline = sqlx::query_as::<_, Pipeline>(
         r#"INSERT INTO pipelines (project_id, name, definition)
@@ -98,8 +111,14 @@ pub async fn update(
     // 解析新 YAML（如果提供）
     let definition: Option<serde_json::Value> = match &req.definition_yaml {
         Some(yaml) if !yaml.trim().is_empty() => {
-            Some(serde_yaml::from_str(yaml)
-                .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid YAML: {}", e)))?)
+            let def: serde_json::Value = serde_yaml::from_str(yaml)
+                .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid YAML: {}", e)))?;
+            // 验证 Pipeline 结构
+            let pipeline_def = sunmao_shared::PipelineDef::from_json(&def)
+                .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e)))?;
+            pipeline_def.validate()
+                .map_err(sunmao_shared::AppError::Validation)?;
+            Some(def)
         }
         _ => None,
     };

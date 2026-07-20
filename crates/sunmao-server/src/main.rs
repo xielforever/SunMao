@@ -2,17 +2,13 @@
 //!
 //! 基于 Axum 的 HTTP 服务器，提供 REST API 和 SSE 日志流。
 
-mod app_state;
-mod handlers;
-mod router;
-mod worker;
-
-use app_state::AppState;
+use sunmao_server::app_state::AppState;
+use sunmao_server::router;
+use sunmao_server::worker::BuildWorker;
 use sunmao_engine::clients::kubernetes::KubeClient;
 use sunmao_shared::AppConfig;
 use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
-use worker::BuildWorker;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -31,10 +27,12 @@ async fn main() -> anyhow::Result<()> {
 
     // 启动后台构建 Worker
     let executor_config = state.config.executor.clone();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut build_worker = BuildWorker::new(
         state.db.clone(),
         state.event_bus.clone(),
         executor_config,
+        state.cancel_tokens.clone(),
     );
 
     // 尝试初始化 K8s 客户端（集群内环境可能不可用）
@@ -48,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    let _worker_handle = build_worker.spawn();
+    let _worker_handle = build_worker.spawn(shutdown_rx);
     info!("Build worker spawned (max_concurrent={})", state.config.executor.max_concurrent);
 
     // 创建路由
@@ -62,6 +60,11 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    // 通知 Worker 停止轮询
+    let _ = shutdown_tx.send(true);
+    // 等待 Worker 完成当前任务
+    let _ = _worker_handle.await;
 
     info!("Server shutdown complete");
     Ok(())

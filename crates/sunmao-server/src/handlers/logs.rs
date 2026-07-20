@@ -6,6 +6,7 @@
 use axum::extract::{Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
+use futures_util::stream::BoxStream;
 use std::convert::Infallible;
 use std::time::Duration;
 use uuid::Uuid;
@@ -17,56 +18,80 @@ use sunmao_shared::error::AppResult;
 /// GET /api/builds/:id/logs
 ///
 /// SSE 日志流端点。推送该构建的所有事件（日志、步骤状态、构建完成）。
+/// 如果构建已完成，直接推送历史日志后关闭。
 /// 构建完成（BuildFinished）后自动关闭连接。
 pub async fn stream_logs(
     State(state): State<AppState>,
     Path(build_id): Path<Uuid>,
 ) -> AppResult<impl IntoResponse> {
-    // 验证构建存在
-    let exists: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM builds WHERE id = $1")
+    // 验证构建存在并获取状态
+    let build_row: Option<(String,)> = sqlx::query_as("SELECT status FROM builds WHERE id = $1")
         .bind(build_id)
         .fetch_optional(&state.db)
         .await?;
 
-    if exists.is_none() {
-        return Err(sunmao_shared::AppError::NotFound(format!(
-            "build {} not found",
-            build_id
-        )));
-    }
+    let build_status = match build_row {
+        Some((status,)) => status,
+        None => {
+            return Err(sunmao_shared::AppError::NotFound(format!(
+                "build {} not found",
+                build_id
+            )));
+        }
+    };
 
-    // 订阅事件总线
-    let mut receiver = state.event_bus.subscribe();
+    // 如果构建已完成，从数据库读取历史日志
+    let is_terminal = matches!(build_status.as_str(), "success" | "failed" | "cancelled");
 
-    // 创建 SSE 流
-    let stream = async_stream::stream! {
-        loop {
-            match receiver.recv().await {
-                Ok(event) => {
-                    // 只推送当前 build 的事件
-                    if event.build_id() != build_id {
+    let stream: BoxStream<'static, Result<Event, Infallible>> = if is_terminal {
+        let steps = sqlx::query_as::<_, (String, String)>(
+            "SELECT step_name, log_output FROM build_steps WHERE build_id = $1 ORDER BY step_order"
+        )
+        .bind(build_id)
+        .fetch_all(&state.db)
+        .await?;
+
+        let success = build_status == "success";
+        Box::pin(async_stream::stream! {
+            for (step_name, log_output) in &steps {
+                if !log_output.is_empty() {
+                    let escaped = serde_json::to_string(log_output).unwrap_or_default();
+                    let data = format!(
+                        "{{\"build_id\":\"{}\",\"step_name\":\"{}\",\"content\":{}}}",
+                        build_id, step_name, escaped
+                    );
+                    yield Ok(Event::default().event("log").data(data));
+                }
+            }
+            let data = format!("{{\"build_id\":\"{}\",\"success\":{}}}", build_id, success);
+            yield Ok(Event::default().event("build_finished").data(data));
+        })
+    } else {
+        // 构建进行中，订阅实时事件
+        let mut receiver = state.event_bus.subscribe();
+        Box::pin(async_stream::stream! {
+            loop {
+                match receiver.recv().await {
+                    Ok(event) => {
+                        if event.build_id() != build_id {
+                            continue;
+                        }
+                        let (event_type, data) = format_event(&event);
+                        yield Ok(Event::default().event(event_type).data(data));
+                        if matches!(event, PipelineEvent::BuildFinished { .. }) {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        tracing::warn!(build_id = %build_id, "SSE subscriber lagged by {} events", n);
                         continue;
                     }
-
-                    let (event_type, data) = format_event(&event);
-                    yield Ok::<_, Infallible>(Event::default().event(event_type).data(data));
-
-                    // 构建结束时关闭流
-                    if matches!(event, PipelineEvent::BuildFinished { .. }) {
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                         break;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    // 订阅者太慢，丢失了 n 条消息，继续
-                    tracing::warn!(build_id = %build_id, "SSE subscriber lagged by {} events", n);
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    // channel 关闭
-                    break;
-                }
             }
-        }
+        })
     };
 
     Ok(Sse::new(stream).keep_alive(

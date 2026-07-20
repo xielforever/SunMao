@@ -5,7 +5,7 @@
 use k8s_openapi::api::core::v1::{Pod, PodSpec, Container, ResourceRequirements};
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use kube::api::{Api, DeleteParams, LogParams, PostParams};
+use kube::api::{Api, DeleteParams, ListParams, LogParams, PostParams};
 use kube::Client;
 use std::collections::BTreeMap;
 use tracing::{debug, info};
@@ -31,6 +31,38 @@ impl KubeClient {
     /// 获取内部 kube Client
     pub fn inner(&self) -> &Client {
         &self.client
+    }
+
+    /// 清理残留的 SunMao 管理 Pod（超过指定时间的）
+    pub async fn cleanup_stale_pods(&self, namespace: &str, max_age_secs: u64) -> anyhow::Result<u32> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let lp = ListParams::default().labels("app.kubernetes.io/managed-by=sunmao");
+        let pod_list = pods.list(&lp).await?;
+
+        let now = chrono::Utc::now();
+        let mut cleaned = 0u32;
+
+        for pod in &pod_list.items {
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            let created = pod.metadata.creation_timestamp
+                .as_ref()
+                .map(|t| t.0)
+                .unwrap_or(now);
+
+            let age = (now - created).num_seconds().max(0) as u64;
+            if age > max_age_secs {
+                if let Err(e) = self.delete_pod(namespace, name).await {
+                    debug!(namespace, name, error = %e, "Failed to cleanup stale pod");
+                } else {
+                    cleaned += 1;
+                }
+            }
+        }
+
+        if cleaned > 0 {
+            info!(namespace, cleaned, "Cleaned up stale build pods");
+        }
+        Ok(cleaned)
     }
 
     /// 创建 Pod
@@ -108,6 +140,18 @@ impl KubeClient {
     pub async fn get_pod_logs(&self, namespace: &str, name: &str) -> anyhow::Result<String> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
         let lp = LogParams { follow: false, ..Default::default() };
+        let logs = pods.logs(name, &lp).await?;
+        Ok(logs)
+    }
+
+    /// 获取 Pod 指定容器的日志
+    pub async fn get_container_logs(&self, namespace: &str, name: &str, container: &str) -> anyhow::Result<String> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let lp = LogParams {
+            follow: false,
+            container: Some(container.to_string()),
+            ..Default::default()
+        };
         let logs = pods.logs(name, &lp).await?;
         Ok(logs)
     }
@@ -283,16 +327,11 @@ pub fn build_kaniko_pod(
         Some(vec![k8s_openapi::api::core::v1::Container {
             name: "git-clone".to_string(),
             image: Some(git_img.to_string()),
-            command: Some(vec!["git".to_string()]),
-            args: Some(vec![
-                "clone".to_string(),
-                "--depth".to_string(),
-                "1".to_string(),
-                "--branch".to_string(),
-                branch.to_string(),
-                repo.to_string(),
-                "/workspace".to_string(),
-            ]),
+            command: Some(vec!["/bin/sh".to_string()]),
+            args: Some(vec!["-c".to_string(), format!(
+                "git clone --depth 1 --branch {} {} /workspace && cd /workspace && echo \"COMMIT_SHA=$(git rev-parse HEAD)\" && echo \"COMMIT_MSG=$(git log -1 --format=%s)\"",
+                branch, repo
+            )]),
             volume_mounts: Some(vec![k8s_openapi::api::core::v1::VolumeMount {
                 name: "workspace".to_string(),
                 mount_path: "/workspace".to_string(),

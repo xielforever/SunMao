@@ -4,16 +4,17 @@
 //! 策略：4KB 缓冲 + 200ms 定时刷出。
 
 use crate::event::{EventBus, PipelineEvent};
-use tokio::time::{interval, Duration};
 use uuid::Uuid;
 
 /// 日志采集器
 ///
 /// 缓冲日志内容，定时或满容量时刷出到事件总线。
+/// 同时保留完整日志用于持久化。
 pub struct LogCapture {
     build_id: Uuid,
     step_name: String,
     buffer: String,
+    full_log: String,
     event_bus: EventBus,
     max_buffer_size: usize,
 }
@@ -25,6 +26,7 @@ impl LogCapture {
             build_id,
             step_name,
             buffer: String::with_capacity(4096),
+            full_log: String::new(),
             event_bus,
             max_buffer_size: 4096,
         }
@@ -33,6 +35,7 @@ impl LogCapture {
     /// 追加日志内容
     pub fn append(&mut self, content: &str) {
         self.buffer.push_str(content);
+        self.full_log.push_str(content);
 
         // 缓冲区满时立即刷出
         if self.buffer.len() >= self.max_buffer_size {
@@ -58,67 +61,15 @@ impl LogCapture {
     pub fn buffered(&self) -> &str {
         &self.buffer
     }
+
+    /// 获取完整日志（用于持久化到数据库）
+    pub fn full_log(&self) -> &str {
+        &self.full_log
+    }
 }
 
 impl Drop for LogCapture {
     fn drop(&mut self) {
         self.flush();
     }
-}
-
-/// 启动定时刷出任务
-///
-/// 每 200ms 检查一次缓冲区，有内容则刷出。
-/// 返回一个 JoinHandle，取消时任务自动停止。
-pub fn start_periodic_flush(
-    build_id: Uuid,
-    step_name: String,
-    event_bus: EventBus,
-    mut receiver: tokio::sync::mpsc::Receiver<String>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_millis(200));
-        let mut buffer = String::with_capacity(4096);
-
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if !buffer.is_empty() {
-                        let content = std::mem::take(&mut buffer);
-                        event_bus.publish(PipelineEvent::LogOutput {
-                            build_id,
-                            step_name: step_name.clone(),
-                            content,
-                        });
-                    }
-                }
-                msg = receiver.recv() => {
-                    match msg {
-                        Some(content) => {
-                            buffer.push_str(&content);
-                            if buffer.len() >= 4096 {
-                                let content = std::mem::take(&mut buffer);
-                                event_bus.publish(PipelineEvent::LogOutput {
-                                    build_id,
-                                    step_name: step_name.clone(),
-                                    content,
-                                });
-                            }
-                        }
-                        None => {
-                            // channel 关闭，刷出剩余内容
-                            if !buffer.is_empty() {
-                                event_bus.publish(PipelineEvent::LogOutput {
-                                    build_id,
-                                    step_name: step_name.clone(),
-                                    content: buffer,
-                                });
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    })
 }

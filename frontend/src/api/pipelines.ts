@@ -1,9 +1,11 @@
 import client from './client';
-import type { Pipeline } from '../types';
+import type { Pipeline, PaginatedResponse } from '../types';
 
-export async function getPipelines(projectId: string): Promise<Pipeline[]> {
-  const { data } = await client.get(`/projects/${projectId}/pipelines`);
-  return data.items ?? data;
+export async function getPipelines(projectId: string, page = 1, pageSize = 20): Promise<PaginatedResponse<Pipeline>> {
+  const { data } = await client.get(`/projects/${projectId}/pipelines`, {
+    params: { page, page_size: pageSize },
+  });
+  return data;
 }
 
 export async function getPipeline(id: string): Promise<Pipeline> {

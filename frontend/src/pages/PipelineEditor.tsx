@@ -1,13 +1,24 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Input, Space, message, Card, Drawer, Select, Modal, Form } from 'antd';
-import { SaveOutlined, ArrowLeftOutlined, BookOutlined, FileTextOutlined, CloudUploadOutlined } from '@ant-design/icons';
+import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch } from 'antd';
+import {
+  SaveOutlined, ArrowLeftOutlined, BookOutlined, FileTextOutlined,
+  CloudUploadOutlined, EyeOutlined, CodeOutlined, PlusOutlined, DeleteOutlined,
+} from '@ant-design/icons';
 import * as yaml from 'js-yaml';
 import { getPipeline, createPipeline, updatePipeline } from '../api/pipelines';
 import { getTemplates, createTemplate } from '../api/templates';
+import { usePipelineEditor } from '../hooks/usePipelineEditor';
 import YamlEditor from '../components/YamlEditor';
+import StepOutline from '../components/StepOutline';
+import StepConfigPanel from '../components/StepConfigPanel';
+import AddStepModal from '../components/AddStepModal';
 import PipelineHelpContent from '../components/PipelineHelpContent';
+import type { StepDef } from '../types';
+import { palette, tokens } from '../theme';
+
+const { Text } = Typography;
 
 const DEFAULT_YAML = `name: my-pipeline
 description: ""
@@ -32,12 +43,24 @@ const PipelineEditor: React.FC = () => {
   const queryClient = useQueryClient();
   const isNew = !pipelineId || pipelineId === 'new';
 
-  const [name, setName] = useState('');
-  const [yamlContent, setYamlContent] = useState(DEFAULT_YAML);
+  // Tab: 'builder' | 'yaml'
+  const [tab, setTab] = useState<string>('builder');
   const [helpOpen, setHelpOpen] = useState(false);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [saveTemplateModalOpen, setSaveTemplateModalOpen] = useState(false);
   const [templateForm] = Form.useForm();
+
+  // Step outline state
+  const [selectedStepIdx, setSelectedStepIdx] = useState<number | null>(null);
+  const [configPanelOpen, setConfigPanelOpen] = useState(false);
+  const [addStepModalOpen, setAddStepModalOpen] = useState(false);
+  const [pendingAddType, setPendingAddType] = useState<string | null>(null);
+
+  // Params & env editing state
+  const [paramsEditing, setParamsEditing] = useState(false);
+  const [paramForm] = Form.useForm();
+  const [envEditing, setEnvEditing] = useState(false);
+  const [envForm] = Form.useForm();
 
   const { data: pipeline } = useQuery({
     queryKey: ['pipeline', pipelineId],
@@ -45,30 +68,55 @@ const PipelineEditor: React.FC = () => {
     enabled: !isNew && !!pipelineId,
   });
 
-  const { data: templates } = useQuery({
-    queryKey: ['templates'],
-    queryFn: getTemplates,
-    enabled: isNew,
-  });
+  const initialYaml = isNew ? DEFAULT_YAML : (pipeline ? yaml.dump(pipeline.definition, { lineWidth: 120, noRefs: true }) : '');
 
+  const editor = usePipelineEditor(isNew ? DEFAULT_YAML : undefined);
+
+  // Load from API when pipeline loaded
   useEffect(() => {
-    if (pipeline) {
-      setName(pipeline.name);
-      setYamlContent(yaml.dump(pipeline.definition, { lineWidth: 120, noRefs: true }));
+    if (pipeline && initialYaml) {
+      editor.loadFromObject(pipeline.definition);
     }
   }, [pipeline]);
 
+  // YAML content for Monaco (kept in sync)
+  const [yamlContent, setYamlContent] = useState(initialYaml);
+
+  // Sync YAML → pipelineDef when switching to builder tab
+  const switchToBuilder = useCallback(() => {
+    try {
+      const parsed = yaml.load(yamlContent) as any;
+      if (parsed && typeof parsed === 'object') {
+        editor.loadFromObject(parsed);
+        setTab('builder');
+      }
+    } catch (e: any) {
+      message.error(`YAML 解析错误: ${e.message}`);
+    }
+  }, [yamlContent]);
+
+  // Sync pipelineDef → YAML when switching to yaml tab
+  const switchToYaml = useCallback(() => {
+    const y = editor.toYaml();
+    if (y) {
+      setYamlContent(y);
+    }
+    setTab('yaml');
+  }, [editor]);
+
+  // Save mutation
   const saveMut = useMutation({
     mutationFn: async () => {
+      const content = tab === 'yaml' ? yamlContent : editor.toYaml();
       try {
-        yaml.load(yamlContent);
+        yaml.load(content);
       } catch (e: unknown) {
         throw new Error(`YAML 解析错误: ${(e as Error).message}`);
       }
       if (isNew) {
-        return createPipeline(projectId!, { name, definition_yaml: yamlContent });
+        return createPipeline(projectId!, { name: editor.pipelineDef?.name || 'unnamed', definition_yaml: content });
       }
-      return updatePipeline(pipelineId!, { name, definition_yaml: yamlContent });
+      return updatePipeline(pipelineId!, { name: editor.pipelineDef?.name || 'unnamed', definition_yaml: content });
     },
     onSuccess: () => {
       message.success('保存成功');
@@ -78,9 +126,17 @@ const PipelineEditor: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  // Templates
+  const { data: templates } = useQuery({
+    queryKey: ['templates'],
+    queryFn: getTemplates,
+    enabled: isNew,
+  });
+
   const saveTemplateMut = useMutation({
     mutationFn: (values: { name: string; description?: string; category?: string }) => {
-      const definition = yaml.load(yamlContent) as Record<string, unknown>;
+      const content = tab === 'yaml' ? yamlContent : editor.toYaml();
+      const definition = yaml.load(content) as Record<string, unknown>;
       return createTemplate({
         name: values.name,
         description: values.description || '',
@@ -100,99 +156,231 @@ const PipelineEditor: React.FC = () => {
   const applyTemplate = (templateId: string) => {
     const tpl = templates?.find(t => t.id === templateId);
     if (!tpl) return;
-    setYamlContent(yaml.dump(tpl.definition, { lineWidth: 120, noRefs: true }));
-    setName(tpl.name);
+    const newYaml = yaml.dump(tpl.definition, { lineWidth: 120, noRefs: true });
+    setYamlContent(newYaml);
+    editor.loadFromObject(tpl.definition);
     setTemplateModalOpen(false);
     message.success(`已应用模板: ${tpl.name}`);
   };
 
+  // Step handlers
+  const handleAddStep = (type: string) => {
+    setPendingAddType(type);
+    setAddStepModalOpen(false);
+    // Open config panel to configure the new step
+    setSelectedStepIdx(editor.pipelineDef?.steps.length ?? 0);
+    setConfigPanelOpen(true);
+  };
+
+  const handleStepSave = (index: number, step: StepDef) => {
+    if (pendingAddType) {
+      editor.addStep(step, index);
+      setPendingAddType(null);
+    } else {
+      editor.updateStep(index, step);
+    }
+    setConfigPanelOpen(false);
+    setSelectedStepIdx(null);
+  };
+
+  const handleDeleteStep = (index: number) => {
+    editor.removeStep(index);
+    if (selectedStepIdx === index) {
+      setSelectedStepIdx(null);
+    } else if (selectedStepIdx && selectedStepIdx > index) {
+      setSelectedStepIdx(selectedStepIdx - 1);
+    }
+  };
+
+  // Params editing
+  const openParamsEditor = () => {
+    paramForm.setFieldsValue({ params: editor.pipelineDef?.params || [] });
+    setParamsEditing(true);
+  };
+
+  const saveParams = () => {
+    const values = paramForm.getFieldsValue();
+    if (values.params) {
+      values.params.forEach((p: any) => {
+        if (p.type === 'bool' && p.default !== undefined) {
+          // keep as string for storage
+        }
+      });
+      // @ts-ignore
+      editor.updateMeta('params', values.params.length > 0 ? values.params : undefined);
+    } else {
+      editor.updateMeta('params', undefined);
+    }
+    setParamsEditing(false);
+  };
+
+  // Env editing
+  const openEnvEditor = () => {
+    envForm.setFieldsValue({ entries: Object.entries(editor.pipelineDef?.env || {}) });
+    setEnvEditing(true);
+  };
+
+  const saveEnv = () => {
+    const values = envForm.getFieldsValue();
+    const env: Record<string, string> = {};
+    (values.entries || []).forEach(([k, v]: [string, string]) => {
+      if (k.trim()) env[k.trim()] = v;
+    });
+    editor.updateMeta('env', Object.keys(env).length > 0 ? env : undefined);
+    setEnvEditing(false);
+  };
+
+  const canSave = editor.pipelineDef && editor.pipelineDef.name && editor.pipelineDef.steps.length > 0;
+
   return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)' }}>
+      {/* Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12, flexShrink: 0 }}>
         <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
-            返回
-          </Button>
-          <h2 className="sm-page-title" style={{ margin: 0 }}>{isNew ? '新建管道' : `编辑管道: ${pipeline?.name || ''}`}</h2>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>返回</Button>
+          <h2 className="sm-page-title" style={{ margin: 0, fontSize: 18 }}>
+            {isNew ? '新建管道' : `编辑: ${pipeline?.name || ''}`}
+          </h2>
         </Space>
         <Space>
-          {isNew && (
-            <Button icon={<FileTextOutlined />} onClick={() => setTemplateModalOpen(true)}>
-              从模板创建
-            </Button>
-          )}
-          <Button icon={<BookOutlined />} onClick={() => setHelpOpen(true)}>
-            语法帮助
+          <Button icon={<FileTextOutlined />} onClick={() => setTemplateModalOpen(true)} disabled={!isNew}>
+            从模板创建
           </Button>
+          <Button icon={<BookOutlined />} onClick={() => setHelpOpen(true)}>语法帮助</Button>
           <Button icon={<CloudUploadOutlined />} onClick={() => { templateForm.resetFields(); setSaveTemplateModalOpen(true); }}>
             存为模板
           </Button>
-          <Button
-            type="primary"
-            icon={<SaveOutlined />}
-            onClick={() => saveMut.mutate()}
-            loading={saveMut.isPending}
-          >
+          <Button type="primary" icon={<SaveOutlined />} onClick={() => saveMut.mutate()} loading={saveMut.isPending} disabled={!canSave}>
             保存
           </Button>
         </Space>
       </div>
 
-      <Card size="small" style={{ marginBottom: 16 }}>
-        <Space direction="vertical" style={{ width: '100%' }}>
-          <div>
-            <label style={{ fontWeight: 500 }}>管道名称</label>
-            <Input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="my-pipeline"
-              style={{ marginTop: 4 }}
+      {/* Pipeline name */}
+      {editor.pipelineDef && (
+        <div style={{ marginBottom: 8, flexShrink: 0 }}>
+          <Input
+            placeholder="管道名称"
+            size="small"
+            style={{ maxWidth: 400 }}
+            value={editor.pipelineDef.name}
+            onChange={(e) => editor.updateMeta('name', e.target.value)}
+          />
+        </div>
+      )}
+
+      {/* Parse error alert */}
+      {editor.parseError && tab === 'builder' && (
+        <Alert type="error" message={editor.parseError} style={{ marginBottom: 8, flexShrink: 0 }} closable />
+      )}
+
+      {/* Tab bar */}
+      <div style={{ marginBottom: 8, flexShrink: 0 }}>
+        <Tabs
+          activeKey={tab}
+          onChange={(key) => key === 'builder' ? switchToBuilder() : switchToYaml()}
+          size="small"
+          items={[
+            { key: 'builder', label: <span><EyeOutlined /> 编排</span> },
+            { key: 'yaml', label: <span><CodeOutlined /> YAML</span> },
+          ]}
+        />
+      </div>
+
+      {/* Main content area */}
+      {tab === 'builder' && editor.pipelineDef ? (
+        <div style={{ display: 'flex', flex: 1, gap: 12, overflow: 'hidden' }}>
+          {/* Left: Step Outline */}
+          <div style={{
+            width: 300, flexShrink: 0, display: 'flex', flexDirection: 'column',
+            background: palette.glassBg, borderRadius: tokens.radius, padding: 12,
+            border: `1px solid ${palette.glassBorder}`,
+          }}>
+            {/* Params & Env quick edit */}
+            <div style={{ marginBottom: 8, display: 'flex', gap: 4 }}>
+              <Button size="small" type="default" onClick={openParamsEditor} style={{ flex: 1, fontSize: 12 }}>
+                参数 ({editor.pipelineDef.params?.length || 0})
+              </Button>
+              <Button size="small" type="default" onClick={openEnvEditor} style={{ flex: 1, fontSize: 12 }}>
+                环境变量
+              </Button>
+            </div>
+
+            <StepOutline
+              steps={editor.pipelineDef.steps}
+              selectedIndex={selectedStepIdx}
+              onSelect={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
+              onReorder={editor.reorderSteps}
+              onAdd={() => setAddStepModalOpen(true)}
+              onEdit={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
+              onDelete={handleDeleteStep}
+              onDuplicate={editor.duplicateStep}
             />
           </div>
-        </Space>
-      </Card>
 
-      <Card title="Pipeline 定义 (YAML)" size="small">
-        <YamlEditor value={yamlContent} onChange={setYamlContent} height={500} />
-      </Card>
+          {/* Right: Read-only YAML preview */}
+          <div style={{
+            flex: 1, overflow: 'auto',
+            background: '#1c1c1e', borderRadius: tokens.radius, padding: 0,
+            border: `1px solid rgba(255,255,255,0.08)`,
+          }}>
+            <YamlEditor
+              value={editor.toYaml()}
+              readOnly
+              height="100%"
+            />
+          </div>
+        </div>
+      ) : (
+        /* YAML Tab: Full Monaco editor */
+        <div style={{ flex: 1, overflow: 'hidden', borderRadius: tokens.radius, border: `1px solid ${palette.glassBorder}` }}>
+          <YamlEditor
+            value={yamlContent}
+            onChange={(v) => setYamlContent(v || '')}
+            height="100%"
+          />
+        </div>
+      )}
 
-      <Drawer
-        title="Pipeline 语法帮助"
-        placement="right"
-        width={720}
-        open={helpOpen}
-        onClose={() => setHelpOpen(false)}
-      >
+      {/* Step Config Drawer */}
+      <StepConfigPanel
+        open={configPanelOpen}
+        step={selectedStepIdx !== null && editor.pipelineDef ? editor.pipelineDef.steps[selectedStepIdx] : null}
+        index={selectedStepIdx}
+        onSave={handleStepSave}
+        onClose={() => { setConfigPanelOpen(false); setPendingAddType(null); }}
+      />
+
+      {/* Add Step Modal */}
+      <AddStepModal
+        open={addStepModalOpen}
+        onClose={() => setAddStepModalOpen(false)}
+        onSelect={handleAddStep}
+      />
+
+      {/* Help Drawer */}
+      <Drawer title="Pipeline 语法帮助" placement="right" width={720} open={helpOpen} onClose={() => setHelpOpen(false)}>
         <PipelineHelpContent />
       </Drawer>
 
-      {/* 从模板创建 Modal */}
-      <Modal
-        title="从模板创建"
-        open={templateModalOpen}
-        onCancel={() => setTemplateModalOpen(false)}
-        footer={null}
-        width={600}
-      >
+      {/* From Template Modal */}
+      <Modal title="从模板创建" open={templateModalOpen} onCancel={() => setTemplateModalOpen(false)} footer={null} width={600}>
         <Select
           style={{ width: '100%' }}
           placeholder="选择一个模板..."
           showSearch
           optionFilterProp="label"
           onChange={applyTemplate}
-          options={(templates ?? []).map(t => ({
-            value: t.id,
-            label: `${t.name} (${t.category})`,
-          }))}
+          options={(templates ?? []).map(t => ({ value: t.id, label: `${t.name} (${t.category})` }))}
         />
-        <div style={{ marginTop: 16 }}>
-          <p style={{ color: '#8e8e93', fontSize: 13 }}>
-            选择一个模板后，编辑器中会填入模板内容，您可以根据需要修改。
-          </p>
+        <div style={{ marginTop: 12 }}>
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            选择模板后将覆盖当前编辑器的内容。
+          </Text>
         </div>
       </Modal>
 
-      {/* 存为模板 Modal */}
+      {/* Save as Template Modal */}
       <Modal
         title="存为模板"
         open={saveTemplateModalOpen}
@@ -205,18 +393,88 @@ const PipelineEditor: React.FC = () => {
             <Input placeholder="my-template" />
           </Form.Item>
           <Form.Item name="category" label="分类" initialValue="general">
-            <Select
-              options={[
-                { value: 'general', label: '通用' },
-                { value: 'build', label: '构建' },
-                { value: 'deploy', label: '部署' },
-                { value: 'notification', label: '通知' },
-              ]}
-            />
+            <Select options={[
+              { value: 'general', label: '通用' },
+              { value: 'build', label: '构建' },
+              { value: 'deploy', label: '部署' },
+              { value: 'notification', label: '通知' },
+            ]} />
           </Form.Item>
           <Form.Item name="description" label="描述">
             <Input.TextArea rows={2} placeholder="模板描述" />
           </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Params Editor Modal */}
+      <Modal title="构建参数" open={paramsEditing} onCancel={() => setParamsEditing(false)} onOk={saveParams} width={640}>
+        <Form form={paramForm} layout="vertical" initialValues={{ params: [] }}>
+          <Form.List name="params">
+            {(fields, { add, remove }) => (
+              <div>
+                {fields.map(({ key, name, ...rest }) => (
+                  <Card key={key} size="small" style={{ marginBottom: 8 }}>
+                    <Space direction="vertical" style={{ width: '100%' }}>
+                      <Space style={{ width: '100%' }}>
+                        <Form.Item {...rest} name={[name, 'name']} rules={[{ required: true }]} style={{ marginBottom: 0, width: 140 }}>
+                          <Input placeholder="参数名" size="small" />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'type']} initialValue="string" style={{ marginBottom: 0, width: 100 }}>
+                          <Select size="small" options={[
+                            { value: 'string', label: 'string' },
+                            { value: 'bool', label: 'bool' },
+                            { value: 'choice', label: 'choice' },
+                          ]} />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'default']} style={{ marginBottom: 0, width: 120 }}>
+                          <Input placeholder="默认值" size="small" />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'required']} style={{ marginBottom: 0 }} valuePropName="checked">
+                          <Switch size="small" checkedChildren="必填" unCheckedChildren="可选" />
+                        </Form.Item>
+                        <Button size="small" icon={<DeleteOutlined />} danger onClick={() => remove(name)} />
+                      </Space>
+                      <Form.Item {...rest} name={[name, 'description']} style={{ marginBottom: 0 }}>
+                        <Input placeholder="参数说明" size="small" />
+                      </Form.Item>
+                      <Form.Item {...rest} name={[name, 'options']} style={{ marginBottom: 0 }}>
+                        <Select mode="tags" size="small" placeholder="choice 选项（逗号分隔）" tokenSeparators={[',']} />
+                      </Form.Item>
+                    </Space>
+                  </Card>
+                ))}
+                <Button type="dashed" onClick={() => add()} icon={<PlusOutlined />} block>
+                  添加参数
+                </Button>
+              </div>
+            )}
+          </Form.List>
+        </Form>
+      </Modal>
+
+      {/* Env Editor Modal */}
+      <Modal title="环境变量" open={envEditing} onCancel={() => setEnvEditing(false)} onOk={saveEnv} width={500}>
+        <Form form={envForm} layout="vertical" initialValues={{ entries: [] }}>
+          <Form.List name="entries">
+            {(fields, { add, remove }) => (
+              <div>
+                {fields.map(({ key, name, ...rest }) => (
+                  <Space key={key} style={{ marginBottom: 6, width: '100%' }}>
+                    <Form.Item {...rest} name={[name, 0]} rules={[{ required: true }]} style={{ marginBottom: 0, width: 140 }}>
+                      <Input placeholder="KEY" size="small" />
+                    </Form.Item>
+                    <Form.Item {...rest} name={[name, 1]} style={{ marginBottom: 0, width: 240 }}>
+                      <Input placeholder="value" size="small" />
+                    </Form.Item>
+                    <Button size="small" icon={<DeleteOutlined />} danger onClick={() => remove(name)} />
+                  </Space>
+                ))}
+                <Button type="dashed" onClick={() => add() as any} icon={<PlusOutlined />} block>
+                  添加变量
+                </Button>
+              </div>
+            )}
+          </Form.List>
         </Form>
       </Modal>
     </div>

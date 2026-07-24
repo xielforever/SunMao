@@ -1,0 +1,242 @@
+/**
+ * SunMao 全局基础样式层 —— Apple 毛玻璃（Frosted Glass）风格
+ * -------------------------------------------------------------
+ * 1) 轻量 reset：统一盒模型、外边距、字体渲染
+ * 2) CSS 变量：把 theme.ts 的设计 token 暴露给原生元素使用
+ * 3) 柔和多彩渐变背景 + 磨砂玻璃工具类 + 细滚动条
+ */
+
+:root {
+  /* 品牌 / 语义色 —— 与 theme.ts palette 保持一致（Apple 系统色） */
+  --sm-color-primary: #0071e3;
+  --sm-color-primary-hover: #0a84ff;
+  --sm-color-primary-active: #0060c0;
+  --sm-color-success: #34c759;
+  --sm-color-warning: #ff9f0a;
+  --sm-color-error: #ff3b30;
+
+  /* 中性色 */
+  --sm-text: #1d1d1f;
+  --sm-text-secondary: #6e6e73;
+  --sm-text-tertiary: #a1a1a6;
+  --sm-border: rgba(0, 0, 0, 0.08);
+
+  /* 玻璃层 */
+  --sm-glass-bg: rgba(255, 255, 255, 0.6);
+  --sm-glass-bg-strong: rgba(255, 255, 255, 0.78);
+  --sm-glass-border: rgba(255, 255, 255, 0.55);
+  --sm-blur: blur(20px) saturate(180%);
+  --sm-blur-strong: blur(30px) saturate(180%);
+
+  /* 场景化字体——与 theme.ts tokens 保持一致 */
+  --sm-font-ui: 'Inter Variable', 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont,
+    'SF Pro Display', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Helvetica Neue', Arial, sans-serif;
+  --sm-font-brand: 'Sora Variable', 'Inter Variable', 'Noto Sans SC', -apple-system,
+    BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --sm-font-heading: 'Manrope Variable', 'Inter Variable', 'Noto Sans SC', -apple-system,
+    BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --sm-font-mono: 'JetBrains Mono Variable', 'SF Mono', 'Roboto Mono', 'Noto Sans SC',
+    ui-monospace, Menlo, Consolas, monospace;
+
+  /* 度量 */
+  --sm-radius-sm: 10px;
+  --sm-radius: 14px;
+  --sm-radius-lg: 20px;
+  --sm-shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.05);
+  --sm-shadow-md: 0 8px 24px rgba(0, 0, 0, 0.08);
+  --sm-shadow-lg: 0 20px 48px rgba(0, 0, 0, 0.14);
+  --sm-space-xs: 4px;
+  --sm-space-sm: 8px;
+  --sm-space-md: 16px;
+  --sm-space-lg: 24px;
+  --sm-space-xl: 32px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font-family: 'Inter Variable', 'Inter', 'Noto Sans SC', -apple-system, BlinkMacSystemFont,
+    'SF Pro Display', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    'Helvetica Neue', Arial, sans-serif;
+  color: var(--sm-text);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+
+  /* Apple 极光渐变背景：多彩光斑叠加浅灰底色，固定不随内容滚动 */
+  background-color: #f2f3f7;
+  background-image:
+    radial-gradient(at 12% 18%, rgba(0, 113, 227, 0.28) 0px, transparent 45%),
+    radial-gradient(at 85% 12%, rgba(175, 82, 222, 0.22) 0px, transparent 42%),
+    radial-gradient(at 78% 82%, rgba(52, 199, 89, 0.18) 0px, transparent 46%),
+    radial-gradient(at 20% 88%, rgba(255, 159, 10, 0.16) 0px, transparent 44%);
+  background-attachment: fixed;
+}
+
+/* 标题层级：去掉浏览器默认外边距，交由布局控制 */
+h1,
+h2,
+h3,
+h4,
+h5,
+h6,
+p {
+  margin: 0;
+}
+
+a {
+  color: var(--sm-color-primary);
+  text-decoration: none;
+  transition: color 0.2s ease;
+}
+
+a:hover {
+  color: var(--sm-color-primary-hover);
+}
+
+/* ------------------------------------------------------------------
+ * 磨砂玻璃工具类
+ * ------------------------------------------------------------------ */
+.sm-glass {
+  background: var(--sm-glass-bg);
+  backdrop-filter: var(--sm-blur);
+  -webkit-backdrop-filter: var(--sm-blur);
+  border: 1px solid var(--sm-glass-border);
+}
+
+.sm-glass-strong {
+  background: var(--sm-glass-bg-strong);
+  backdrop-filter: var(--sm-blur-strong);
+  -webkit-backdrop-filter: var(--sm-blur-strong);
+  border: 1px solid var(--sm-glass-border);
+}
+
+/* 给关键 antd 面板补上磨砂模糊（背景色由主题 token 提供半透明白） */
+.ant-card,
+.ant-modal-content,
+.ant-drawer-content,
+.ant-dropdown-menu,
+.ant-select-dropdown,
+.ant-popover-inner {
+  backdrop-filter: var(--sm-blur);
+  -webkit-backdrop-filter: var(--sm-blur);
+}
+
+.ant-card {
+  border: 1px solid var(--sm-glass-border);
+}
+
+/* 默认/次要按钮：真磨砂玻璃质感（模糊 + 微弱景深阴影） */
+.ant-btn-default {
+  backdrop-filter: var(--sm-blur);
+  -webkit-backdrop-filter: var(--sm-blur);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.ant-btn-default:hover {
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.08);
+}
+
+/* 主按钮（仅蓝色强调，不含危险/禁用）：Apple 精致实心按钮
+ * 顶部微高光 + 极轻上下渐变 + 同色系柔和外发光，使其融入磨砂玻璃环境 */
+.ant-btn-primary:not(.ant-btn-dangerous):not(:disabled) {
+  background: linear-gradient(180deg, #1e86ff 0%, #0071e3 100%);
+  border: none;
+  box-shadow: 0 4px 14px rgba(0, 113, 227, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+}
+
+.ant-btn-primary:not(.ant-btn-dangerous):not(:disabled):hover {
+  background: linear-gradient(180deg, #2a8dff 0%, #0a78ea 100%) !important;
+  box-shadow: 0 6px 18px rgba(0, 113, 227, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.24) !important;
+}
+
+.ant-btn-primary:not(.ant-btn-dangerous):not(:disabled):active {
+  background: #0060c0 !important;
+  box-shadow: 0 2px 8px rgba(0, 113, 227, 0.3) !important;
+}
+
+/* 统一细滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.18);
+  border-radius: 8px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(0, 0, 0, 0.3);
+}
+
+/* 通用间距工具类 */
+.sm-page-title {
+  font-family: var(--sm-font-heading);
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  color: var(--sm-text);
+}
+
+/* 标题/展示字体工具类（可用于任意需要展示感的标题）*/
+.sm-heading {
+  font-family: var(--sm-font-heading);
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+
+/* 品牌字标（例：SunMao）—— Sora 几何无衬线，重字重 + 收紧字距 */
+.sm-brand {
+  font-family: var(--sm-font-brand);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+/* 等宽文本（编号 / commit SHA / 时长 / 版本号等）*/
+.sm-mono {
+  font-family: var(--sm-font-mono);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: 'tnum' 1, 'calt' 0;
+}
+
+/* 状态点呼吸动画（运行中 / 待审批） */
+@keyframes sm-dot-pulse {
+  0% {
+    box-shadow: 0 0 0 0 currentColor;
+    opacity: 1;
+  }
+  70% {
+    box-shadow: 0 0 0 5px transparent;
+    opacity: 0.85;
+  }
+  100% {
+    box-shadow: 0 0 0 0 transparent;
+    opacity: 1;
+  }
+}
+
+.sm-dot-pulse {
+  animation: sm-dot-pulse 1.6s ease-in-out infinite;
+}
+
+/* Step card hover actions */
+.step-card:hover .step-actions {
+  display: flex !important;
+}

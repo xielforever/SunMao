@@ -36,26 +36,30 @@ const StepCard: React.FC<{
 }> = ({ step, index, selected, onSelect, onEdit, onDelete, onDuplicate }) => {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `step-${index}` });
 
+  const config = STEP_TYPE_CONFIG[step.type];
+  const accentColor = config?.color || palette.textSecondary;
+  const summary = getStepSummary(step);
+
   const style: React.CSSProperties = {
     transform: CSS.Transform.toString(transform),
-    transition,
+    transition: isDragging ? transition : 'all 0.2s ease',
     opacity: isDragging ? 0.5 : 1,
     padding: '10px 12px',
     marginBottom: 6,
     borderRadius: tokens.radius,
-    background: selected ? 'rgba(0, 113, 227, 0.08)' : palette.glassBg,
-    border: `1px solid ${selected ? palette.primary : palette.glassBorder}`,
+    background: selected
+      ? `${accentColor}0d`
+      : palette.glassBg,
+    border: `1px solid ${selected ? accentColor + '66' : palette.glassBorder}`,
     cursor: 'pointer',
     display: 'flex',
     alignItems: 'center',
-    gap: 8,
+    gap: 10,
     position: 'relative',
     userSelect: 'none',
+    overflow: 'hidden',
+    boxShadow: selected ? `0 1px 4px ${accentColor}22` : 'none',
   };
-
-  const config = STEP_TYPE_CONFIG[step.type];
-  const iconColor = config?.color || palette.textSecondary;
-  const summary = getStepSummary(step);
 
   return (
     <div
@@ -63,19 +67,48 @@ const StepCard: React.FC<{
       style={style}
       onClick={onSelect}
       className="step-card"
+      onMouseEnter={(e) => {
+        if (!selected) {
+          e.currentTarget.style.background = palette.glassBgStrong;
+          e.currentTarget.style.borderColor = accentColor + '44';
+        }
+      }}
+      onMouseLeave={(e) => {
+        if (!selected) {
+          e.currentTarget.style.background = palette.glassBg;
+          e.currentTarget.style.borderColor = palette.glassBorder;
+        }
+      }}
     >
+      {/* 左侧色条 */}
+      <div
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 4,
+          bottom: 4,
+          width: 3,
+          borderRadius: 2,
+          background: `linear-gradient(180deg, ${accentColor}, ${accentColor}88)`,
+        }}
+      />
+
       {/* 拖拽把手 */}
-      <span {...attributes} {...listeners} style={{ cursor: 'grab', color: palette.textTertiary, fontSize: 16, display: 'flex' }}>
+      <span {...attributes} {...listeners} style={{ cursor: 'grab', color: palette.textTertiary, fontSize: 15, display: 'flex', flexShrink: 0, zIndex: 1 }}>
         <MenuOutlined />
       </span>
 
-      {/* 类型图标 */}
-      <span style={{ color: iconColor, fontSize: 16, display: 'flex', width: 20, justifyContent: 'center' }}>
+      {/* 类型图标 — 带底圆 */}
+      <span style={{
+        width: 28, height: 28, borderRadius: '50%',
+        display: 'flex', alignItems: 'center', justifyContent: 'center',
+        background: `${accentColor}14`, color: accentColor, fontSize: 14, flexShrink: 0, zIndex: 1,
+      }}>
         {config?.icon || '?'}
       </span>
 
       {/* 步骤名 + 摘要 */}
-      <div style={{ flex: 1, minWidth: 0 }}>
+      <div style={{ flex: 1, minWidth: 0, zIndex: 1 }}>
         <div style={{ fontSize: 13, fontWeight: 600, color: palette.textBase, lineHeight: 1.3 }}>
           {step.name || 'unnamed'}
         </div>
@@ -86,13 +119,13 @@ const StepCard: React.FC<{
 
       {/* 并行组标记 */}
       {'parallel_group' in step && step.parallel_group && (
-        <Tag color="blue" style={{ fontSize: 10, lineHeight: '16px', padding: '0 4px', margin: 0 }}>
+        <Tag color="blue" style={{ fontSize: 10, lineHeight: '16px', padding: '0 4px', margin: 0, zIndex: 1 }}>
           {step.parallel_group}
         </Tag>
       )}
 
       {/* 操作按钮（hover 时显示） */}
-      <Space size={2} className="step-actions" style={{ display: 'none' }}>
+      <Space size={2} className="step-actions" style={{ display: 'none', zIndex: 1 }}>
         <Tooltip title="编辑">
           <Button type="text" size="small" icon={<EditOutlined />} onClick={(e) => { e.stopPropagation(); onEdit(); }} />
         </Tooltip>

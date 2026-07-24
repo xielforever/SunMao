@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { Modal, Input, Row, Col, Card, Typography, Empty } from 'antd';
+import { Modal, Input, Row, Col, Typography, Empty } from 'antd';
 import { SearchOutlined } from '@ant-design/icons';
 import { STEP_TYPE_CONFIG, type StepTypeMeta } from '../utils/stepConfig';
-import { palette } from '../theme';
+import { palette, tokens } from '../theme';
 
 const { Text } = Typography;
 
@@ -12,32 +12,117 @@ interface AddStepModalProps {
   onSelect: (type: string) => void;
 }
 
-/** 步骤类型卡片 */
-const TypeCard: React.FC<{ meta: StepTypeMeta; onClick: () => void }> = ({ meta, onClick }) => (
-  <Card
-    hoverable
-    size="small"
-    onClick={onClick}
-    style={{
-      borderRadius: 12,
-      border: `1px solid ${palette.glassBorder}`,
-      background: palette.glassBg,
-      cursor: 'pointer',
-      height: '100%',
-    }}
-    bodyStyle={{ padding: '14px 12px', display: 'flex', alignItems: 'center', gap: 10 }}
-  >
-    <span style={{ color: meta.color, fontSize: 22, display: 'flex' }}>{meta.icon}</span>
-    <div style={{ minWidth: 0 }}>
-      <div style={{ fontSize: 14, fontWeight: 600, color: palette.textBase, lineHeight: 1.3 }}>
-        {meta.title}
+/** 步骤类型卡片 — Apple 毛玻璃风格 */
+const TypeCard: React.FC<{ meta: StepTypeMeta; onClick: () => void }> = ({ meta, onClick }) => {
+  // 步骤类型色作为左侧装饰条
+  const accentColor = meta.color;
+
+  return (
+    <div
+      onClick={onClick}
+      style={{
+        display: 'flex',
+        alignItems: 'center',
+        gap: 14,
+        padding: '14px 16px',
+        borderRadius: tokens.radius,
+        background: palette.glassBg,
+        backdropFilter: tokens.blur,
+        WebkitBackdropFilter: tokens.blur,
+        border: `1px solid ${palette.glassBorder}`,
+        boxShadow: tokens.shadowSm,
+        cursor: 'pointer',
+        transition: 'all 0.2s ease',
+        position: 'relative',
+        overflow: 'hidden',
+        height: '100%',
+      }}
+      onMouseEnter={(e) => {
+        e.currentTarget.style.background = palette.glassBgStrong;
+        e.currentTarget.style.borderColor = accentColor + '55';
+        e.currentTarget.style.boxShadow = `0 2px 12px ${accentColor}22`;
+      }}
+      onMouseLeave={(e) => {
+        e.currentTarget.style.background = palette.glassBg;
+        e.currentTarget.style.borderColor = palette.glassBorder;
+        e.currentTarget.style.boxShadow = tokens.shadowSm;
+      }}
+    >
+      {/* 左侧色条 */}
+      <div
+        style={{
+          position: 'absolute',
+          left: 0,
+          top: 4,
+          bottom: 4,
+          width: 3,
+          borderRadius: 2,
+          background: `linear-gradient(180deg, ${accentColor}, ${accentColor}88)`,
+        }}
+      />
+
+      {/* 图标圆形容器 */}
+      <div
+        style={{
+          width: 40,
+          height: 40,
+          borderRadius: '50%',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: `${accentColor}14`,
+          color: accentColor,
+          fontSize: 20,
+          flexShrink: 0,
+        }}
+      >
+        {meta.icon}
       </div>
-      <div style={{ fontSize: 12, color: palette.textTertiary, lineHeight: 1.3, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        <Text code style={{ fontSize: 11 }}>{meta.type}</Text> · {meta.summary.slice(0, 40)}...
+
+      {/* 文本 */}
+      <div style={{ flex: 1, minWidth: 0 }}>
+        <div
+          style={{
+            fontSize: 14,
+            fontWeight: 600,
+            color: palette.textBase,
+            lineHeight: 1.3,
+            marginBottom: 2,
+          }}
+        >
+          {meta.title}
+        </div>
+        <div
+          style={{
+            fontSize: 12,
+            color: palette.textTertiary,
+            lineHeight: 1.4,
+            display: 'flex',
+            alignItems: 'center',
+            gap: 6,
+          }}
+        >
+          <Text
+            code
+            style={{
+              fontSize: 10,
+              color: accentColor,
+              background: `${accentColor}0d`,
+              border: 'none',
+              padding: '0 4px',
+              borderRadius: 4,
+            }}
+          >
+            {meta.type}
+          </Text>
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {meta.summary}
+          </span>
+        </div>
       </div>
     </div>
-  </Card>
-);
+  );
+};
 
 const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) => {
   const [search, setSearch] = useState('');
@@ -49,10 +134,12 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
       )
     : types;
 
-  // Group by stage
+  // 按阶段分组
+  const stageOrder = ['基础', '阶段一', '阶段二', '阶段三', '阶段四'];
   const grouped = filtered.reduce<Record<string, StepTypeMeta[]>>((acc, t) => {
-    if (!acc[t.stage]) acc[t.stage] = [];
-    acc[t.stage].push(t);
+    const stage = t.stage;
+    if (!acc[stage]) acc[stage] = [];
+    acc[stage].push(t);
     return acc;
   }, {});
 
@@ -63,37 +150,68 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
 
   return (
     <Modal
-      title="选择步骤类型"
+      title={
+        <span style={{ fontSize: 17, fontWeight: 600, color: palette.textBase }}>
+          选择步骤类型
+        </span>
+      }
       open={open}
       onCancel={onClose}
       footer={null}
-      width={560}
+      width={600}
       destroyOnClose
+      style={{ top: 60 }}
     >
       <Input
         placeholder="搜索步骤类型..."
-        prefix={<SearchOutlined />}
+        prefix={<SearchOutlined style={{ color: palette.textTertiary }} />}
         allowClear
         value={search}
         onChange={(e) => setSearch(e.target.value)}
-        style={{ marginBottom: 16 }}
+        variant="borderless"
+        style={{
+          background: 'rgba(0,0,0,0.04)',
+          borderRadius: tokens.radiusSm,
+          padding: '6px 12px',
+          marginBottom: 20,
+          fontSize: 14,
+        }}
       />
 
       {filtered.length === 0 ? (
-        <Empty description="无匹配的步骤类型" />
+        <Empty
+          description={
+            <span style={{ color: palette.textTertiary }}>无匹配的步骤类型</span>
+          }
+          style={{ padding: '40px 0' }}
+        />
       ) : (
-        Object.entries(grouped).map(([stage, items]) => (
-          <div key={stage} style={{ marginBottom: 16 }}>
-            <Text type="secondary" style={{ fontSize: 12, marginBottom: 8, display: 'block' }}>{stage}</Text>
-            <Row gutter={[8, 8]}>
-              {items.map(meta => (
-                <Col key={meta.type} xs={24} sm={12}>
-                  <TypeCard meta={meta} onClick={() => handleSelect(meta.type)} />
-                </Col>
-              ))}
-            </Row>
-          </div>
-        ))
+        <div style={{ maxHeight: 480, overflow: 'auto', marginRight: -4, paddingRight: 4 }}>
+          {stageOrder.filter(s => grouped[s]).map(stage => (
+            <div key={stage} style={{ marginBottom: 20 }}>
+              <div
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  color: palette.textTertiary,
+                  textTransform: 'uppercase',
+                  letterSpacing: '0.06em',
+                  marginBottom: 10,
+                  paddingLeft: 2,
+                }}
+              >
+                {stage}
+              </div>
+              <Row gutter={[10, 10]}>
+                {grouped[stage].map(meta => (
+                  <Col key={meta.type} xs={24} sm={12}>
+                    <TypeCard meta={meta} onClick={() => handleSelect(meta.type)} />
+                  </Col>
+                ))}
+              </Row>
+            </div>
+          ))}
+        </div>
       )}
     </Modal>
   );

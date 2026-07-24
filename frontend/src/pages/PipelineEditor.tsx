@@ -11,10 +11,12 @@ import { getPipeline, createPipeline, updatePipeline } from '../api/pipelines';
 import { getTemplates, createTemplate } from '../api/templates';
 import { usePipelineEditor } from '../hooks/usePipelineEditor';
 import YamlEditor from '../components/YamlEditor';
-import StepOutline from '../components/StepOutline';
+import PipelineCanvas from '../components/PipelineCanvas';
+import StepPalette from '../components/StepPalette';
 import StepConfigPanel from '../components/StepConfigPanel';
 import AddStepModal from '../components/AddStepModal';
 import PipelineHelpContent from '../components/PipelineHelpContent';
+import { STEP_TYPE_CONFIG } from '../utils/stepConfig';
 import type { StepDef } from '../types';
 import { palette, tokens } from '../theme';
 
@@ -54,7 +56,9 @@ const PipelineEditor: React.FC = () => {
   const [selectedStepIdx, setSelectedStepIdx] = useState<number | null>(null);
   const [configPanelOpen, setConfigPanelOpen] = useState(false);
   const [addStepModalOpen, setAddStepModalOpen] = useState(false);
+  const [addStepPosition, setAddStepPosition] = useState<number | null>(null);
   const [pendingAddType, setPendingAddType] = useState<string | null>(null);
+  const [paletteCollapsed, setPaletteCollapsed] = useState(false);
 
   // Params & env editing state
   const [paramsEditing, setParamsEditing] = useState(false);
@@ -164,18 +168,46 @@ const PipelineEditor: React.FC = () => {
   };
 
   // Step handlers
+  /** 从 AddStepModal 选择类型后 */
   const handleAddStep = (type: string) => {
     setPendingAddType(type);
     setAddStepModalOpen(false);
-    // Open config panel to configure the new step
-    setSelectedStepIdx(editor.pipelineDef?.steps.length ?? 0);
+    const pos = addStepPosition ?? editor.pipelineDef?.steps.length ?? 0;
+    setSelectedStepIdx(pos);
     setConfigPanelOpen(true);
+  };
+
+  /** 从 StepPalette 直接添加到末尾 */
+  const handleAddFromPalette = (type: string) => {
+    // 先添加一个默认步骤，再打开配置面板编辑
+    const defaults = STEP_TYPE_CONFIG[type]?.default;
+    const newStep: StepDef = { type, ...defaults } as StepDef;
+    if ('name' in newStep && defaults) {
+      newStep.name = defaults.name || type;
+    }
+    editor.addStep(newStep);
+    const idx = (editor.pipelineDef?.steps.length ?? 1) - 1;
+    setSelectedStepIdx(idx);
+    setConfigPanelOpen(true);
+  };
+
+  /** 在步骤之间插入 */
+  const handleAddBetween = (position: number) => {
+    setAddStepPosition(position);
+    setAddStepModalOpen(true);
+  };
+
+  /** 添加到最后 */
+  const handleAddEnd = () => {
+    setAddStepPosition(null);
+    setAddStepModalOpen(true);
   };
 
   const handleStepSave = (index: number, step: StepDef) => {
     if (pendingAddType) {
       editor.addStep(step, index);
       setPendingAddType(null);
+      setAddStepPosition(null);
     } else {
       editor.updateStep(index, step);
     }
@@ -290,44 +322,40 @@ const PipelineEditor: React.FC = () => {
       {/* Main content area */}
       {tab === 'builder' && editor.pipelineDef ? (
         <div style={{ display: 'flex', flex: 1, gap: 12, overflow: 'hidden' }}>
-          {/* Left: Step Outline */}
+          {/* Left: Step Palette */}
+          <StepPalette
+            collapsed={paletteCollapsed}
+            onToggle={() => setPaletteCollapsed(!paletteCollapsed)}
+            onAddType={handleAddFromPalette}
+            stepCount={editor.pipelineDef.steps.length}
+          />
+
+          {/* Canvas: Visual step flow */}
           <div style={{
-            width: 300, flexShrink: 0, display: 'flex', flexDirection: 'column',
-            background: palette.glassBg, borderRadius: tokens.radius, padding: 12,
-            border: `1px solid ${palette.glassBorder}`,
+            flex: 1, overflow: 'auto', borderRadius: tokens.radius,
+            background: palette.glassBg, border: `1px solid ${palette.glassBorder}`,
+            padding: '16px 10px',
           }}>
             {/* Params & Env quick edit */}
-            <div style={{ marginBottom: 8, display: 'flex', gap: 4 }}>
-              <Button size="small" type="default" onClick={openParamsEditor} style={{ flex: 1, fontSize: 12 }}>
-                参数 ({editor.pipelineDef.params?.length || 0})
+            <div style={{ marginBottom: 12, display: 'flex', gap: 8, justifyContent: 'center' }}>
+              <Button size="small" type="default" onClick={openParamsEditor} style={{ fontSize: 12 }}>
+                构建参数 {editor.pipelineDef.params?.length ? `(${editor.pipelineDef.params.length})` : ''}
               </Button>
-              <Button size="small" type="default" onClick={openEnvEditor} style={{ flex: 1, fontSize: 12 }}>
-                环境变量
+              <Button size="small" type="default" onClick={openEnvEditor} style={{ fontSize: 12 }}>
+                环境变量 {editor.pipelineDef.env ? `(${Object.keys(editor.pipelineDef.env).length})` : ''}
               </Button>
             </div>
 
-            <StepOutline
+            <PipelineCanvas
               steps={editor.pipelineDef.steps}
               selectedIndex={selectedStepIdx}
               onSelect={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
               onReorder={editor.reorderSteps}
-              onAdd={() => setAddStepModalOpen(true)}
+              onAddBetween={handleAddBetween}
+              onAddEnd={handleAddEnd}
               onEdit={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
               onDelete={handleDeleteStep}
               onDuplicate={editor.duplicateStep}
-            />
-          </div>
-
-          {/* Right: Read-only YAML preview */}
-          <div style={{
-            flex: 1, overflow: 'auto',
-            background: '#1c1c1e', borderRadius: tokens.radius, padding: 0,
-            border: `1px solid rgba(255,255,255,0.08)`,
-          }}>
-            <YamlEditor
-              value={editor.toYaml()}
-              readOnly
-              height="100%"
             />
           </div>
         </div>

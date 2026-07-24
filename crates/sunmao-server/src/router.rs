@@ -29,6 +29,8 @@ pub fn create_router(state: AppState) -> Router {
         .route("/builds/{id}", get(handlers::builds::get))
         .route("/builds/{id}/cancel", post(handlers::builds::cancel))
         .route("/builds/{id}/retry", post(handlers::builds::retry))
+        .route("/builds/{id}/approve", post(handlers::builds::approve))
+        .route("/builds/{id}/reject", post(handlers::builds::reject))
         .route("/builds/{id}/logs", get(handlers::logs::stream_logs))
         // 凭证管理
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
@@ -38,6 +40,10 @@ pub fn create_router(state: AppState) -> Router {
         .route("/templates/{id}", delete(handlers::templates::remove))
         // Gitee 集成
         .route("/gitee/branches", get(handlers::gitee::list_branches))
+        // Dashboard 统计
+        .route("/stats", get(handlers::stats::get_stats))
+        // 待审批列表
+        .route("/approvals", get(handlers::approvals::list))
         // 审计日志
         .route("/audit-logs", get(handlers::audit_logs::list))
         // 认证中间件（应用于所有 /api 路由）

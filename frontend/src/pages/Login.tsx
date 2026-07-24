@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { Form, Input, Button, Card, message, Typography } from 'antd';
-import { UserOutlined, LockOutlined } from '@ant-design/icons';
+import { UserOutlined, LockOutlined, RocketOutlined } from '@ant-design/icons';
 import client from '../api/client';
+import { palette, tokens } from '../theme';
 
 const { Title } = Typography;
 
@@ -13,7 +14,11 @@ interface LoginForm {
 
 const Login: React.FC = () => {
   const navigate = useNavigate();
+  const location = useLocation();
   const [loading, setLoading] = useState(false);
+
+  // 登录后回到原始页面
+  const from = (location.state as { from?: string })?.from || '/';
 
   const onFinish = async (values: LoginForm) => {
     setLoading(true);
@@ -22,7 +27,7 @@ const Login: React.FC = () => {
       localStorage.setItem('sunmao_token', data.token);
       localStorage.setItem('sunmao_user', data.username);
       message.success('登录成功');
-      navigate('/');
+      navigate(from, { replace: true });
     } catch (e: unknown) {
       const err = e as Error;
       message.error(err.message || '登录失败');
@@ -38,13 +43,38 @@ const Login: React.FC = () => {
         justifyContent: 'center',
         alignItems: 'center',
         minHeight: '100vh',
-        background: '#f0f2f5',
       }}
     >
-      <Card style={{ width: 380, boxShadow: '0 2px 8px rgba(0,0,0,0.09)' }}>
-        <div style={{ textAlign: 'center', marginBottom: 24 }}>
+      <Card
+        style={{
+          width: 400,
+          background: palette.glassBgStrong,
+          backdropFilter: tokens.blurStrong,
+          WebkitBackdropFilter: tokens.blurStrong,
+          border: `1px solid ${palette.glassBorder}`,
+          boxShadow: tokens.shadowLg,
+          borderRadius: tokens.radiusLg,
+        }}
+      >
+        <div style={{ textAlign: 'center', marginBottom: 28 }}>
+          <div
+            style={{
+              width: 52,
+              height: 52,
+              margin: '0 auto 12px',
+              borderRadius: tokens.radius,
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              background: palette.primary,
+              color: '#fff',
+              fontSize: 26,
+            }}
+          >
+            <RocketOutlined />
+          </div>
           <Title level={3} style={{ marginBottom: 4 }}>
-            SunMao CI/CD
+            <span className="sm-brand">SunMao</span> CI/CD
           </Title>
           <Typography.Text type="secondary">
             构建管理平台

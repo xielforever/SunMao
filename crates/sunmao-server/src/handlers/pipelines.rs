@@ -2,10 +2,12 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::{Extension, Json};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::middleware::audit::log_audit;
+use crate::middleware::auth::Claims;
 use sunmao_shared::dto::{CreatePipelineRequest, ListResponse, PaginationParams, PipelineResponse, UpdatePipelineRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Pipeline;
@@ -55,6 +57,7 @@ pub async fn get(
 pub async fn create(
     State(state): State<AppState>,
     Path(project_id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
     Json(req): Json<CreatePipelineRequest>,
 ) -> AppResult<(StatusCode, Json<PipelineResponse>)> {
     if req.name.trim().is_empty() {
@@ -99,6 +102,10 @@ pub async fn create(
         sunmao_shared::AppError::from(e)
     })?;
 
+    // 审计日志
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "create_pipeline", "pipeline", Some(&pipeline.id.to_string()), &username).await;
+
     Ok((StatusCode::CREATED, Json(PipelineResponse::from(pipeline))))
 }
 
@@ -106,6 +113,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
     Json(req): Json<UpdatePipelineRequest>,
 ) -> AppResult<Json<PipelineResponse>> {
     // 解析新 YAML（如果提供）
@@ -139,6 +147,10 @@ pub async fn update(
     .await?
     .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("pipeline {} not found", id)))?;
 
+    // 审计日志
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "update_pipeline", "pipeline", Some(&pipeline.id.to_string()), &username).await;
+
     Ok(Json(PipelineResponse::from(pipeline)))
 }
 
@@ -146,6 +158,7 @@ pub async fn update(
 pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
     let result = sqlx::query("DELETE FROM pipelines WHERE id = $1")
         .bind(id)
@@ -155,6 +168,10 @@ pub async fn remove(
     if result.rows_affected() == 0 {
         return Err(sunmao_shared::AppError::NotFound(format!("pipeline {} not found", id)));
     }
+
+    // 审计日志
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "delete_pipeline", "pipeline", Some(&id.to_string()), &username).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

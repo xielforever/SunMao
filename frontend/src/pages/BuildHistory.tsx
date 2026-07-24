@@ -1,21 +1,40 @@
 import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Button, Space } from 'antd';
-import { ArrowLeftOutlined } from '@ant-design/icons';
+import { Table, Button, Space, Select, Input } from 'antd';
+import { ArrowLeftOutlined, SearchOutlined } from '@ant-design/icons';
 import { getBuilds } from '../api/builds';
+import type { BuildFilters } from '../api/builds';
 import StatusBadge from '../components/StatusBadge';
 import type { Build } from '../types';
 import dayjs from 'dayjs';
+
+const STATUS_OPTIONS = [
+  { value: 'pending', label: 'Pending' },
+  { value: 'running', label: 'Running' },
+  { value: 'success', label: 'Success' },
+  { value: 'failed', label: 'Failed' },
+  { value: 'cancelled', label: 'Cancelled' },
+  { value: 'waiting', label: 'Waiting' },
+];
 
 const BuildHistory: React.FC = () => {
   const { pipelineId } = useParams<{ pipelineId: string }>();
   const navigate = useNavigate();
   const [page, setPage] = useState(1);
+  const [statusFilter, setStatusFilter] = useState<string | undefined>();
+  const [branchFilter, setBranchFilter] = useState<string | undefined>();
+
+  const filters: BuildFilters = {
+    page,
+    page_size: 20,
+    status: statusFilter,
+    branch: branchFilter || undefined,
+  };
 
   const { data, isLoading } = useQuery({
-    queryKey: ['builds', pipelineId, page],
-    queryFn: () => getBuilds(pipelineId!, page),
+    queryKey: ['builds', pipelineId, filters],
+    queryFn: () => getBuilds(pipelineId!, filters),
     enabled: !!pipelineId,
     refetchInterval: 5000,
   });
@@ -27,7 +46,7 @@ const BuildHistory: React.FC = () => {
       key: 'number',
       width: 60,
       render: (n: number, record: Build) => (
-        <a onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+        <a className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
       ),
     },
     {
@@ -37,21 +56,27 @@ const BuildHistory: React.FC = () => {
       width: 100,
       render: (s: string) => <StatusBadge status={s} />,
     },
-    { title: '分支', dataIndex: 'branch', key: 'branch', width: 100 },
+    { title: '分支', dataIndex: 'branch', key: 'branch', width: 120 },
     {
       title: 'Commit',
       dataIndex: 'commit_sha',
       key: 'commit_sha',
       width: 100,
-      render: (v: string | null) => (v ? v.slice(0, 8) : '-'),
+      render: (v: string | null) => (v ? <span className="sm-mono">{v.slice(0, 8)}</span> : '-'),
     },
     { title: '提交信息', dataIndex: 'commit_msg', key: 'commit_msg', ellipsis: true },
-    { title: '触发', dataIndex: 'triggered_by', key: 'triggered_by', width: 80 },
+    {
+      title: '触发',
+      dataIndex: 'triggered_by',
+      key: 'triggered_by',
+      width: 80,
+      render: (v: string) => v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v,
+    },
     {
       title: '开始时间',
       dataIndex: 'started_at',
       key: 'started_at',
-      width: 160,
+      width: 150,
       render: (v: string | null) => (v ? dayjs(v).format('MM-DD HH:mm:ss') : '-'),
     },
     {
@@ -73,7 +98,25 @@ const BuildHistory: React.FC = () => {
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
           </Button>
-          <h2 style={{ margin: 0 }}>构建历史</h2>
+          <h2 className="sm-page-title" style={{ margin: 0 }}>构建历史</h2>
+        </Space>
+        <Space>
+          <Select
+            placeholder="按状态过滤"
+            allowClear
+            style={{ width: 130 }}
+            value={statusFilter}
+            onChange={(v) => { setStatusFilter(v); setPage(1); }}
+            options={STATUS_OPTIONS}
+          />
+          <Input
+            placeholder="按分支过滤"
+            allowClear
+            style={{ width: 140 }}
+            prefix={<SearchOutlined />}
+            value={branchFilter}
+            onChange={(e) => { setBranchFilter(e.target.value); setPage(1); }}
+          />
         </Space>
       </div>
 

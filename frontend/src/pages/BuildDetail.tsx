@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Descriptions, Space, message, Card, Steps, Popconfirm, Tabs } from 'antd';
-import { ArrowLeftOutlined, StopOutlined, ReloadOutlined } from '@ant-design/icons';
-import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl } from '../api/builds';
+import { Button, Descriptions, Space, message, Card, Steps, Popconfirm, Tabs, Modal, Input } from 'antd';
+import { ArrowLeftOutlined, StopOutlined, ReloadOutlined, CheckOutlined, CloseOutlined } from '@ant-design/icons';
+import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl, approveBuild, rejectBuild } from '../api/builds';
 import { useSSE } from '../hooks/useSSE';
 import LogViewer from '../components/LogViewer';
 import StatusBadge from '../components/StatusBadge';
@@ -13,14 +13,16 @@ const BuildDetail: React.FC = () => {
   const { buildId } = useParams<{ buildId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const [approvalOpen, setApprovalOpen] = useState<false | 'approve' | 'reject'>(false);
+  const [approvalComment, setApprovalComment] = useState('');
 
-  const { data: build } = useQuery({
+  const { data: build, isLoading } = useQuery({
     queryKey: ['build', buildId],
     queryFn: () => getBuild(buildId!),
     enabled: !!buildId,
     refetchInterval: (query) => {
       const status = query.state.data?.status;
-      return status === 'pending' || status === 'running' ? 3000 : false;
+      return status === 'pending' || status === 'running' || status === 'waiting' ? 3000 : false;
     },
   });
 
@@ -47,12 +49,37 @@ const BuildDetail: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  const approvalMut = useMutation({
+    mutationFn: (args: { decision: 'approve' | 'reject'; comment?: string }) =>
+      args.decision === 'approve'
+        ? approveBuild(buildId!, args.comment)
+        : rejectBuild(buildId!, args.comment),
+    onSuccess: (_data, args) => {
+      message.success(args.decision === 'approve' ? '已批准' : '已拒绝');
+      setApprovalOpen(false);
+      setApprovalComment('');
+      queryClient.invalidateQueries({ queryKey: ['build', buildId] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
   const stepStatusMap: Record<string, 'wait' | 'process' | 'finish' | 'error'> = {
     pending: 'wait',
     running: 'process',
     success: 'finish',
     failed: 'error',
     cancelled: 'wait',
+    waiting: 'process',
+    skipped: 'wait',
+  };
+
+  const formatStepDuration = (step: { started_at: string | null; finished_at: string | null }): string => {
+    if (!step.started_at) return '';
+    const start = dayjs(step.started_at);
+    const end = step.finished_at ? dayjs(step.finished_at) : dayjs();
+    const secs = end.diff(start, 'second');
+    if (secs >= 60) return `${Math.floor(secs / 60)}m${secs % 60}s`;
+    return `${secs}s`;
   };
 
   return (
@@ -62,7 +89,9 @@ const BuildDetail: React.FC = () => {
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
           </Button>
-          <h2 style={{ margin: 0 }}>构建 #{build?.number ?? ''}</h2>
+          <h2 className="sm-page-title" style={{ margin: 0 }}>
+            构建 <span className="sm-mono">#{build?.number ?? ''}</span>
+          </h2>
           {build && <StatusBadge status={build.status} />}
         </Space>
         {isRunning && (
@@ -71,6 +100,26 @@ const BuildDetail: React.FC = () => {
               取消构建
             </Button>
           </Popconfirm>
+        )}
+        {build?.status === 'waiting' && (
+          <Space>
+            <Button
+              type="primary"
+              icon={<CheckOutlined />}
+              loading={approvalMut.isPending}
+              onClick={() => { setApprovalComment(''); setApprovalOpen('approve'); }}
+            >
+              批准
+            </Button>
+            <Button
+              danger
+              icon={<CloseOutlined />}
+              loading={approvalMut.isPending}
+              onClick={() => { setApprovalComment(''); setApprovalOpen('reject'); }}
+            >
+              拒绝
+            </Button>
+          </Space>
         )}
         {(build?.status === 'failed' || build?.status === 'cancelled') && (
           <Button
@@ -88,7 +137,9 @@ const BuildDetail: React.FC = () => {
         <Card size="small" style={{ marginBottom: 16 }}>
           <Descriptions column={3} size="small">
             <Descriptions.Item label="分支">{build.branch}</Descriptions.Item>
-            <Descriptions.Item label="Commit">{build.commit_sha?.slice(0, 8) || '-'}</Descriptions.Item>
+            <Descriptions.Item label="Commit">
+              <span className="sm-mono">{build.commit_sha?.slice(0, 8) || '-'}</span>
+            </Descriptions.Item>
             <Descriptions.Item label="触发方式">{build.triggered_by}</Descriptions.Item>
             <Descriptions.Item label="开始时间">
               {build.started_at ? dayjs(build.started_at).format('HH:mm:ss') : '-'}
@@ -107,7 +158,11 @@ const BuildDetail: React.FC = () => {
             size="small"
             items={build.steps.map((s) => ({
               title: s.step_name,
-              description: s.step_type,
+              description: [
+                s.step_type,
+                s.started_at ? dayjs(s.started_at).format('HH:mm:ss') : null,
+                formatStepDuration(s) ? `耗时 ${formatStepDuration(s)}` : null,
+              ].filter(Boolean).join(' · '),
               status: stepStatusMap[s.status] || 'wait',
             }))}
           />
@@ -129,8 +184,28 @@ const BuildDetail: React.FC = () => {
         )}
         <LogViewer
           lines={activeStep === 'all' ? lines : lines.filter((l) => l.data.step_name === activeStep)}
+          buildNumber={build?.number}
+          loading={isLoading}
         />
       </Card>
+
+      <Modal
+        title={approvalOpen === 'reject' ? '拒绝审批' : '批准审批'}
+        open={!!approvalOpen}
+        onOk={() => approvalOpen && approvalMut.mutate({ decision: approvalOpen, comment: approvalComment || undefined })}
+        onCancel={() => setApprovalOpen(false)}
+        confirmLoading={approvalMut.isPending}
+        okText={approvalOpen === 'reject' ? '确认拒绝' : '确认批准'}
+        okButtonProps={{ danger: approvalOpen === 'reject' }}
+        cancelText="取消"
+      >
+        <Input.TextArea
+          rows={3}
+          placeholder="审批备注（可选）"
+          value={approvalComment}
+          onChange={(e) => setApprovalComment(e.target.value)}
+        />
+      </Modal>
     </div>
   );
 };

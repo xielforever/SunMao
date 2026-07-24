@@ -2,34 +2,53 @@
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::{Extension, Json};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use sunmao_shared::dto::{CreateProjectRequest, ListResponse, PaginationParams, ProjectResponse, UpdateProjectRequest};
+use crate::middleware::audit::log_audit;
+use crate::middleware::auth::Claims;
+use sunmao_shared::dto::{CreateProjectRequest, ListResponse, ProjectQuery, ProjectResponse, UpdateProjectRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Project;
 
 /// GET /api/projects
 pub async fn list(
     State(state): State<AppState>,
-    Query(pagination): Query<PaginationParams>,
+    Query(query): Query<ProjectQuery>,
 ) -> AppResult<Json<ListResponse<ProjectResponse>>> {
-    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM projects")
-        .fetch_one(&state.db)
-        .await?;
+    let mut count_qb = sqlx::QueryBuilder::new(
+        "SELECT COUNT(*) FROM projects"
+    );
+    if let Some(ref search) = query.search {
+        count_qb.push(" WHERE (name ILIKE ");
+        count_qb.push_bind(format!("%{}%", search));
+        count_qb.push(" OR description ILIKE ");
+        count_qb.push_bind(format!("%{}%", search));
+        count_qb.push(")");
+    }
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.db).await?;
 
-    let rows = sqlx::query_as::<_, Project>(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects ORDER BY created_at DESC LIMIT $1 OFFSET $2"
-    )
-    .bind(pagination.limit())
-    .bind(pagination.offset())
-    .fetch_all(&state.db)
-    .await?;
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects"
+    );
+    if let Some(ref search) = query.search {
+        qb.push(" WHERE (name ILIKE ");
+        qb.push_bind(format!("%{}%", search));
+        qb.push(" OR description ILIKE ");
+        qb.push_bind(format!("%{}%", search));
+        qb.push(")");
+    }
+    qb.push(" ORDER BY created_at DESC LIMIT ");
+    qb.push_bind(query.limit());
+    qb.push(" OFFSET ");
+    qb.push_bind(query.offset());
+
+    let rows: Vec<Project> = qb.build_query_as().fetch_all(&state.db).await?;
 
     let items = rows.into_iter().map(ProjectResponse::from).collect();
 
-    Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
+    Ok(Json(ListResponse { items, total, page: query.page, page_size: query.limit() }))
 }
 
 /// GET /api/projects/:id
@@ -51,6 +70,7 @@ pub async fn get(
 /// POST /api/projects
 pub async fn create(
     State(state): State<AppState>,
+    claims: Option<Extension<Claims>>,
     Json(req): Json<CreateProjectRequest>,
 ) -> AppResult<(StatusCode, Json<ProjectResponse>)> {
     // 校验必填字段
@@ -82,6 +102,10 @@ pub async fn create(
         sunmao_shared::AppError::from(e)
     })?;
 
+    // 审计日志
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "create_project", "project", Some(&project.id.to_string()), &username).await;
+
     Ok((StatusCode::CREATED, Json(ProjectResponse::from(project))))
 }
 
@@ -89,6 +113,7 @@ pub async fn create(
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
     Json(req): Json<UpdateProjectRequest>,
 ) -> AppResult<Json<ProjectResponse>> {
     // 先确认存在
@@ -118,6 +143,10 @@ pub async fn update(
     .fetch_one(&state.db)
     .await?;
 
+    // 审计日志
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "update_project", "project", Some(&project.id.to_string()), &username).await;
+
     Ok(Json(ProjectResponse::from(project)))
 }
 
@@ -125,7 +154,14 @@ pub async fn update(
 pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
+    // 获取项目信息用于审计
+    let project: Option<(String,)> = sqlx::query_as("SELECT name FROM projects WHERE id = $1")
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+
     let result = sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(id)
         .execute(&state.db)
@@ -133,6 +169,12 @@ pub async fn remove(
 
     if result.rows_affected() == 0 {
         return Err(sunmao_shared::AppError::NotFound(format!("project {} not found", id)));
+    }
+
+    // 审计日志
+    if project.is_some() {
+        let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+        log_audit(&state, "delete_project", "project", Some(&id.to_string()), &username).await;
     }
 
     Ok(StatusCode::NO_CONTENT)

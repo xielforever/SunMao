@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 // ─── 通用 ───────────────────────────────────────────────
@@ -154,6 +155,17 @@ impl From<crate::models::Pipeline> for PipelineResponse {
 pub struct TriggerBuildRequest {
     #[serde(default = "default_branch")]
     pub branch: String,
+    /// 构建参数（name -> value）
+    #[serde(default)]
+    pub params: HashMap<String, String>,
+}
+
+/// 审批（approve/reject）请求
+#[derive(Debug, Default, Deserialize)]
+pub struct ApprovalRequest {
+    /// 审批备注（可选）
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 /// 构建响应
@@ -170,6 +182,7 @@ pub struct BuildResponse {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub params: serde_json::Value,
     pub steps: Vec<BuildStepResponse>,
 }
 
@@ -214,9 +227,124 @@ impl BuildResponse {
             started_at: build.started_at,
             finished_at: build.finished_at,
             created_at: build.created_at,
+            params: build.params,
             steps: steps.into_iter().map(BuildStepResponse::from).collect(),
         }
     }
+}
+
+// ─── Query Parameters ────────────────────────────────────
+
+/// 构建列表查询参数（含分页与过滤）
+#[derive(Debug, Deserialize)]
+pub struct BuildQuery {
+    #[serde(default = "default_page")]
+    pub page: i64,
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+    /// 按状态过滤（pending/running/success/failed/cancelled/waiting）
+    pub status: Option<String>,
+    /// 按分支过滤
+    pub branch: Option<String>,
+}
+
+impl BuildQuery {
+    pub fn offset(&self) -> i64 {
+        (self.page.max(1) - 1) * self.limit()
+    }
+    pub fn limit(&self) -> i64 {
+        self.page_size.clamp(1, 100)
+    }
+}
+
+/// 项目列表查询参数（含分页与搜索）
+#[derive(Debug, Deserialize)]
+pub struct ProjectQuery {
+    #[serde(default = "default_page")]
+    pub page: i64,
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+    /// 按名称/描述模糊搜索
+    pub search: Option<String>,
+}
+
+impl ProjectQuery {
+    pub fn offset(&self) -> i64 {
+        (self.page.max(1) - 1) * self.limit()
+    }
+    pub fn limit(&self) -> i64 {
+        self.page_size.clamp(1, 100)
+    }
+}
+
+/// 审计日志查询参数（含分页与过滤）
+#[derive(Debug, Deserialize)]
+pub struct AuditLogQuery {
+    #[serde(default = "default_page")]
+    pub page: i64,
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+    pub username: Option<String>,
+    pub action: Option<String>,
+    pub resource: Option<String>,
+}
+
+impl AuditLogQuery {
+    pub fn offset(&self) -> i64 {
+        (self.page.max(1) - 1) * self.limit()
+    }
+    pub fn limit(&self) -> i64 {
+        self.page_size.clamp(1, 100)
+    }
+}
+
+// ─── Dashboard Stats ────────────────────────────────────
+
+/// Dashboard 统计数据
+#[derive(Debug, Serialize)]
+pub struct StatsResponse {
+    pub projects: i64,
+    pub pipelines: i64,
+    pub builds_today: i64,
+    pub running: i64,
+    pub waiting: i64,
+    pub success_rate_30d: f64,
+    pub recent_builds: Vec<RecentBuildItem>,
+}
+
+/// 最近构建项（跨管道聚合）
+#[derive(Debug, Serialize)]
+pub struct RecentBuildItem {
+    pub id: Uuid,
+    pub pipeline_id: Uuid,
+    pub project_id: Uuid,
+    pub number: i32,
+    pub status: String,
+    pub branch: String,
+    pub triggered_by: String,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub pipeline_name: String,
+    pub project_name: String,
+}
+
+/// 待审批列表项
+#[derive(Debug, Serialize)]
+pub struct PendingApprovalItem {
+    pub id: Uuid,
+    pub pipeline_id: Uuid,
+    pub project_id: Uuid,
+    pub number: i32,
+    pub branch: String,
+    pub triggered_by: String,
+    pub created_at: DateTime<Utc>,
+    pub pipeline_name: String,
+    pub project_name: String,
+    pub step_name: String,
+    pub prompt: Option<String>,
+    pub approvers: Option<Vec<String>>,
+    pub waiting_since: Option<DateTime<Utc>>,
 }
 
 // ─── Credentials ────────────────────────────────────────

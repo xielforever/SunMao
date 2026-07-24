@@ -1,9 +1,16 @@
 import client from './client';
 import type { Build, BuildStep, PaginatedResponse } from '../types';
 
-export async function getBuilds(pipelineId: string, page = 1, pageSize = 20): Promise<PaginatedResponse<Build>> {
+export interface BuildFilters {
+  page?: number;
+  page_size?: number;
+  status?: string;
+  branch?: string;
+}
+
+export async function getBuilds(pipelineId: string, filters: BuildFilters = {}): Promise<PaginatedResponse<Build>> {
   const { data } = await client.get(`/pipelines/${pipelineId}/builds`, {
-    params: { page, page_size: pageSize },
+    params: { page: filters.page ?? 1, page_size: filters.page_size ?? 20, status: filters.status, branch: filters.branch },
   });
   return data;
 }
@@ -24,4 +31,12 @@ export async function retryBuild(id: string): Promise<Build & { steps: BuildStep
 
 export function getBuildLogsUrl(buildId: string): string {
   return `/api/builds/${buildId}/logs`;
+}
+
+export async function approveBuild(id: string, comment?: string): Promise<void> {
+  await client.post(`/builds/${id}/approve`, { comment });
+}
+
+export async function rejectBuild(id: string, comment?: string): Promise<void> {
+  await client.post(`/builds/${id}/reject`, { comment });
 }

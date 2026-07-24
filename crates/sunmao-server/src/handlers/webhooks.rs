@@ -8,6 +8,7 @@ use axum::Json;
 use serde::Deserialize;
 
 use crate::app_state::AppState;
+use crate::middleware::audit::log_audit;
 use sunmao_shared::error::AppResult;
 
 /// Gitee Push Event 载荷（仅提取需要的字段）
@@ -156,6 +157,9 @@ pub async fn gitee_push(
                 .await?;
             }
         }
+
+        // 审计日志
+        log_audit(&state, "trigger_build", "build", Some(&build.0.to_string()), "webhook").await;
 
         tracing::info!(
             pipeline_id = %pipeline_id,

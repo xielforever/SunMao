@@ -1,9 +1,9 @@
 import client from './client';
 import type { Project, PaginatedResponse } from '../types';
 
-export async function getProjects(page = 1, pageSize = 20): Promise<PaginatedResponse<Project>> {
+export async function getProjects(page = 1, pageSize = 20, search?: string): Promise<PaginatedResponse<Project>> {
   const { data } = await client.get('/projects', {
-    params: { page, page_size: pageSize },
+    params: { page, page_size: pageSize, search },
   });
   return data;
 }

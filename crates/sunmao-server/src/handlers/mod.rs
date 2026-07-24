@@ -12,4 +12,6 @@ pub mod logs;
 pub mod pipelines;
 pub mod projects;
 pub mod templates;
+pub mod approvals;
+pub mod stats;
 pub mod webhooks;

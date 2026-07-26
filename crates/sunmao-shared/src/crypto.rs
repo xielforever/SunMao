@@ -3,7 +3,7 @@
 //! 使用 AES-256-GCM 对敏感凭证数据进行加密/解密。
 //! 加密密钥从环境变量 `SUNMAO_ENCRYPTION_KEY` 读取（64 字符 hex = 32 字节）。
 
-use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -47,30 +47,15 @@ fn hex_to_bytes_32(hex: &str) -> Option<[u8; 32]> {
 pub fn encrypt(plaintext: &str, key: &[u8; 32]) -> Result<String, CryptoError> {
     let cipher = Aes256Gcm::new(key.into());
 
-    // 生成随机 12 字节 nonce
-    let nonce_bytes: [u8; 12] = {
-        let mut buf = [0u8; 12];
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let seed_u64 = seed.as_nanos() as u64;
-        for (i, b) in buf.iter_mut().enumerate() {
-            let val = seed_u64
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add((i as u64).wrapping_mul(1442695040888963407));
-            *b = (val >> 16) as u8;
-        }
-        buf
-    };
-
-    let nonce = Nonce::from_slice(&nonce_bytes);
+    // 生成密码学随机 12 字节 nonce（OsRng）
+    let nonce = Aes256Gcm::generate_nonce(&mut OsRng);
     let ciphertext = cipher
-        .encrypt(nonce, plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|_| CryptoError::EncryptionFailed)?;
 
     // nonce || ciphertext
     let mut combined = Vec::with_capacity(12 + ciphertext.len());
-    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(&nonce);
     combined.extend_from_slice(&ciphertext);
 
     Ok(BASE64.encode(&combined))
@@ -112,6 +97,8 @@ pub fn encrypt_sensitive_fields(
             if key_lower.contains("password")
                 || key_lower.contains("token")
                 || key_lower.contains("secret")
+                || key_lower.contains("private_key")
+                || key_lower.contains("passphrase")
             {
                 if let Some(plain) = v.as_str() {
                     // 跳过已加密的值（以 "enc:" 前缀标识）

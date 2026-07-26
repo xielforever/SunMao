@@ -30,7 +30,10 @@ export async function retryBuild(id: string): Promise<Build & { steps: BuildStep
 }
 
 export function getBuildLogsUrl(buildId: string): string {
-  return `/api/builds/${buildId}/logs`;
+  // EventSource 无法设置 Authorization 头，通过 query 参数携带 token（后端中间件支持回退）
+  const token = localStorage.getItem('sunmao_token');
+  const base = `/api/builds/${buildId}/logs`;
+  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
 }
 
 export async function approveBuild(id: string, comment?: string): Promise<void> {

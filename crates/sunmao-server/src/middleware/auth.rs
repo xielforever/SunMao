@@ -1,6 +1,7 @@
 //! JWT 认证中间件
 //!
 //! 从 Authorization: Bearer <token> 提取并验证 JWT。
+//! Header 缺失时回退从 URL query 参数 `token` 提取（供 EventSource 等无法设置请求头的客户端使用）。
 //! 当 auth.enabled = false 时跳过验证（开发模式）。
 
 use axum::extract::{Request, State};
@@ -41,23 +42,26 @@ pub async fn auth_middleware(
 
     let jwt_secret = &state.config.auth.jwt_secret;
 
-    // 提取 Authorization header
+    // 提取 Authorization header，缺失时回退到 query 参数 token（EventSource 无法设置请求头）
     let auth_header = req
         .headers()
         .get("Authorization")
         .and_then(|v| v.to_str().ok());
 
     let token = match auth_header {
-        Some(header) if header.starts_with("Bearer ") => &header[7..],
-        _ => {
-            return Err(unauthorized_response("Missing or invalid Authorization header"));
-        }
+        Some(header) if header.starts_with("Bearer ") => header[7..].to_string(),
+        _ => match extract_query_token(req.uri().query()) {
+            Some(token) => token,
+            None => {
+                return Err(unauthorized_response("Missing or invalid Authorization header"));
+            }
+        },
     };
 
     // 验证 JWT
     let validation = Validation::new(Algorithm::HS256);
     match decode::<Claims>(
-        token,
+        &token,
         &DecodingKey::from_secret(jwt_secret.as_bytes()),
         &validation,
     ) {
@@ -72,6 +76,17 @@ pub async fn auth_middleware(
             Err(unauthorized_response("Invalid or expired token"))
         }
     }
+}
+
+/// 从 URL query 串中提取 token 参数
+///
+/// 仅作为 Authorization header 的回退路径，主要服务 SSE 日志流。
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    query?
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("token="))
+        .filter(|v| !v.is_empty())
+        .map(|v| v.to_string())
 }
 
 /// 生成 401 响应

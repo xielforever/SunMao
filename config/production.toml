@@ -1,3 +1,7 @@
+# SunMao 生产配置
+# 敏感项通过环境变量注入: DATABASE_URL, SUNMAO_JWT_SECRET,
+# SUNMAO_ADMIN_PASSWORD, SUNMAO_ENCRYPTION_KEY, SUNMAO_WEBHOOK_SECRET
+
 [server]
 host = "0.0.0.0"
 port = 8080
@@ -9,15 +13,22 @@ max_connections = 10
 min_connections = 2
 
 [executor]
+work_dir = "/tmp/sunmao-builds"
+kaniko_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2"
+git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
+build_namespace = "sunmao-builds"
 max_concurrent = 3
-queue_size = 16
-poll_interval_secs = 2
 
-[kaniko]
-image = "swr.cn-north-4.myhuaweicloud.com/sunmao/kaniko-executor:v1.23.2"
-namespace = "sunmao-builds"
-default_timeout_secs = 600
+[gitee]
+api_base = "https://gitee.com/api/v5"
+# webhook_secret 通过环境变量 SUNMAO_WEBHOOK_SECRET 注入
 
 [swr]
-registry = "swr.cn-north-4.myhuaweicloud.com"
-organization = "sunmao"
+region = "cn-east-2"
+registry = "swr.cn-east-2.myhuaweicloud.com"
+organization = "dx_x2era"
+
+[auth]
+enabled = true
+token_expiry_secs = 86400
+# jwt_secret / admin 密码通过环境变量注入

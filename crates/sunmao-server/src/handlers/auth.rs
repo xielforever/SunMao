@@ -35,8 +35,10 @@ pub async fn login(
 ) -> AppResult<(StatusCode, Json<LoginResponse>)> {
     let auth_config = &state.config.auth;
 
-    // 验证用户名密码
-    if req.username != auth_config.admin_username || req.password != auth_config.admin_password {
+    // 验证用户名密码（恒定时间比较，防时序侧信道探测）
+    let username_ok = constant_time_eq(req.username.as_bytes(), auth_config.admin_username.as_bytes());
+    let password_ok = constant_time_eq(req.password.as_bytes(), auth_config.admin_password.as_bytes());
+    if !(username_ok & password_ok) {
         return Err(sunmao_shared::AppError::Unauthorized(
             "Invalid username or password".into(),
         ));
@@ -54,4 +56,16 @@ pub async fn login(
             username: req.username,
         }),
     ))
+}
+
+/// 恒定时间字节比较
+///
+/// 逐字节异或累积，避免提前短路泄露匹配前缀长度。
+/// 长度不同时仍遍历输入全部字节后返回 false。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (i, &byte) in a.iter().enumerate() {
+        diff |= (byte ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
 }

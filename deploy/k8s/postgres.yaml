@@ -1,0 +1,110 @@
+# PostgreSQL 持久化部署清单
+#
+# StatefulSet + PVC（CCE csi-disk 云硬盘）+ Service，替代此前的手工 Deployment。
+# 依赖 sunmao-db-secret（见 swr-secret.yaml 模板，含 username/password/database/url）。
+#
+# 切换步骤（低峰执行）：
+#   1. pg_dump 备份现有数据：
+#      kubectl exec -n sunmao-system <old-pg-pod> -- pg_dump -U sunmao sunmao > backup.sql
+#   2. kubectl apply -f postgres.yaml（Service 名不变，DNS postgres.sunmao-system.svc 保持）
+#   3. 恢复数据：kubectl exec -i -n sunmao-system postgres-0 -- psql -U sunmao sunmao < backup.sql
+#   4. 验证 server /readyz 返回 200
+#   5. 删除旧的手工 postgres Deployment
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: sunmao-system
+  labels:
+    app: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: sunmao-system
+  labels:
+    app: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      imagePullSecrets:
+        - name: swr-pull-secret
+      containers:
+        - name: postgres
+          image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/postgres:16-alpine
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_USER
+              valueFrom:
+                secretKeyRef:
+                  name: sunmao-db-secret
+                  key: username
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: sunmao-db-secret
+                  key: password
+            - name: POSTGRES_DB
+              valueFrom:
+                secretKeyRef:
+                  name: sunmao-db-secret
+                  key: database
+            # 数据放子目录，避免 lost+found 干扰 initdb
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - pg_isready -U "$POSTGRES_USER" -d "$POSTGRES_DB"
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        storageClassName: csi-disk
+        resources:
+          requests:
+            storage: 20Gi

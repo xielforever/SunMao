@@ -240,11 +240,11 @@ impl Default for SwrConfig {
 }
 
 fn default_swr_region() -> String {
-    "cn-north-4".to_string()
+    "cn-east-2".to_string()
 }
 
 fn default_swr_registry() -> String {
-    "swr.cn-north-4.myhuaweicloud.com".to_string()
+    "swr.cn-east-2.myhuaweicloud.com".to_string()
 }
 
 /// 认证配置
@@ -320,6 +320,15 @@ impl AppConfig {
         // 环境变量覆盖
         let config = Self::apply_env_overrides(config);
 
+        // 打印关键生效配置，便于发现配置段/键名不匹配导致的静默回落
+        info!(
+            kaniko_image = %config.executor.kaniko_image,
+            git_image = %config.executor.git_image,
+            build_namespace = %config.executor.build_namespace,
+            auth_enabled = config.auth.enabled,
+            "Effective config loaded"
+        );
+
         Ok(config)
     }
 
@@ -350,6 +359,21 @@ impl AppConfig {
         // 启用认证覆盖
         if let Ok(enabled) = std::env::var("SUNMAO_AUTH_ENABLED") {
             config.auth.enabled = enabled == "true" || enabled == "1";
+        }
+
+        // 管理员账号覆盖
+        if let Ok(username) = std::env::var("SUNMAO_ADMIN_USERNAME") {
+            config.auth.admin_username = username;
+        }
+
+        // 管理员密码覆盖
+        if let Ok(password) = std::env::var("SUNMAO_ADMIN_PASSWORD") {
+            config.auth.admin_password = password;
+        }
+
+        // Gitee Webhook 密钥覆盖
+        if let Ok(secret) = std::env::var("SUNMAO_WEBHOOK_SECRET") {
+            config.gitee.webhook_secret = secret;
         }
 
         config

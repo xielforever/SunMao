@@ -29,6 +29,19 @@ pub enum PipelineEvent {
         step_name: String,
         success: bool,
     },
+    /// 步骤等待人工审批（suspend-to-DB）
+    StepWaiting {
+        build_id: Uuid,
+        step_name: String,
+        step_order: i16,
+        prompt: Option<String>,
+    },
+    /// 步骤被跳过（when 条件为假）
+    StepSkipped {
+        build_id: Uuid,
+        step_name: String,
+        step_order: i16,
+    },
     /// 构建完成
     BuildFinished {
         build_id: Uuid,
@@ -44,6 +57,8 @@ impl PipelineEvent {
             Self::StepStarted { build_id, .. } => *build_id,
             Self::LogOutput { build_id, .. } => *build_id,
             Self::StepFinished { build_id, .. } => *build_id,
+            Self::StepWaiting { build_id, .. } => *build_id,
+            Self::StepSkipped { build_id, .. } => *build_id,
             Self::BuildFinished { build_id, .. } => *build_id,
         }
     }

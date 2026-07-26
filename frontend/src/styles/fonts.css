@@ -1,0 +1,45 @@
+/**
+ * SunMao 字体加载层（单一配置入口）
+ * =============================================================
+ * 本文件是全站字体的「加载」唯一入口。字体的「使用」（各场景映射）
+ * 见 theme.ts 的 tokens.fontFamily* 与 global.css 的 --sm-font-* 变量。
+ *
+ * 目前字体通过 @fontsource 自托管（见 main.tsx 顶部的 import）：
+ *   - Inter          → UI / 正文
+ *   - Manrope        → 标题 / 展示
+ *   - Sora           → 品牌字标
+ *   - JetBrains Mono → 编号 / SHA / 时长 / 日志
+ *   - Noto Sans SC   → 简体中文
+ *
+ * ─────────────────────────────────────────────────────────────
+ * 【后期接入 CDN 的方法】三选一，改动都只在本文件 + global.css：
+ *
+ * 方式 A：@import 引入 CDN 提供的字体 CSS（最简单）
+ *   1) 取消下面对应行注释，替换成你的 CDN 地址；
+ *   2) 若字体名与现有不同，去 global.css 把该字体名放到对应
+ *      --sm-font-* 变量的最前面即可。
+ *
+ * 方式 B：用 @font-face 指向 CDN 上的字体文件（可控字重/子集）
+ *   参见文末模板，填入 CDN 的 woff2 URL。
+ *
+ * 方式 C：在 index.html 用 <link> 预连接 + 加载（见 index.html 的
+ *   FONT-CDN-SLOT 注释块），本文件无需改动。
+ *
+ * ⚠️ 无论哪种方式，业务组件（Layout/Login/LogViewer/各页面）都
+ *   无需改动——它们只引用 .sm-brand/.sm-heading/.sm-mono 等语义类。
+ * ============================================================= */
+
+/* ── 方式 A：CDN 字体 CSS（示例，按需取消注释并替换 URL） ──
+@import url('https://your-cdn.example.com/harmonyos-sans-sc.css');
+@import url('https://your-cdn.example.com/misans.css');
+*/
+
+/* ── 方式 B：CDN @font-face 模板（示例，填入你的 CDN woff2） ──
+@font-face {
+  font-family: 'HarmonyOS Sans SC';
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('https://your-cdn.example.com/HarmonyOS_Sans_SC.woff2') format('woff2');
+}
+*/

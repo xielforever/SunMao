@@ -127,6 +127,19 @@ fn format_event(event: &PipelineEvent) -> (&'static str, String) {
                 build_id, step_name, success
             ))
         }
+        PipelineEvent::StepWaiting { build_id, step_name, step_order, prompt } => {
+            let escaped_prompt = serde_json::to_string(&prompt.clone().unwrap_or_default()).unwrap_or_else(|_| "\"\"".to_string());
+            ("step_waiting", format!(
+                "{{\"build_id\":\"{}\",\"step_name\":\"{}\",\"step_order\":{},\"prompt\":{}}}",
+                build_id, step_name, step_order, escaped_prompt
+            ))
+        }
+        PipelineEvent::StepSkipped { build_id, step_name, step_order } => {
+            ("step_skipped", format!(
+                "{{\"build_id\":\"{}\",\"step_name\":\"{}\",\"step_order\":{}}}",
+                build_id, step_name, step_order
+            ))
+        }
         PipelineEvent::BuildFinished { build_id, success } => {
             ("build_finished", format!(
                 "{{\"build_id\":\"{}\",\"success\":{}}}",

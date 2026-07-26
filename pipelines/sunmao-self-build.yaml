@@ -2,8 +2,8 @@ name: sunmao-self-build
 description: "构建并部署 SunMao 平台自身"
 
 env:
-  SWR_REGISTRY: swr.cn-north-4.myhuaweicloud.com
-  SWR_ORG: sunmao
+  SWR_REGISTRY: swr.cn-east-2.myhuaweicloud.com
+  SWR_ORG: dx_x2era
   K8S_NAMESPACE: sunmao-system
 
 steps:

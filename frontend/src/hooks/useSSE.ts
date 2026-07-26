@@ -7,7 +7,7 @@ interface UseSSEOptions {
   enabled?: boolean;
 }
 
-const SSE_EVENT_TYPES = ['build_started', 'step_started', 'log', 'step_finished', 'build_finished'] as const;
+const SSE_EVENT_TYPES = ['build_started', 'step_started', 'log', 'step_finished', 'step_waiting', 'step_skipped', 'build_finished'] as const;
 
 export function useSSE(url: string | null, options: UseSSEOptions = {}) {
   const { onEvent, onError, enabled = true } = options;

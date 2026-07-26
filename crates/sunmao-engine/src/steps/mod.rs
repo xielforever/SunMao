@@ -5,4 +5,9 @@
 pub mod deploy;
 pub mod git_clone;
 pub mod health_check;
+pub mod http_request;
 pub mod kaniko_build;
+pub mod notification;
+pub mod shell;
+pub mod ssh_deploy;
+pub mod wait;

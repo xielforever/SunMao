@@ -98,7 +98,7 @@ impl BuildWorker {
     async fn poll_and_dispatch(&self) -> anyhow::Result<()> {
         // 查询 pending builds（按创建时间排序，FIFO）
         let pending_builds = sqlx::query_as::<_, Build>(
-            "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at \
+            "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at, params, resume_state, paused_step_order \
              FROM builds WHERE status = 'pending' ORDER BY created_at ASC LIMIT 5"
         )
         .fetch_all(&self.db)
@@ -149,6 +149,8 @@ impl BuildWorker {
             let executor_config = self.executor_config.clone();
             let kube = self.kube.clone();
             let cancel_tokens = self.cancel_tokens.clone();
+            // 恢复派发：有 resume_state 则从挂起点续跑
+            let is_resume = build.resume_state.is_some();
 
             // 创建取消令牌
             let (cancel_tx, cancel_rx) = watch::channel(false);
@@ -160,7 +162,12 @@ impl BuildWorker {
                 if let Some(k) = kube {
                     runner = runner.with_kube(k);
                 }
-                if let Err(e) = runner.run(build_id, &pipeline_def, &build_branch, Some(cancel_rx)).await {
+                let exec_result = if is_resume {
+                    runner.resume(build_id, &pipeline_def, &build_branch, Some(cancel_rx)).await
+                } else {
+                    runner.run(build_id, &pipeline_def, &build_branch, Some(cancel_rx)).await
+                };
+                if let Err(e) = exec_result {
                     error!(build_id = %build_id, "Pipeline execution error: {}", e);
                 }
                 // 清理取消令牌

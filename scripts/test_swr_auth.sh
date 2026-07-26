@@ -2,8 +2,8 @@
 # test_swr_auth.sh - 独立验证华为云 SWR 认证
 #
 # 用法:
-#   export SWR_REGISTRY=swr.cn-north-4.myhuaweicloud.com
-#   export SWR_ORG=sunmao
+#   export SWR_REGISTRY=swr.cn-east-2.myhuaweicloud.com
+#   export SWR_ORG=dx_x2era
 #   export SWR_USERNAME=<AK>
 #   export SWR_PASSWORD=<SK>
 #   ./scripts/test_swr_auth.sh
@@ -15,8 +15,8 @@
 
 set -euo pipefail
 
-SWR_REGISTRY="${SWR_REGISTRY:-swr.cn-north-4.myhuaweicloud.com}"
-SWR_ORG="${SWR_ORG:-sunmao}"
+SWR_REGISTRY="${SWR_REGISTRY:-swr.cn-east-2.myhuaweicloud.com}"
+SWR_ORG="${SWR_ORG:-dx_x2era}"
 SWR_USERNAME="${SWR_USERNAME:-}"
 SWR_PASSWORD="${SWR_PASSWORD:-}"
 

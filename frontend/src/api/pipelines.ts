@@ -35,7 +35,7 @@ export async function deletePipeline(id: string): Promise<void> {
 
 export async function triggerBuild(
   pipelineId: string,
-  payload?: { branch?: string }
+  payload?: { branch?: string; params?: Record<string, string> }
 ): Promise<{ id: string; number: number }> {
   const { data } = await client.post(`/pipelines/${pipelineId}/trigger`, payload || {});
   return data;

@@ -46,6 +46,15 @@ pub struct Build {
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    /// 触发时传入的构建参数
+    #[serde(default)]
+    pub params: serde_json::Value,
+    /// 挂起恢复状态（env 快照），suspend-to-DB 用
+    #[serde(default)]
+    pub resume_state: Option<serde_json::Value>,
+    /// 暂停位置（步骤索引）
+    #[serde(default)]
+    pub paused_step_order: Option<i16>,
 }
 
 /// 构建步骤
@@ -79,6 +88,7 @@ pub struct Credential {
 pub enum BuildStatus {
     Pending,
     Running,
+    Waiting,
     Success,
     Failed,
     Cancelled,
@@ -89,6 +99,7 @@ impl BuildStatus {
         match self {
             Self::Pending => "pending",
             Self::Running => "running",
+            Self::Waiting => "waiting",
             Self::Success => "success",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -113,6 +124,7 @@ impl std::str::FromStr for BuildStatus {
         match s {
             "pending" => Ok(Self::Pending),
             "running" => Ok(Self::Running),
+            "waiting" => Ok(Self::Waiting),
             "success" => Ok(Self::Success),
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),

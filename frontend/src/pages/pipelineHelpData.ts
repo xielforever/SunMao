@@ -1,0 +1,415 @@
+// Pipeline 语法帮助文档数据 —— 页面与编辑器 Drawer 的单一数据源。
+//
+// 维护约定：新增/修改 step 类型或字段时，必须同步更新本文件，
+// 保证网页语法参考与后端 pipeline.rs 定义一致。
+
+/** 字段说明 */
+export interface FieldDoc {
+  /** 字段名 */
+  name: string;
+  /** 类型（展示用） */
+  type: string;
+  /** 是否必填 */
+  required: boolean;
+  /** 说明 */
+  desc: string;
+  /** 默认值（可选） */
+  default?: string;
+}
+
+/** step 类型说明 */
+export interface StepDoc {
+  /** type 标识 */
+  type: string;
+  /** 中文标题 */
+  title: string;
+  /** 阶段（交付阶段标注） */
+  stage: string;
+  /** 概述 */
+  summary: string;
+  /** 专有字段（不含公共字段） */
+  fields: FieldDoc[];
+  /** 最小可用示例 YAML */
+  example: string;
+}
+
+/** 顶层字段 */
+export const TOP_LEVEL_FIELDS: FieldDoc[] = [
+  { name: 'name', type: 'string', required: true, desc: 'Pipeline 名称' },
+  { name: 'description', type: 'string', required: false, desc: 'Pipeline 描述' },
+  { name: 'params', type: 'ParamDef[]', required: false, desc: '构建参数声明，触发时校验并注入为环境变量' },
+  { name: 'env', type: 'map<string,string>', required: false, desc: '全局环境变量，可在字段中用 ${KEY} 引用' },
+  { name: 'steps', type: 'StepDef[]', required: true, desc: '步骤列表，按顺序执行；同 parallel_group 的相邻步骤并行' },
+];
+
+/** 构建参数字段 */
+export const PARAM_FIELDS: FieldDoc[] = [
+  { name: 'name', type: 'string', required: true, desc: '参数名，作为环境变量注入，可用 ${NAME} 引用；不得占用保留内置变量' },
+  { name: 'type', type: 'string | bool | choice', required: false, desc: '参数类型', default: 'string' },
+  { name: 'default', type: 'string', required: false, desc: '默认值；choice 类型时必须 ∈ options' },
+  { name: 'required', type: 'bool', required: false, desc: '是否必填，触发时缺失则拒绝', default: 'false' },
+  { name: 'options', type: 'string[]', required: false, desc: 'choice 类型的可选值列表（choice 必填）' },
+  { name: 'description', type: 'string', required: false, desc: '参数描述，展示在触发表单' },
+];
+
+/** 内置变量 */
+export const BUILTIN_VARS: { name: string; desc: string }[] = [
+  { name: 'TIMESTAMP', desc: '构建触发时间戳' },
+  { name: 'BUILD_NUMBER', desc: '构建序号' },
+  { name: 'COMMIT_SHA', desc: '完整 commit SHA' },
+  { name: 'COMMIT_SHA_SHORT', desc: '短 commit SHA' },
+  { name: 'COMMIT_MSG', desc: '提交信息' },
+  { name: 'HOST', desc: '仅 ssh_deploy 作用域：当前部署主机' },
+  { name: 'PREV_BUILD_NUMBER', desc: '仅 ssh_deploy 作用域：上一版本号（供回滚）' },
+];
+
+/** 公共字段（所有 step 通用，均为可选） */
+export const COMMON_FIELDS: FieldDoc[] = [
+  { name: 'when', type: 'string', required: false, desc: '条件执行表达式。极小语法：${VAR} 真值 / ${VAR} == "x" / ${VAR} != "x"，为假则跳过该步骤' },
+  { name: 'continue_on_error', type: 'bool', required: false, desc: '为 true 时该步骤失败不中止流水线', default: 'false' },
+  { name: 'workspace', type: 'bool', required: false, desc: '为 true 时挂载 per-build 共享工作目录，用于产物跨步骤流转', default: 'false' },
+  { name: 'parallel_group', type: 'string', required: false, desc: '相同分组名的相邻步骤并行执行（manual_approval 不可用）' },
+];
+
+/** 变量替换与注入顺序说明 */
+export const SUBSTITUTION_NOTES: string[] = [
+  '所有 step 字段在执行前经 ${VAR} 环境变量替换。',
+  '注入顺序：先注入用户参数（params），再注入内置变量；内置变量优先，防止被用户参数覆盖。',
+  'ssh_deploy 的 ${HOST} / ${PREV_BUILD_NUMBER} 仅在该步骤作用域内生效，不污染全局 env。',
+];
+
+/** 校验规则速查（对应 validate()） */
+export const VALIDATION_RULES: string[] = [
+  'pipeline name 不能为空，steps 至少一个。',
+  '参数名唯一，且不得与保留内置变量（TIMESTAMP/BUILD_NUMBER/COMMIT_SHA/COMMIT_SHA_SHORT/COMMIT_MSG/HOST/PREV_BUILD_NUMBER）冲突。',
+  'choice 参数必须声明非空 options；若有 default 则必须 ∈ options。',
+  '步骤 name 唯一。',
+  'manual_approval 步骤不可携带 parallel_group。',
+  'when 表达式超出极小语法（真值 / == / !=）会解析报错。',
+];
+
+/** 每种 step 类型的字段与示例 */
+export const STEP_DOCS: StepDoc[] = [
+  {
+    type: 'git_clone',
+    title: 'Git 克隆',
+    stage: '基础',
+    summary: '克隆 Git 仓库到工作目录。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名（唯一）' },
+      { name: 'url', type: 'string', required: true, desc: '仓库地址' },
+      { name: 'branch', type: 'string', required: false, desc: '分支，默认构建分支' },
+      { name: 'credential', type: 'string', required: false, desc: '凭证名（私有仓库）' },
+    ],
+    example: `- type: git_clone
+  name: clone
+  url: https://gitee.com/x/y.git`,
+  },
+  {
+    type: 'kaniko_build',
+    title: 'Kaniko 镜像构建',
+    stage: '基础',
+    summary: '在隔离 Pod 内用 Kaniko 构建并推送镜像，与语言无关。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'dockerfile', type: 'string', required: true, desc: 'Dockerfile 路径' },
+      { name: 'context', type: 'string', required: true, desc: '构建上下文' },
+      { name: 'destination', type: 'string', required: true, desc: '镜像目标地址' },
+      { name: 'credential', type: 'string', required: true, desc: '镜像仓库凭证名' },
+      { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
+    ],
+    example: `- type: kaniko_build
+  name: build
+  dockerfile: docker/Dockerfile.server
+  context: .
+  destination: \${SWR_REGISTRY}/\${SWR_ORG}/app:\${COMMIT_SHA_SHORT}
+  credential: swr-auth`,
+  },
+  {
+    type: 'deploy',
+    title: 'K8s 部署',
+    stage: '基础',
+    summary: '更新 K8s Deployment 镜像，滚动更新 + 失败自动回滚。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'namespace', type: 'string', required: true, desc: 'K8s 命名空间' },
+      { name: 'deployment', type: 'string', required: true, desc: 'Deployment 名称' },
+      { name: 'image_overrides', type: '{container,image}[]', required: true, desc: '容器镜像覆盖列表' },
+    ],
+    example: `- type: deploy
+  name: deploy
+  namespace: sunmao-system
+  deployment: sunmao
+  image_overrides:
+    - container: sunmao-server
+      image: \${SWR_REGISTRY}/\${SWR_ORG}/app:\${COMMIT_SHA_SHORT}`,
+  },
+  {
+    type: 'health_check',
+    title: '健康检查',
+    stage: '基础',
+    summary: '轮询 Deployment 就绪或 HTTP 端点直至健康或超时。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'namespace', type: 'string', required: true, desc: 'K8s 命名空间' },
+      { name: 'deployment', type: 'string', required: true, desc: 'Deployment 名称' },
+      { name: 'http_url', type: 'string', required: false, desc: 'HTTP 健康检查地址' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
+      { name: 'poll_interval_secs', type: 'number', required: false, desc: '轮询间隔秒数' },
+    ],
+    example: `- type: health_check
+  name: verify
+  namespace: sunmao-system
+  deployment: sunmao
+  http_url: http://sunmao:8080/healthz
+  timeout_secs: 120`,
+  },
+  {
+    type: 'notification',
+    title: '通知',
+    stage: '阶段一',
+    summary: '向 URL 发送 POST webhook 通知（默认空 JSON body）。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'url', type: 'string', required: true, desc: 'webhook 地址' },
+      { name: 'payload', type: 'string', required: false, desc: 'POST body（默认 {}）' },
+    ],
+    example: `- type: notification
+  name: notify-done
+  url: https://hooks.example.com/done
+  payload: '{"status":"ok"}'`,
+  },
+  {
+    type: 'http_request',
+    title: 'HTTP 请求',
+    stage: '阶段一',
+    summary: '发送可配置方法/头/请求体的 HTTP 请求，可校验期望状态码。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'url', type: 'string', required: true, desc: '请求地址' },
+      { name: 'method', type: 'string', required: false, desc: 'HTTP 方法', default: 'GET' },
+      { name: 'headers', type: 'map<string,string>', required: false, desc: '请求头' },
+      { name: 'body', type: 'string', required: false, desc: '请求体' },
+      { name: 'expect_status', type: 'number', required: false, desc: '期望状态码，不匹配则失败' },
+    ],
+    example: `- type: http_request
+  name: notify-start
+  url: https://hooks.example.com/x
+  method: POST
+  body: '{"env":"\${TARGET_ENV}"}'
+  expect_status: 200`,
+  },
+  {
+    type: 'wait',
+    title: '等待',
+    stage: '阶段一',
+    summary: '等待固定时长；等待期间响应取消。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'duration_secs', type: 'number', required: true, desc: '等待秒数' },
+    ],
+    example: `- type: wait
+  name: cool-down
+  duration_secs: 30`,
+  },
+  {
+    type: 'shell',
+    title: 'Shell 脚本',
+    stage: '阶段二',
+    summary: '在隔离的 K8s Pod 内执行 shell 脚本（不在宿主执行）。配合 workspace 可产出产物。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'script', type: 'string', required: true, desc: 'shell 脚本内容' },
+      { name: 'image', type: 'string', required: false, desc: '执行镜像', default: 'alpine:3.19' },
+      { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
+    ],
+    example: `- type: shell
+  name: build
+  image: golang:1.22
+  workspace: true
+  script: |
+    CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -o app ./cmd/server
+    go test ./...`,
+  },
+  {
+    type: 'manual_approval',
+    title: '人工审批',
+    stage: '阶段三',
+    summary: '暂停流水线等待人工批准（suspend-to-DB，不占用并发槽）；批准后从检查点续跑。不可并行。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'prompt', type: 'string', required: false, desc: '审批提示语' },
+      { name: 'approvers', type: 'string[]', required: false, desc: '可批准人列表；为空则任意登录用户可批' },
+    ],
+    example: `- type: manual_approval
+  name: approve-prod
+  prompt: "确认部署到生产环境？"
+  approvers: [alice, bob]
+  when: '\${TARGET_ENV} == "prod"'`,
+  },
+  {
+    type: 'ssh_deploy',
+    title: 'SSH 滚动部署',
+    stage: '阶段四',
+    summary: '面向 VM/裸机的批量滚动部署：分批 scp 产物、执行钩子、逐台健康门禁、失败回滚。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'credential', type: 'string', required: true, desc: 'ssh_key 凭证名' },
+      { name: 'user', type: 'string', required: true, desc: 'SSH 登录用户' },
+      { name: 'hosts', type: 'string[] | string', required: true, desc: '主机列表；支持逗号串（可用 ${PARAM}）自动拆分' },
+      { name: 'artifact', type: '{src,dest}', required: true, desc: '产物：src(本地/workspace) → dest(远程路径)' },
+      { name: 'strategy', type: 'RollingStrategy', required: false, desc: '滚动策略，见子结构' },
+      { name: 'hooks', type: 'SshHooks', required: false, desc: '部署钩子，见子结构' },
+      { name: 'health_check', type: 'SshHealthCheck', required: false, desc: '远程健康检查，见子结构' },
+      { name: 'on_failure', type: 'rollback | stop | continue', required: false, desc: '失败策略', default: 'stop' },
+      { name: 'rollback', type: 'RollbackDef', required: false, desc: '回滚定义，见子结构' },
+    ],
+    example: `- type: ssh_deploy
+  name: rolling-deploy
+  credential: prod-ssh-key
+  user: deploy
+  hosts: \${DEPLOY_HOSTS}
+  workspace: true
+  strategy: { batch_size: 1, pause_between_batches_secs: 5, max_failed_hosts: 0 }
+  artifact: { src: app, dest: /opt/app/releases/\${BUILD_NUMBER}/app }
+  hooks:
+    deploy: 'ln -sfn /opt/app/releases/\${BUILD_NUMBER} /opt/app/current && sudo systemctl restart app'
+  health_check: { url: 'http://\${HOST}:8080/healthz', expect_status: 200, interval_secs: 3, timeout_secs: 90 }
+  on_failure: rollback
+  rollback: { scope: all, script: 'ln -sfn /opt/app/releases/\${PREV_BUILD_NUMBER} /opt/app/current && sudo systemctl restart app' }`,
+  },
+];
+
+/** ssh_deploy 子结构字段 */
+export const SSH_SUBSTRUCTS: { title: string; fields: FieldDoc[] }[] = [
+  {
+    title: 'strategy (RollingStrategy)',
+    fields: [
+      { name: 'batch_size', type: 'string', required: false, desc: '批次大小，支持整数（"2"）或百分比（"25%"）', default: '"1"' },
+      { name: 'pause_between_batches_secs', type: 'number', required: false, desc: '批次间暂停秒数', default: '0' },
+      { name: 'max_failed_hosts', type: 'number', required: false, desc: '允许失败的最大主机数', default: '0' },
+    ],
+  },
+  {
+    title: 'artifact (SshArtifact)',
+    fields: [
+      { name: 'src', type: 'string', required: true, desc: '本地产物路径（相对 workspace 或绝对）' },
+      { name: 'dest', type: 'string', required: true, desc: '远程目标路径' },
+    ],
+  },
+  {
+    title: 'hooks (SshHooks)',
+    fields: [
+      { name: 'pre_stop', type: 'string', required: false, desc: '停止前钩子（如从 LB 摘除）' },
+      { name: 'deploy', type: 'string', required: false, desc: '部署命令（切换软链、重启服务等）' },
+      { name: 'post_start', type: 'string', required: false, desc: '启动后钩子（如注册到 LB）' },
+    ],
+  },
+  {
+    title: 'health_check (SshHealthCheck)',
+    fields: [
+      { name: 'url', type: 'string', required: true, desc: '健康检查地址（可用 ${HOST}）' },
+      { name: 'expect_status', type: 'number', required: false, desc: '期望状态码', default: '200' },
+      { name: 'interval_secs', type: 'number', required: false, desc: '轮询间隔秒数', default: '5' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '总超时秒数', default: '60' },
+    ],
+  },
+  {
+    title: 'rollback (RollbackDef)',
+    fields: [
+      { name: 'scope', type: 'all | batch', required: false, desc: 'all=回滚全部已更新+当前失败台；batch=仅当前批', default: 'batch' },
+      { name: 'script', type: 'string', required: true, desc: '回滚脚本（如切回上一版本软链）' },
+    ],
+  },
+];
+
+/** 端到端示例 */
+export const END_TO_END_EXAMPLES: { title: string; yaml: string }[] = [
+  {
+    title: '镜像构建 → K8s 部署',
+    yaml: `name: build-and-deploy
+env:
+  SWR_REGISTRY: swr.cn-east-2.myhuaweicloud.com
+  SWR_ORG: dx_x2era
+steps:
+  - type: git_clone
+    name: clone
+    url: https://gitee.com/x/y.git
+  - type: kaniko_build
+    name: build
+    dockerfile: docker/Dockerfile.server
+    context: .
+    destination: \${SWR_REGISTRY}/\${SWR_ORG}/app:\${COMMIT_SHA_SHORT}
+    credential: swr-auth
+  - type: deploy
+    name: deploy
+    namespace: sunmao-system
+    deployment: sunmao
+    image_overrides:
+      - container: sunmao-server
+        image: \${SWR_REGISTRY}/\${SWR_ORG}/app:\${COMMIT_SHA_SHORT}
+  - type: health_check
+    name: verify
+    namespace: sunmao-system
+    deployment: sunmao
+    http_url: http://sunmao:8080/healthz`,
+  },
+  {
+    title: '带参数 + 审批的条件流水线',
+    yaml: `name: conditional-pipeline
+params:
+  - name: TARGET_ENV
+    type: choice
+    options: [staging, prod]
+    default: staging
+    required: true
+  - name: SKIP_TESTS
+    type: bool
+    default: "false"
+steps:
+  - type: shell
+    name: test
+    image: golang:1.22
+    when: '\${SKIP_TESTS} != "true"'
+    script: go test ./...
+  - type: manual_approval
+    name: approve-prod
+    when: '\${TARGET_ENV} == "prod"'
+    approvers: [ops-lead]
+  - type: notification
+    name: done
+    url: https://hooks.example.com/done`,
+  },
+  {
+    title: 'Go 二进制 → 多机滚动部署',
+    yaml: `name: go-server-rolling-deploy
+params:
+  - { name: DEPLOY_HOSTS, type: string, default: "10.0.0.1,10.0.0.2,10.0.0.3" }
+  - { name: GOARCH, type: string, default: amd64 }
+steps:
+  - type: shell
+    name: build
+    image: golang:1.22
+    workspace: true
+    script: |
+      CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -trimpath -o app ./cmd/server
+      go test ./...
+  - type: ssh_deploy
+    name: rolling-deploy
+    credential: prod-ssh-key
+    user: deploy
+    hosts: \${DEPLOY_HOSTS}
+    workspace: true
+    strategy: { batch_size: 1, pause_between_batches_secs: 5, max_failed_hosts: 0 }
+    artifact: { src: app, dest: /opt/app/releases/\${BUILD_NUMBER}/app }
+    hooks:
+      pre_stop:  'curl -sf -X POST "http://lb.internal/deregister?host=\${HOST}"; sleep 3'
+      deploy:    'ln -sfn /opt/app/releases/\${BUILD_NUMBER} /opt/app/current && sudo systemctl restart app'
+      post_start:'curl -sf -X POST "http://lb.internal/register?host=\${HOST}"'
+    health_check: { url: 'http://\${HOST}:8080/healthz', expect_status: 200, interval_secs: 3, timeout_secs: 90 }
+    on_failure: rollback
+    rollback: { scope: all, script: 'ln -sfn /opt/app/releases/\${PREV_BUILD_NUMBER} /opt/app/current && sudo systemctl restart app' }`,
+  },
+];

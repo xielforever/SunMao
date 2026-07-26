@@ -405,3 +405,79 @@ pub fn build_kaniko_pod(
         ..Default::default()
     }
 }
+
+/// 构建 Shell 执行 Pod
+///
+/// 在指定镜像中通过 `/bin/sh -c` 执行脚本；若指定 workspace_host_path，
+/// 则挂载该宿主目录到 /workspace 并作为工作目录，实现产物跨步骤流转。
+pub fn build_shell_pod(
+    name: &str,
+    namespace: &str,
+    image: &str,
+    script: &str,
+    cpu: &str,
+    memory: &str,
+    workspace_host_path: Option<&str>,
+) -> Pod {
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_string(), Quantity(cpu.to_string()));
+    requests.insert("memory".to_string(), Quantity(memory.to_string()));
+    let mut limits = BTreeMap::new();
+    limits.insert("cpu".to_string(), Quantity(cpu.to_string()));
+    limits.insert("memory".to_string(), Quantity(memory.to_string()));
+
+    let mut volume_mounts = vec![];
+    let mut volumes = vec![];
+    let mut working_dir = None;
+
+    if let Some(host_path) = workspace_host_path {
+        volume_mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+            name: "workspace".to_string(),
+            mount_path: "/workspace".to_string(),
+            ..Default::default()
+        });
+        volumes.push(k8s_openapi::api::core::v1::Volume {
+            name: "workspace".to_string(),
+            host_path: Some(k8s_openapi::api::core::v1::HostPathVolumeSource {
+                path: host_path.to_string(),
+                type_: Some("DirectoryOrCreate".to_string()),
+            }),
+            ..Default::default()
+        });
+        working_dir = Some("/workspace".to_string());
+    }
+
+    let container = Container {
+        name: "shell".to_string(),
+        image: Some(image.to_string()),
+        command: Some(vec!["/bin/sh".to_string(), "-c".to_string()]),
+        args: Some(vec![script.to_string()]),
+        working_dir,
+        resources: Some(ResourceRequirements {
+            limits: Some(limits),
+            requests: Some(requests),
+            ..Default::default()
+        }),
+        volume_mounts: if volume_mounts.is_empty() { None } else { Some(volume_mounts) },
+        ..Default::default()
+    };
+
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+                ("sunmao.dev/component".to_string(), "shell".to_string()),
+            ])),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            restart_policy: Some("Never".to_string()),
+            containers: vec![container],
+            volumes: if volumes.is_empty() { None } else { Some(volumes) },
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}

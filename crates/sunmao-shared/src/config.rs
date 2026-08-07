@@ -383,6 +383,50 @@ impl AppConfig {
     pub fn listen_addr(&self) -> String {
         format!("{}:{}", self.server.host, self.server.port)
     }
+
+    /// 生产安全校验（fail-fast）
+    ///
+    /// 仅当 `auth.enabled = true`（视为生产模式）时收紧检查，开发模式保持宽松：
+    /// - JWT 密钥不得为内置默认值；
+    /// - 管理员口令不得为内置默认值；
+    /// - 必须配置有效的凭证加密密钥（`SUNMAO_ENCRYPTION_KEY`），
+    ///   否则凭证会以明文入库（P0-2）。
+    ///
+    /// 校验失败返回错误字符串列表，由调用方在启动时拒绝启动。
+    pub fn validate_production_security(&self) -> Result<(), Vec<String>> {
+        let mut errors = Vec::new();
+
+        // 开发模式（auth 未启用）不做强制收紧
+        if !self.auth.enabled {
+            return Ok(());
+        }
+
+        if self.auth.jwt_secret == default_jwt_secret() || self.auth.jwt_secret.trim().is_empty() {
+            errors.push(
+                "auth.jwt_secret 仍为默认/空值，请通过环境变量 SUNMAO_JWT_SECRET 设置强随机密钥".to_string(),
+            );
+        }
+        if self.auth.jwt_secret.len() < 16 && self.auth.jwt_secret != default_jwt_secret() {
+            errors.push("auth.jwt_secret 过短（建议 >= 32 字符）".to_string());
+        }
+        if self.auth.admin_password == default_admin_password() {
+            errors.push(
+                "auth.admin_password 仍为默认值 'admin123'，请通过 SUNMAO_ADMIN_PASSWORD 设置".to_string(),
+            );
+        }
+        // P0-2：生产模式必须启用凭证加密，否则凭证明文入库
+        if crate::crypto::load_encryption_key().is_none() {
+            errors.push(
+                "未配置有效的 SUNMAO_ENCRYPTION_KEY（64 位 hex），凭证将明文入库；生产模式下拒绝启动".to_string(),
+            );
+        }
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
 }
 
 impl Default for AppConfig {
@@ -426,5 +470,40 @@ url = "postgres://user:pass@db:5432/mydb"
         assert_eq!(config.database.url, "postgres://user:pass@db:5432/mydb");
         // 其他字段使用默认值
         assert_eq!(config.executor.max_concurrent, 3);
+    }
+
+    /// 开发模式（auth.enabled=false）跳过所有生产校验，
+    /// 便于本地开发不配置 SUNMAO_JWT_SECRET / SUNMAO_ENCRYPTION_KEY。
+    #[test]
+    fn test_validate_production_security_skip_in_dev() {
+        let config = AppConfig::default();
+        assert!(!config.auth.enabled);
+        assert!(config.validate_production_security().is_ok());
+    }
+
+    /// 生产模式 + 默认 jwt_secret + 默认 admin_password + 无加密密钥 → 拒绝启动
+    #[test]
+    fn test_validate_production_security_fails_on_defaults() {
+        let mut config = AppConfig::default();
+        config.auth.enabled = true;
+        // 故意不覆盖默认值
+        assert!(config.validate_production_security().is_err());
+    }
+
+    /// 生产模式 + 自定义 jwt/admin + 设置加密密钥 → 校验通过
+    #[test]
+    fn test_validate_production_security_passes_with_env() {
+        let mut config = AppConfig::default();
+        config.auth.enabled = true;
+        config.auth.jwt_secret = "a-strong-random-secret-with-32-chars".to_string();
+        config.auth.admin_password = "S3cret!Admin#Pwd".to_string();
+        // 64 字符 hex（32 字节）
+        std::env::set_var(
+            "SUNMAO_ENCRYPTION_KEY",
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+        );
+        let res = config.validate_production_security();
+        std::env::remove_var("SUNMAO_ENCRYPTION_KEY");
+        assert!(res.is_ok(), "expected ok, got {:?}", res);
     }
 }

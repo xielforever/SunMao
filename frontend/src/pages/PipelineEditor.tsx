@@ -7,7 +7,7 @@ import {
   CloudUploadOutlined, EyeOutlined, CodeOutlined, PlusOutlined, DeleteOutlined,
 } from '@ant-design/icons';
 import * as yaml from 'js-yaml';
-import { getPipeline, createPipeline, updatePipeline } from '../api/pipelines';
+import { getPipeline, createPipeline, updatePipeline, validatePipelineYaml } from '../api/pipelines';
 import { getTemplates, createTemplate } from '../api/templates';
 import { usePipelineEditor } from '../hooks/usePipelineEditor';
 import YamlEditor from '../components/YamlEditor';
@@ -116,6 +116,14 @@ const PipelineEditor: React.FC = () => {
         yaml.load(content);
       } catch (e: unknown) {
         throw new Error(`YAML 解析错误: ${(e as Error).message}`);
+      }
+      // 提交保存前先做一次服务端静态校验（DSL 表达式 / for_each 展开）
+      try {
+        await validatePipelineYaml(content);
+      } catch (e: unknown) {
+        const msg = (e as Error & { response?: { data?: { message?: string } } })?.response?.data?.message
+          ?? (e as Error).message;
+        throw new Error(`Pipeline 校验失败: ${msg}`);
       }
       if (isNew) {
         return createPipeline(projectId!, { name: editor.pipelineDef?.name || 'unnamed', definition_yaml: content });

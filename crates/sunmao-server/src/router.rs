@@ -23,6 +23,8 @@ pub fn create_router(state: AppState) -> Router {
         // Pipeline 管理
         .route("/projects/{project_id}/pipelines", get(handlers::pipelines::list).post(handlers::pipelines::create))
         .route("/pipelines/{id}", get(handlers::pipelines::get).put(handlers::pipelines::update).delete(handlers::pipelines::remove))
+                // DSL: 静态校验（编辑器实时校验，无副作用）
+                .route("/pipelines/validate", post(handlers::pipelines::validate))
         // 构建管理
         .route("/pipelines/{pipeline_id}/builds", get(handlers::builds::list))
         .route("/pipelines/{pipeline_id}/trigger", post(handlers::builds::trigger))

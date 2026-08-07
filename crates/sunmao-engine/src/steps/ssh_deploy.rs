@@ -32,7 +32,7 @@ pub struct SshDeployParams {
 
 /// 简单 ${VAR} 替换（复用与 runner 一致的规则）
 fn subst(s: &str, env: &HashMap<String, String>) -> String {
-    crate::runner::substitute_env(s, env)
+    crate::dsl::expr::substitute_env(s, env)
 }
 
 /// 私钥临时文件（Drop 时删除）

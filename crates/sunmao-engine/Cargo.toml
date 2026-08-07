@@ -34,3 +34,6 @@ reqwest = { workspace = true }
 # Encoding & text
 base64 = { workspace = true }
 regex = { workspace = true }
+
+# DSL: minijinja (Jinja2-compatible template/expression engine)
+minijinja = { workspace = true }

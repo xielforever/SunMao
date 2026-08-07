@@ -9,6 +9,7 @@
 //! 本 crate 不依赖 HTTP 框架，纯粹的业务逻辑层。
 
 pub mod clients;
+pub mod dsl;
 pub mod event;
 pub mod log_capture;
 pub mod runner;

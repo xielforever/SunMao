@@ -99,7 +99,11 @@ export type StepDef =
   | ({ type: 'wait'; name: string; duration_secs: number } & StepCommon)
   | ({ type: 'shell'; name: string; script: string; image?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'manual_approval'; name: string; prompt?: string; approvers?: string[] } & StepCommon)
-  | ({ type: 'ssh_deploy'; name: string; credential: string; user: string; hosts: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon);
+  | ({ type: 'ssh_deploy'; name: string; credential: string; user: string; hosts: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon)
+    // DSL: 模板渲染（取代 sed -i 变量替换）
+    | ({ type: 'render_template'; name: string; template: string; output: string; vars?: Record<string, string> } & StepCommon)
+    // DSL: 循环展开（for_each）
+    | ({ type: 'for_each'; name: string; items: string; var?: string; steps: StepDef[] } & StepCommon);
 
 export type BuildStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'waiting';
 

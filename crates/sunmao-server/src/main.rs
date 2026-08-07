@@ -19,6 +19,19 @@ async fn main() -> anyhow::Result<()> {
 
     // 加载配置
     let config = AppConfig::load()?;
+
+    // 生产安全 fail-fast 校验（P0-2 / P0-3）：
+    // auth.enabled=true 时，拒绝默认密钥/口令，且必须配置凭证加密密钥。
+    if let Err(errors) = config.validate_production_security() {
+        for e in &errors {
+            tracing::error!("[security] {}", e);
+        }
+        anyhow::bail!(
+            "生产安全校验失败（{} 项），请修复上述配置后重试启动",
+            errors.len()
+        );
+    }
+
     let listen_addr = config.listen_addr();
     info!("Configuration loaded, listening on: {}", listen_addr);
 

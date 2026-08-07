@@ -3,32 +3,19 @@
 //! 按顺序执行 Pipeline 中的步骤，更新数据库状态，发布事件。
 
 use crate::clients::kubernetes::KubeClient;
+use crate::dsl;
+use crate::dsl::expr::{substitute_env, WhenResult};
 use crate::event::{EventBus, PipelineEvent};
 use crate::log_capture::LogCapture;
 use crate::steps;
-use regex::Regex;
 use sqlx::PgPool;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::BuildStatus;
 use sunmao_shared::pipeline::{PipelineDef, StepDef};
 use tokio::sync::watch;
 use tracing::{error, info};
 use uuid::Uuid;
-
-/// 环境变量替换正则：匹配 ${VAR_NAME}
-static ENV_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap()
-});
-
-/// 替换字符串中的环境变量 ${VAR}，未定义的变量保留原样
-pub fn substitute_env(s: &str, env: &HashMap<String, String>) -> String {
-    ENV_PATTERN.replace_all(s, |caps: &regex::Captures| {
-        let key = &caps[1];
-        env.get(key).cloned().unwrap_or_else(|| caps[0].to_string())
-    }).to_string()
-}
 
 /// 执行结果：正常完成（携带 success 标记）或挂起等待人工审批
 pub enum RunOutcome {
@@ -38,52 +25,8 @@ pub enum RunOutcome {
     Suspended { next_step: usize },
 }
 
-/// `when` 条件求值结果
-enum WhenResult {
-    Run,
-    Skip,
-    Error(String),
-}
-
-/// 求值极小的 `when` 条件语法：`${VAR}` 真值 / `${VAR} == "x"` / `${VAR} != "x"`
-fn eval_condition(expr: &str, env: &HashMap<String, String>) -> Result<bool, String> {
-    let e = expr.trim();
-    if e.is_empty() {
-        return Ok(true);
-    }
-    // 先匹配 != 再匹配 ==（!= 不含 ==）
-    if let Some(pos) = e.find("!=") {
-        let l = substitute_env(e[..pos].trim(), env);
-        let r = strip_quotes(e[pos + 2..].trim());
-        let r = substitute_env(&r, env);
-        return Ok(l.trim() != r.trim());
-    }
-    if let Some(pos) = e.find("==") {
-        let l = substitute_env(e[..pos].trim(), env);
-        let r = strip_quotes(e[pos + 2..].trim());
-        let r = substitute_env(&r, env);
-        return Ok(l.trim() == r.trim());
-    }
-    // 无比较运算符：真值判断（含未替换的 ${VAR} 视为非法）
-    let v = substitute_env(e, env);
-    if v.contains("${") {
-        return Err(format!("unresolved variable in condition: {}", expr));
-    }
-    let t = v.trim();
-    Ok(!t.is_empty() && t != "false" && t != "0")
-}
-
-/// 去除字符串首尾的成对引号
-fn strip_quotes(s: &str) -> String {
-    let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
-}
+// when 条件求值已迁移到 crate::dsl::expr::eval_condition（兼容并增强）
+pub(crate) use dsl::expr::eval_condition;
 
 /// Pipeline 执行器
 pub struct PipelineRunner {
@@ -119,6 +62,7 @@ impl PipelineRunner {
     /// 执行一个构建（全新构建入口）
     ///
     /// 构建初始 env（注入用户参数 + 内置变量），从第 0 步开始执行。
+    /// 在执行前会先调用 `dsl::expand::expand_for_each` 把所有 `ForEach` 展开为普通步骤。
     pub async fn run(
         &self,
         build_id: Uuid,
@@ -183,7 +127,7 @@ impl PipelineRunner {
         pipeline_def: &PipelineDef,
         branch: &str,
         start_index: usize,
-        mut env: HashMap<String, String>,
+        env: HashMap<String, String>,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> anyhow::Result<RunOutcome> {
         info!(build_id = %build_id, pipeline = %pipeline_def.name, start_index, "Starting pipeline execution");
@@ -193,29 +137,34 @@ impl PipelineRunner {
 
         let mut success = true;
 
+        // 先把 for_each 展开为普通步骤列表（runner 不感知循环）
+        let expanded_steps = dsl::expand::expand_for_each(pipeline_def.steps.clone(), &env)
+            .map_err(|e| anyhow::anyhow!("for_each expansion failed: {}", e))?;
+
         // 按 parallel_group 分组执行步骤
         let mut i = start_index;
-        while i < pipeline_def.steps.len() {
+        let mut env = env;
+        while i < expanded_steps.len() {
             // 检查取消信号
             if let Some(rx) = &cancel_rx {
                 if *rx.borrow() {
-                    info!(build_id = %build_id, "Build cancelled before step {}", pipeline_def.steps[i].name());
+                    info!(build_id = %build_id, "Build cancelled before step {}", expanded_steps[i].name());
                     self.update_build_status(build_id, BuildStatus::Cancelled).await?;
                     self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success: false });
                     return Ok(RunOutcome::Completed(false));
                 }
             }
 
-            let step = &pipeline_def.steps[i];
+            let step = &expanded_steps[i];
             let group = step.parallel_group();
 
             // 收集同一并行组的连续步骤
             let mut group_steps = vec![(i, step)];
             if let Some(group_name) = group {
                 let mut j = i + 1;
-                while j < pipeline_def.steps.len() {
-                    if pipeline_def.steps[j].parallel_group() == Some(group_name) {
-                        group_steps.push((j, &pipeline_def.steps[j]));
+                while j < expanded_steps.len() {
+                    if expanded_steps[j].parallel_group() == Some(group_name) {
+                        group_steps.push((j, &expanded_steps[j]));
                         j += 1;
                     } else {
                         break;
@@ -531,11 +480,28 @@ impl PipelineRunner {
         cancel_rx: Option<&watch::Receiver<bool>>,
     ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
         match step {
-            StepDef::GitClone { name: _, url, branch: step_branch, .. } => {
+            StepDef::GitClone { name: _, url, branch: step_branch, credential, .. } => {
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+                // url 也走变量替换，支持 ${REPO_URL} 等
+                let url = substitute_env(url, env);
                 // YAML 中未指定 branch 时 fallback 到构建记录的分支
                 let effective_branch = step_branch.clone().unwrap_or_else(|| branch.to_string());
-                steps::git_clone::execute(url, Some(&effective_branch), &work_dir, log).await?;
+                let effective_branch = substitute_env(&effective_branch, env);
+                // 加载并解密私有仓库凭证（如声明）
+                let cred = match credential {
+                    Some(c) if !c.trim().is_empty() => {
+                        Some(self.load_git_credential(&substitute_env(c, env)).await?)
+                    }
+                    _ => None,
+                };
+                steps::git_clone::execute(
+                    &url,
+                    Some(&effective_branch),
+                    &work_dir,
+                    cred.as_ref(),
+                    log,
+                )
+                .await?;
                 Ok(None)
             }
             StepDef::KanikoBuild { name: _, dockerfile, context, destination, credential, resources, timeout_secs, .. } => {
@@ -585,6 +551,29 @@ impl PipelineRunner {
                 };
 
                 steps::kaniko_build::execute(kube, &params, log).await
+            }
+            StepDef::RenderTemplate { name: _, template, output, vars, .. } => {
+                let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+                let template = substitute_env(template, env);
+                let output = substitute_env(output, env);
+                steps::render_template::execute(
+                    &work_dir,
+                    &template,
+                    &output,
+                    vars.as_ref(),
+                    env,
+                    log,
+                )
+                .await?;
+                Ok(None)
+            }
+            // ForEach 在 run_from 入口处已被 dsl::expand 展开为普通步骤，
+            // 这里不应该再出现；若意外到达视为错误以便尽早暴露问题。
+            StepDef::ForEach { name, .. } => {
+                Err(anyhow::anyhow!(
+                    "for_each step '{}' was not expanded before execution",
+                    name
+                ))
             }
             StepDef::Deploy { name: _, namespace, deployment, image_overrides, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
@@ -857,5 +846,43 @@ impl PipelineRunner {
         let private_key = data["private_key"].as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing private_key in SSH credential '{}'", cred_name))?;
         Ok(private_key.to_string())
+    }
+
+    /// 从 DB 查找 git 凭证并解密，构造 GitCredential
+    ///
+    /// 兼容多种字段命名：HTTPS 用 `token`/`password`（+ 可选 `username`），
+    /// SSH 用 `private_key`。加密字段在此解密。
+    async fn load_git_credential(
+        &self,
+        cred_name: &str,
+    ) -> anyhow::Result<steps::git_clone::GitCredential> {
+        let row: (serde_json::Value,) = sqlx::query_as(
+            "SELECT data FROM credentials WHERE name = $1"
+        )
+        .bind(cred_name)
+        .fetch_one(&self.db)
+        .await
+        .map_err(|e| anyhow::anyhow!("Git credential '{}' not found: {}", cred_name, e))?;
+
+        let mut data = row.0;
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt git credential '{}': {}", cred_name, e))?;
+        }
+
+        let username = data["username"].as_str().map(|s| s.to_string());
+        let token = data["token"]
+            .as_str()
+            .or_else(|| data["password"].as_str())
+            .map(|s| s.to_string());
+        let private_key = data["private_key"].as_str().map(|s| s.to_string());
+
+        if token.is_none() && private_key.is_none() {
+            return Err(anyhow::anyhow!(
+                "Git credential '{}' has neither token/password nor private_key",
+                cred_name
+            ));
+        }
+        Ok(steps::git_clone::GitCredential { username, token, private_key })
     }
 }

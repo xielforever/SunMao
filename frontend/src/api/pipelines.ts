@@ -40,3 +40,17 @@ export async function triggerBuild(
   const { data } = await client.post(`/pipelines/${pipelineId}/trigger`, payload || {});
   return data;
 }
+
+/**
+ * 静态校验 Pipeline YAML（不写库）。
+ * 成功返回 { ok: true, expanded_step_count }；
+ * 失败抛 AppError（validation 错误）。
+ */
+export async function validatePipelineYaml(
+  definitionYaml: string
+): Promise<{ ok: true; expanded_step_count: number }> {
+  const { data } = await client.post(`/pipelines/validate`, {
+    definition_yaml: definitionYaml,
+  });
+  return data;
+}

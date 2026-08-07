@@ -11,6 +11,7 @@ use crate::middleware::auth::Claims;
 use sunmao_shared::dto::{CreatePipelineRequest, ListResponse, PaginationParams, PipelineResponse, UpdatePipelineRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Pipeline;
+use sunmao_shared::pipeline::PipelineDef;
 
 /// GET /api/projects/:project_id/pipelines
 pub async fn list(
@@ -174,4 +175,40 @@ pub async fn remove(
     log_audit(&state, "delete_pipeline", "pipeline", Some(&id.to_string()), &username).await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /api/pipelines/validate
+///
+/// 静态校验 YAML：解析 + PipelineDef::validate() + for_each 展开 dry-run。
+/// 不创建任何 DB 记录；供编辑器实时校验使用。
+pub async fn validate(
+    Json(req): Json<serde_json::Value>,
+) -> AppResult<Json<serde_json::Value>> {
+    let yaml = req
+        .get("definition_yaml")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            sunmao_shared::AppError::Validation("definition_yaml is required".into())
+        })?;
+
+    let parsed = PipelineDef::from_yaml(yaml).map_err(|e| {
+        sunmao_shared::AppError::Validation(format!("YAML parse error: {}", e))
+    })?;
+    parsed.validate().map_err(|e| {
+        sunmao_shared::AppError::Validation(format!("validation error: {}", e))
+    })?;
+
+    // for_each 展开 dry-run（以最小 env 验证表达式可求值）
+    let empty_env = std::collections::HashMap::new();
+    let expanded = sunmao_engine::dsl::expand::expand_for_each(parsed.steps.clone(), &empty_env);
+    match expanded {
+        Ok(steps) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "expanded_step_count": steps.len(),
+        }))),
+        Err(e) => Err(sunmao_shared::AppError::Validation(format!(
+            "for_each expansion error: {}",
+            e
+        ))),
+    }
 }

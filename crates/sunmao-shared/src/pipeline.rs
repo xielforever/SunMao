@@ -258,6 +258,49 @@ pub enum StepDef {
         #[serde(default)]
         parallel_group: Option<String>,
     },
+    /// 渲染模板（取代裸 shell 的 sed -i 变量替换）
+    RenderTemplate {
+        name: String,
+        template: String,
+        output: String,
+        #[serde(default)]
+        vars: Option<HashMap<String, String>>,
+        #[serde(default)]
+        when: Option<String>,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default)]
+        workspace: bool,
+        #[serde(default)]
+        parallel_group: Option<String>,
+    },
+    /// 循环展开（for_each）
+    ///
+    /// 在 Pipeline 装载后、执行前被 `dsl::expand` 展开为 N 份普通步骤。
+    /// `items` 表达式求值为字符串列表；`var`（默认 `item`）作为当前迭代值注入。
+    ForEach {
+        name: String,
+        items: String,
+        #[serde(default)]
+        var: Option<String>,
+        #[serde(default)]
+        steps: Vec<StepDef>,
+        #[serde(default)]
+        common: StepCommon,
+    },
+}
+
+/// 公共字段，供未来虚拟步骤复用
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct StepCommon {
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub continue_on_error: bool,
+    #[serde(default)]
+    pub workspace: bool,
+    #[serde(default)]
+    pub parallel_group: Option<String>,
 }
 
 /// 允许 hosts 字段既可写成标量字符串（逗号分隔），也可写成列表
@@ -441,6 +484,8 @@ impl StepDef {
             Self::Shell { name, .. } => name,
             Self::ManualApproval { name, .. } => name,
             Self::SshDeploy { name, .. } => name,
+            Self::RenderTemplate { name, .. } => name,
+            Self::ForEach { name, .. } => name,
         }
     }
 
@@ -457,6 +502,8 @@ impl StepDef {
             Self::Shell { .. } => "shell",
             Self::ManualApproval { .. } => "manual_approval",
             Self::SshDeploy { .. } => "ssh_deploy",
+            Self::RenderTemplate { .. } => "render_template",
+            Self::ForEach { .. } => "for_each",
         }
     }
 
@@ -473,6 +520,8 @@ impl StepDef {
             Self::Shell { parallel_group, .. } => parallel_group.as_deref(),
             Self::ManualApproval { parallel_group, .. } => parallel_group.as_deref(),
             Self::SshDeploy { parallel_group, .. } => parallel_group.as_deref(),
+            Self::RenderTemplate { parallel_group, .. } => parallel_group.as_deref(),
+            Self::ForEach { common, .. } => common.parallel_group.as_deref(),
         }
     }
 
@@ -489,6 +538,8 @@ impl StepDef {
             Self::Shell { when, .. } => when.as_deref(),
             Self::ManualApproval { when, .. } => when.as_deref(),
             Self::SshDeploy { when, .. } => when.as_deref(),
+            Self::RenderTemplate { when, .. } => when.as_deref(),
+            Self::ForEach { common, .. } => common.when.as_deref(),
         }
     }
 
@@ -505,6 +556,8 @@ impl StepDef {
             Self::Shell { continue_on_error, .. } => *continue_on_error,
             Self::ManualApproval { continue_on_error, .. } => *continue_on_error,
             Self::SshDeploy { continue_on_error, .. } => *continue_on_error,
+            Self::RenderTemplate { continue_on_error, .. } => *continue_on_error,
+            Self::ForEach { common, .. } => common.continue_on_error,
         }
     }
 
@@ -521,6 +574,8 @@ impl StepDef {
             Self::Shell { workspace, .. } => *workspace,
             Self::ManualApproval { workspace, .. } => *workspace,
             Self::SshDeploy { workspace, .. } => *workspace,
+            Self::RenderTemplate { workspace, .. } => *workspace,
+            Self::ForEach { common, .. } => common.workspace,
         }
     }
 }
@@ -595,6 +650,71 @@ impl PipelineDef {
                     "manual_approval step '{}' cannot have parallel_group",
                     step.name()
                 ));
+            }
+            // for_each 不能内嵌 manual_approval；递归检查
+            if let StepDef::ForEach { steps: inner, .. } = step {
+                if inner.iter().any(|s| matches!(s, StepDef::ManualApproval { .. })) {
+                    return Err(format!(
+                        "for_each step '{}' cannot contain manual_approval",
+                        step.name()
+                    ));
+                }
+                // 嵌套 for_each 中同样禁止 manual_approval
+                fn contains_manual_approval(steps: &[StepDef]) -> bool {
+                    for s in steps {
+                        if matches!(s, StepDef::ManualApproval { .. }) {
+                            return true;
+                        }
+                        if let StepDef::ForEach { steps: inner, .. } = s {
+                            if contains_manual_approval(inner) {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                if contains_manual_approval(inner) {
+                    return Err(format!(
+                        "for_each step '{}' (or its nested loops) contains manual_approval",
+                        step.name()
+                    ));
+                }
+            }
+            // render_template 必须有 template 与 output
+            if let StepDef::RenderTemplate { template, output, .. } = step {
+                if template.trim().is_empty() {
+                    return Err(format!(
+                        "render_template step '{}' missing 'template'",
+                        step.name()
+                    ));
+                }
+                if output.trim().is_empty() {
+                    return Err(format!(
+                        "render_template step '{}' missing 'output'",
+                        step.name()
+                    ));
+                }
+                if output.contains("..") {
+                    return Err(format!(
+                        "render_template step '{}' output path must not contain '..'",
+                        step.name()
+                    ));
+                }
+            }
+            // for_each 必须有 items 与 steps
+            if let StepDef::ForEach { items, steps: inner, .. } = step {
+                if items.trim().is_empty() {
+                    return Err(format!(
+                        "for_each step '{}' missing 'items'",
+                        step.name()
+                    ));
+                }
+                if inner.is_empty() {
+                    return Err(format!(
+                        "for_each step '{}' must have at least one inner step",
+                        step.name()
+                    ));
+                }
             }
         }
         Ok(())

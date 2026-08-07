@@ -65,6 +65,9 @@ aes-gcm = "0.10"
 base64 = "0.22"
 regex = "1"
 
+# DSL: minijinja (Jinja2-compatible template/expression engine)
+minijinja = { version = "2", features = ["json", "loader"] }
+
 # Internal crates
 sunmao-shared = { path = "crates/sunmao-shared" }
 sunmao-engine = { path = "crates/sunmao-engine" }

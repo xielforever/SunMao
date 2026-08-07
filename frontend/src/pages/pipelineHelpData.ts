@@ -65,7 +65,7 @@ export const BUILTIN_VARS: { name: string; desc: string }[] = [
 
 /** 公共字段（所有 step 通用，均为可选） */
 export const COMMON_FIELDS: FieldDoc[] = [
-  { name: 'when', type: 'string', required: false, desc: '条件执行表达式。极小语法：${VAR} 真值 / ${VAR} == "x" / ${VAR} != "x"，为假则跳过该步骤' },
+  { name: 'when', type: 'string', required: false, desc: '条件执行表达式。语法：${VAR} 真值 / ${VAR} == "x" / ${VAR} != "x"，以及 增强语法 ${A} == "x" and ${B} == "y" / or / 函数调用（from_yaml / from_json / upper / lower / default / regex_replace / get / b64encode / b64decode）。为假则跳过该步骤' },
   { name: 'continue_on_error', type: 'bool', required: false, desc: '为 true 时该步骤失败不中止流水线', default: 'false' },
   { name: 'workspace', type: 'bool', required: false, desc: '为 true 时挂载 per-build 共享工作目录，用于产物跨步骤流转', default: 'false' },
   { name: 'parallel_group', type: 'string', required: false, desc: '相同分组名的相邻步骤并行执行（manual_approval 不可用）' },
@@ -86,6 +86,8 @@ export const VALIDATION_RULES: string[] = [
   '步骤 name 唯一。',
   'manual_approval 步骤不可携带 parallel_group。',
   'when 表达式超出极小语法（真值 / == / !=）会解析报错。',
+    '增强 when / 模板：含 `and` / `or` / `not` / 括号 / 函数调用 / filter 时委托 minijinja 求值。变量名既支持 ${VAR}，也支持原生 VAR（推荐）。',
+    'for_each 中禁止 manual_approval；items 表达式上限 100 项，嵌套深度上限 5。',
 ];
 
 /** 每种 step 类型的字段与示例 */
@@ -280,6 +282,68 @@ export const STEP_DOCS: StepDoc[] = [
   on_failure: rollback
   rollback: { scope: all, script: 'ln -sfn /opt/app/releases/\${PREV_BUILD_NUMBER} /opt/app/current && sudo systemctl restart app' }`,
   },
+  // ---- DSL 新构件 ----
+  {
+    type: 'render_template',
+    title: '模板渲染（DSL）',
+    stage: 'DSL',
+    summary: '读取工作区内的模板，用白名单 minijinja 环境渲染后写出。取代裸 shell 的 sed -i 变量替换。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'template', type: 'string', required: true, desc: '模板路径（相对 work_dir）' },
+      { name: 'output', type: 'string', required: true, desc: '输出路径（相对 work_dir，不得含 ..）' },
+      { name: 'vars', type: 'map<string,string>', required: false, desc: '额外变量（覆盖 env）' },
+    ],
+    example: `- type: render_template
+  name: render-cfg
+  template: tpl/app.conf.j2
+  output: out/app.conf
+  vars:
+    PORT: "8080"`,
+  },
+  {
+    type: 'for_each',
+    title: '循环（DSL）',
+    stage: 'DSL',
+    summary: '对 items 求值为字符串列表，逐项执行子步骤。在执行前展开，控制流/suspend/resume 不感知循环。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '循环名' },
+      { name: 'items', type: 'string', required: true, desc: 'items 表达式：逗号串 / from_yaml("[..]") / ${HOSTS}（最多 100 项）' },
+      { name: 'var', type: 'string', required: false, desc: '当前迭代值注入到 env 的变量名', default: 'item' },
+      { name: 'steps', type: 'StepDef[]', required: true, desc: '循环体步骤列表；禁止 manual_approval；嵌套深度上限 5' },
+    ],
+    example: `- type: for_each
+  name: loop-hosts
+  items: "10.0.0.1,10.0.0.2,10.0.0.3"
+  var: host
+  steps:
+    - type: ssh_deploy
+      name: deploy
+      credential: prod-ssh-key
+      user: deploy
+      hosts: \${host}
+      artifact: { src: app, dest: /opt/app/app }`,
+  },
+];
+
+/** DSL 内置函数 / 过滤器（render_template / 增强 when / for_each.items 共用） */
+export const DSL_FUNCTIONS: { name: string; desc: string; example: string }[] = [
+  { name: 'from_json', desc: '解析 JSON 字符串为对象', example: "from_json('{\"a\":1}') | get('a')" },
+  { name: 'from_yaml', desc: '解析 YAML 字符串为对象', example: "from_yaml('[1,2,3]') | length" },
+  { name: 'get(obj, "a.b")', desc: '按点路径取子字段；缺路径返回 undefined', example: "get(payload, 'user.id') | default('n/a')" },
+  { name: 'b64encode / b64decode', desc: 'Base64 编解码', example: "b64encode('hello')" },
+  { name: 'upper / lower', desc: '大小写转换（过滤器）', example: '{{ NAME | upper }}' },
+  { name: 'default(value)', desc: '缺值兜底（过滤器）', example: '{{ MISSING | default("fallback") }}' },
+  { name: 'regex_replace', desc: '正则替换（过滤器）', example: "{{ TAG | regex_replace('^v', '') }}" },
+];
+
+/** DSL 设计边界说明 */
+export const DSL_NOTES: string[] = [
+  '现有 ${VAR} 替换与 for_each / render_template / 增强 when 共存；不接管所有字符串。',
+  'minijinja 仅暴露白名单函数；不提供文件系统/网络/全局副作用函数。',
+  'render 输出受 1 MiB 上限保护；模板源受 256 KiB 上限保护。',
+  'for_each 展开为普通步骤后执行；runner / suspend/resume 无需感知循环。',
+  '变量作用域：循环内 var / loop_index 仅在循环体内可见。',
 ];
 
 /** ssh_deploy 子结构字段 */

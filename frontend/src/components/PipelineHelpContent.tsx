@@ -10,6 +10,8 @@ import {
   STEP_DOCS,
   SSH_SUBSTRUCTS,
   END_TO_END_EXAMPLES,
+  DSL_FUNCTIONS,
+  DSL_NOTES,
   type FieldDoc,
 } from '../pages/pipelineHelpData';
 
@@ -149,6 +151,29 @@ const PipelineHelpContent: React.FC = () => {
       <ul style={{ paddingLeft: 18 }}>
         {VALIDATION_RULES.map((r, i) => (
           <li key={i}>{r}</li>
+        ))}
+      </ul>
+
+      <Title level={5}>DSL 内置函数 / 过滤器</Title>
+      <Paragraph type="secondary">
+        所有 DSL 构件（render_template / 增强 when / for_each.items）共用同一份白名单函数库：
+      </Paragraph>
+      <Table
+        size="small"
+        pagination={false}
+        rowKey="name"
+        dataSource={DSL_FUNCTIONS}
+        columns={[
+          { title: '名称', dataIndex: 'name', key: 'name', width: 200, render: (v: string) => <Text code>{v}</Text> },
+          { title: '说明', dataIndex: 'desc', key: 'desc' },
+          { title: '示例', dataIndex: 'example', key: 'example', render: (v: string) => <Text code>{v}</Text> },
+        ]}
+      />
+
+      <Title level={5} style={{ marginTop: 12 }}>DSL 设计边界</Title>
+      <ul style={{ paddingLeft: 18 }}>
+        {DSL_NOTES.map((n, i) => (
+          <li key={i}>{n}</li>
         ))}
       </ul>
     </Typography>

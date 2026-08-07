@@ -47,7 +47,7 @@ pub async fn gitee_push(
     headers: HeaderMap,
     Json(payload): Json<GiteePushEvent>,
 ) -> AppResult<StatusCode> {
-    // 1. 验证 Webhook Token
+    // 1. 验证 Webhook Token（常量时间比较，防时序侧信道探测）
     let webhook_secret = &state.config.gitee.webhook_secret;
     if !webhook_secret.is_empty() {
         let token = headers
@@ -55,7 +55,7 @@ pub async fn gitee_push(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        if token != webhook_secret {
+        if !constant_time_eq(token.as_bytes(), webhook_secret.as_bytes()) {
             return Err(sunmao_shared::AppError::Unauthorized(
                 "Invalid webhook token".into(),
             ));
@@ -74,28 +74,39 @@ pub async fn gitee_push(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    // 3. 通过 repo URL 查找匹配的项目
+    // 3. 通过 repo URL 查找匹配的项目，同时取得 default_branch 以过滤触发
     let repo_url = payload
         .repository
         .html_url
         .clone()
         .unwrap_or_else(|| payload.repository.url.clone());
 
-    let project: Option<(uuid::Uuid,)> = sqlx::query_as(
-        "SELECT id FROM projects WHERE repo_url = $1 OR repo_url = $2 LIMIT 1"
+    let project: Option<(uuid::Uuid, String)> = sqlx::query_as(
+        "SELECT id, default_branch FROM projects WHERE repo_url = $1 OR repo_url = $2 LIMIT 1"
     )
     .bind(&repo_url)
     .bind(format!("{}.git", repo_url))
     .fetch_optional(&state.db)
     .await?;
 
-    let project_id = match project {
-        Some((id,)) => id,
+    let (project_id, default_branch) = match project {
+        Some((id, b)) => (id, b),
         None => {
             tracing::debug!(repo_url = %repo_url, "No project matched for webhook");
             return Ok(StatusCode::NO_CONTENT);
         }
     };
+
+    // P0-4：分支过滤。推送分支与项目默认分支不一致则不触发，
+    // 避免任意 push 启动全部流水线。
+    if branch != default_branch {
+        tracing::info!(
+            branch = %branch,
+            default_branch = %default_branch,
+            "Skipping webhook: branch does not match project's default branch"
+        );
+        return Ok(StatusCode::NO_CONTENT);
+    }
 
     // 4. 查找项目下的所有 Pipeline
     let pipelines: Vec<(uuid::Uuid,)> = sqlx::query_as(
@@ -171,4 +182,15 @@ pub async fn gitee_push(
     }
 
     Ok(StatusCode::CREATED)
+}
+
+/// 恒定时间字节比较
+///
+/// 逐字节异或累积，避免提前短路泄露匹配前缀长度。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for (i, &byte) in a.iter().enumerate() {
+        diff |= (byte ^ b.get(i).copied().unwrap_or(0)) as usize;
+    }
+    diff == 0
 }

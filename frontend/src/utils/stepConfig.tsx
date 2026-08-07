@@ -4,6 +4,7 @@ import {
   CodeOutlined, BuildOutlined, CloudUploadOutlined, HeartOutlined,
   BellOutlined, GlobalOutlined, HourglassOutlined,
   CheckCircleOutlined, LockOutlined,
+  FileTextOutlined, RetweetOutlined,
 } from '@ant-design/icons';
 
 /** 步骤类型元数据 */
@@ -264,6 +265,46 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       },
     ],
   },
+  // ---- DSL: 模板渲染 + for_each ----
+  render_template: {
+    type: 'render_template',
+    title: '模板渲染',
+    stage: 'DSL',
+    summary: '读取工作区内的模板，用 minijinja (白名单) 渲染后写出。取代 shell sed -i 变量替换。',
+    icon: <FileTextOutlined />,
+    color: COLORS.purple,
+    default: { name: 'render-cfg', template: 'tpl/app.conf.j2', output: 'out/app.conf' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'render-cfg' },
+      { name: 'template', label: '模板路径', control: 'input', required: true, placeholder: 'tpl/app.conf.j2（相对 work_dir）' },
+      { name: 'output', label: '输出路径', control: 'input', required: true, placeholder: 'out/app.conf（相对 work_dir，不能含 ..）' },
+      { name: 'vars', label: '额外变量', control: 'keyvalue', placeholder: '覆盖 env 中的同名变量' },
+    ],
+  },
+  for_each: {
+    type: 'for_each',
+    title: '循环（for_each）',
+    stage: 'DSL',
+    summary: '对 items 求值为列表，逐项执行子步骤。执行前展开，控制流不感知循环。',
+    icon: <RetweetOutlined />,
+    color: COLORS.teal,
+    default: { name: 'loop-hosts', items: '10.0.0.1,10.0.0.2', var: 'host', steps: [] },
+    fields: [
+      { name: 'name', label: '循环名称', control: 'input', required: true, placeholder: 'loop-hosts' },
+      { name: 'items', label: 'items 表达式', control: 'input', required: true, placeholder: '逗号串 / from_yaml("[..]") / ${HOSTS}' },
+      { name: 'var', label: '迭代变量名', control: 'input', placeholder: '默认 item' },
+      { name: 'steps', label: '子步骤', control: 'substruct', substruct: 'for_each_steps' },
+    ],
+    substructs: [
+      {
+        key: 'for_each_steps',
+        title: '子步骤（循环体）',
+        fields: [
+          { name: '_nested', label: '循环内步骤', control: 'textarea', required: true, placeholder: 'YAML 中以 steps: 嵌套子步骤；编辑器逐步添加。禁止 manual_approval。' },
+        ],
+      },
+    ],
+  },
 };
 
 /** 获取步骤的概要摘要文本（用于卡片显示） */
@@ -289,6 +330,10 @@ export function getStepSummary(step: StepDef): string {
       return step.prompt || (step.approvers?.length ? `审批人: ${step.approvers.join(',')}` : '任意用户可批');
     case 'ssh_deploy':
       return `${step.user}@${step.hosts ? (Array.isArray(step.hosts) ? step.hosts.join(',') : step.hosts) : '?'}`;
+    case 'render_template':
+      return `${step.template} → ${step.output}`;
+    case 'for_each':
+      return `items=${step.items}${step.var ? ` (var=${step.var})` : ''}`;
     default:
       return '?';
   }

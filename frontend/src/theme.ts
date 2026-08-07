@@ -81,6 +81,21 @@ export const tintStyle = (tone: ToneName): CSSProperties => ({
   margin: 0,
 });
 
+// 深色终端日志面板（LogViewer 专用） --------------------------------------
+/**
+ * 构建日志查看器的终端风格配色。
+ * 刻意与浅色毛玻璃界面形成反差，用来标识"系统输出"区域；
+ * 色值取自 Apple dark mode 系统色，仅供 LogViewer 引用，不参与浅色主题。
+ */
+export const logTheme = {
+  bg: '#1c1c1e', // 终端面板背景（Apple 深色近黑）
+  text: '#e5e5ea', // 终端正文文字
+  success: '#30d158', // 步骤 / 构建成功（dark mode green）
+  error: '#ff6961', // 步骤 / 构建失败（dark mode red）
+  highlight: '#ffd60a', // 搜索关键词高亮底色（dark mode yellow）
+  highlightBg: 'rgba(255, 214, 10, 0.15)', // 当前搜索命中行底色（highlight 的淡色变体）
+} as const;
+
 // 设计基础度量 --------------------------------------------------
 export const tokens = {
   // 场景化字体分层（scenario-based typography）

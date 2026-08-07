@@ -22,6 +22,9 @@ import { palette, tokens } from '../theme';
 
 const { Text } = Typography;
 
+/** 编辑器页面主体高度（视口高度减去头部导航与页边距） */
+const EDITOR_HEIGHT = 'calc(100vh - 140px)';
+
 const DEFAULT_YAML = `name: my-pipeline
 description: ""
 
@@ -273,7 +276,7 @@ const PipelineEditor: React.FC = () => {
   const canSave = editor.pipelineDef && editor.pipelineDef.name && editor.pipelineDef.steps.length > 0;
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: 'calc(100vh - 140px)' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', height: EDITOR_HEIGHT }}>
       {/* Header */}
       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12, flexShrink: 0 }}>
         <Space>

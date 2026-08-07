@@ -1,5 +1,6 @@
 import React from 'react';
 import type { StepDef } from '../types';
+import { semantic } from '../theme';
 import {
   CodeOutlined, BuildOutlined, CloudUploadOutlined, HeartOutlined,
   BellOutlined, GlobalOutlined, HourglassOutlined,
@@ -46,16 +47,17 @@ export interface SubstructDef {
   fields: FormFieldDef[];
 }
 
-const COLORS = {
-  blue: '#0071e3',
-  orange: '#ff9500',
-  green: '#34c759',
-  teal: '#5ac8fa',
-  purple: '#af52de',
-  yellow: '#ffd60a',
-  gray: '#8e8e93',
-  red: '#ff3b30',
-};
+// 步骤类型颜色 —— 派生自 theme.ts 语义色（各 tone 的 dot 色），保持单一色源
+const STEP_COLORS = {
+  blue: semantic.blue.dot,
+  orange: semantic.orange.dot,
+  green: semantic.green.dot,
+  teal: semantic.teal.dot,
+  purple: semantic.purple.dot,
+  yellow: semantic.yellow.dot,
+  gray: semantic.gray.dot,
+  red: semantic.red.dot,
+} as const;
 
 /** 步骤类型配置注册表 */
 export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
@@ -65,7 +67,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '基础',
     summary: '克隆 Git 仓库到工作目录。',
     icon: <CodeOutlined />,
-    color: COLORS.blue,
+    color: STEP_COLORS.blue,
     default: { name: 'clone', url: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'clone' },
@@ -80,7 +82,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '基础',
     summary: '隔离 Pod 内用 Kaniko 构建并推送镜像。',
     icon: <BuildOutlined />,
-    color: COLORS.orange,
+    color: STEP_COLORS.orange,
     default: { name: 'build', dockerfile: 'Dockerfile', context: '.', destination: '', credential: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'build' },
@@ -98,7 +100,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '基础',
     summary: '更新 K8s Deployment 镜像，滚动更新 + 失败回滚。',
     icon: <CloudUploadOutlined />,
-    color: COLORS.green,
+    color: STEP_COLORS.green,
     default: { name: 'deploy', namespace: '', deployment: '', image_overrides: [{ container: '', image: '' }] },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'deploy' },
@@ -113,7 +115,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '基础',
     summary: '轮询 Deployment 就绪或 HTTP 端点直至健康或超时。',
     icon: <HeartOutlined />,
-    color: COLORS.teal,
+    color: STEP_COLORS.teal,
     default: { name: 'verify', namespace: '', deployment: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'verify' },
@@ -130,7 +132,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段一',
     summary: '向 URL 发送 POST webhook 通知。',
     icon: <BellOutlined />,
-    color: COLORS.purple,
+    color: STEP_COLORS.purple,
     default: { name: 'notify', url: '', payload: '{}' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'notify' },
@@ -144,7 +146,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段一',
     summary: '可配置方法/头/请求体的 HTTP 请求。',
     icon: <GlobalOutlined />,
-    color: COLORS.blue,
+    color: STEP_COLORS.blue,
     default: { name: 'http-req', url: '', method: 'GET' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'http-request' },
@@ -161,7 +163,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段一',
     summary: '等待固定时长。',
     icon: <HourglassOutlined />,
-    color: COLORS.yellow,
+    color: STEP_COLORS.yellow,
     default: { name: 'wait', duration_secs: 30 },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'cool-down' },
@@ -174,7 +176,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段二',
     summary: '隔离 Pod 内执行 shell 脚本。',
     icon: <CodeOutlined />,
-    color: COLORS.gray,
+    color: STEP_COLORS.gray,
     default: { name: 'shell', script: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
@@ -190,7 +192,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段三',
     summary: '暂停流水线等待人工批准，批准后从检查点续跑。',
     icon: <CheckCircleOutlined />,
-    color: COLORS.orange,
+    color: STEP_COLORS.orange,
     default: { name: 'approve', prompt: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'approve-prod' },
@@ -204,7 +206,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: '阶段四',
     summary: '面向 VM/裸机的批量滚动部署。',
     icon: <LockOutlined />,
-    color: COLORS.red,
+    color: STEP_COLORS.red,
     default: { name: 'rolling-deploy', credential: '', user: 'root', hosts: '', artifact: { src: '', dest: '' } },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'rolling-deploy' },
@@ -272,7 +274,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: 'DSL',
     summary: '读取工作区内的模板，用 minijinja (白名单) 渲染后写出。取代 shell sed -i 变量替换。',
     icon: <FileTextOutlined />,
-    color: COLORS.purple,
+    color: STEP_COLORS.purple,
     default: { name: 'render-cfg', template: 'tpl/app.conf.j2', output: 'out/app.conf' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'render-cfg' },
@@ -287,7 +289,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     stage: 'DSL',
     summary: '对 items 求值为列表，逐项执行子步骤。执行前展开，控制流不感知循环。',
     icon: <RetweetOutlined />,
-    color: COLORS.teal,
+    color: STEP_COLORS.teal,
     default: { name: 'loop-hosts', items: '10.0.0.1,10.0.0.2', var: 'host', steps: [] },
     fields: [
       { name: 'name', label: '循环名称', control: 'input', required: true, placeholder: 'loop-hosts' },

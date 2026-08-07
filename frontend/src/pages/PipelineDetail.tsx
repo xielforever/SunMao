@@ -186,7 +186,7 @@ const PipelineDetail: React.FC = () => {
   return (
     <div>
       {project && (
-        <Card size="small" style={{ marginBottom: 16 }}>
+        <Card size="small" className="sm-glass" style={{ marginBottom: 16 }}>
           <Descriptions column={3} size="small">
             <Descriptions.Item label="项目">{project.name}</Descriptions.Item>
             <Descriptions.Item label="仓库">{project.repo_url}</Descriptions.Item>
@@ -206,19 +206,21 @@ const PipelineDetail: React.FC = () => {
         </Button>
       </div>
 
-      <Table
-        rowKey="id"
-        columns={columns}
-        dataSource={pipelinesData?.items}
-        loading={isLoading}
-        pagination={{
-          current: page,
-          pageSize: 20,
-          total: pipelinesData?.total ?? 0,
-          onChange: (p) => setPage(p),
-          showTotal: (t) => `共 ${t} 条`,
-        }}
-      />
+      <Card className="sm-glass" size="small">
+        <Table
+          rowKey="id"
+          columns={columns}
+          dataSource={pipelinesData?.items}
+          loading={isLoading}
+          pagination={{
+            current: page,
+            pageSize: 20,
+            total: pipelinesData?.total ?? 0,
+            onChange: (p) => setPage(p),
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+        />
+      </Card>
 
       {/* 触发构建 Modal — 含分支选择 */}
       <Modal

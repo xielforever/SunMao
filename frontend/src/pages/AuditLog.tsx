@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Tag, Space, Select, Input } from 'antd';
+import { Table, Tag, Space, Select, Input, Card } from 'antd';
 import { getAuditLogs } from '../api/audit';
 import type { AuditLogFilters } from '../api/audit';
 import { tintStyle, type ToneName } from '../theme';
@@ -111,19 +111,21 @@ const AuditLogPage: React.FC = () => {
         />
       </Space>
 
-      <Table
-        rowKey="id"
-        columns={columns}
-        dataSource={data?.items}
-        loading={isLoading}
-        pagination={{
-          current: page,
-          pageSize: 20,
-          total: data?.total ?? 0,
-          onChange: (p) => setPage(p),
-          showTotal: (t) => `共 ${t} 条`,
-        }}
-      />
+      <Card className="sm-glass" size="small">
+        <Table
+          rowKey="id"
+          columns={columns}
+          dataSource={data?.items}
+          loading={isLoading}
+          pagination={{
+            current: page,
+            pageSize: 20,
+            total: data?.total ?? 0,
+            onChange: (p) => setPage(p),
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+        />
+      </Card>
     </div>
   );
 };

@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag } from 'antd';
+import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card } from 'antd';
 import { PlusOutlined } from '@ant-design/icons';
 import { getCredentials, createCredential, deleteCredential } from '../api/credentials';
 import type { Credential } from '../types';
@@ -98,19 +98,21 @@ const Settings: React.FC = () => {
         </Button>
       </div>
 
-      <Table
-        rowKey="id"
-        columns={columns}
-        dataSource={data?.items}
-        loading={isLoading}
-        pagination={{
-          current: page,
-          pageSize: 20,
-          total: data?.total ?? 0,
-          onChange: (p) => setPage(p),
-          showTotal: (t) => `共 ${t} 条`,
-        }}
-      />
+      <Card className="sm-glass" size="small">
+        <Table
+          rowKey="id"
+          columns={columns}
+          dataSource={data?.items}
+          loading={isLoading}
+          pagination={{
+            current: page,
+            pageSize: 20,
+            total: data?.total ?? 0,
+            onChange: (p) => setPage(p),
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+        />
+      </Card>
 
       <Modal
         title="新建凭证"

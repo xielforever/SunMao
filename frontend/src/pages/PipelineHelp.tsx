@@ -4,9 +4,12 @@ import PipelineHelpContent from '../components/PipelineHelpContent';
 
 const PipelineHelp: React.FC = () => {
   return (
-    <Card size="small">
-      <PipelineHelpContent />
-    </Card>
+    <div>
+      <h2 className="sm-page-title" style={{ marginBottom: 16 }}>Pipeline 语法帮助</h2>
+      <Card size="small" className="sm-glass">
+        <PipelineHelpContent />
+      </Card>
+    </div>
   );
 };
 

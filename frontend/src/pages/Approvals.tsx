@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Space, Modal, Input, message, Typography } from 'antd';
+import { Table, Button, Space, Modal, Input, message, Typography, Card } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ArrowLeftOutlined } from '@ant-design/icons';
 import { getApprovals } from '../api/approvals';
 import { approveBuild, rejectBuild } from '../api/builds';
@@ -120,13 +120,15 @@ const Approvals: React.FC = () => {
         </Space>
       </div>
 
-      <Table
-        rowKey="id"
-        columns={columns}
-        dataSource={approvals}
-        loading={isLoading}
-        pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
-      />
+      <Card className="sm-glass" size="small">
+        <Table
+          rowKey="id"
+          columns={columns}
+          dataSource={approvals}
+          loading={isLoading}
+          pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
+        />
+      </Card>
 
       <Modal
         title={actionTarget?.action === 'approve' ? '确认批准' : '确认拒绝'}

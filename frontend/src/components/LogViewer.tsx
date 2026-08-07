@@ -3,7 +3,7 @@ import type { LogEvent } from '../types';
 import { renderAnsi, stripAnsi } from '../utils/ansi';
 import { Input, Button, Space, Tooltip, Switch } from 'antd';
 import { SearchOutlined, DownloadOutlined, FullscreenOutlined, FullscreenExitOutlined, ArrowUpOutlined, ArrowDownOutlined } from '@ant-design/icons';
-import { palette } from '../theme';
+import { palette, logTheme } from '../theme';
 
 interface Props {
   lines: LogEvent[];
@@ -89,7 +89,7 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
       if (idx > lastIndex) {
         parts.push(text.slice(lastIndex, idx));
       }
-      parts.push(<mark key={idx} style={{ background: '#ffd60a', color: '#1c1c1e', borderRadius: 2, padding: '0 1px' }}>{text.slice(idx, idx + keyword.length)}</mark>);
+      parts.push(<mark key={idx} style={{ background: logTheme.highlight, color: logTheme.bg, borderRadius: 2, padding: '0 1px' }}>{text.slice(idx, idx + keyword.length)}</mark>);
       lastIndex = idx + keyword.length;
       idx = lower.indexOf(keywordLower, lastIndex);
     }
@@ -132,12 +132,12 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
 
     let content: React.ReactNode;
     if (line.event === 'build_started') {
-      content = <span style={{ color: '#0a84ff' }}>═══ 构建开始 ═══</span>;
+      content = <span style={{ color: palette.primaryHover }}>═══ 构建开始 ═══</span>;
     } else if (line.event === 'step_started') {
-      content = <span style={{ color: '#0a84ff' }}>▶ [{line.data.step_name}] 开始执行</span>;
+      content = <span style={{ color: palette.primaryHover }}>▶ [{line.data.step_name}] 开始执行</span>;
     } else if (line.event === 'step_finished') {
       content = (
-        <span style={{ color: isError ? '#ff6961' : '#30d158' }}>
+        <span style={{ color: isError ? logTheme.error : logTheme.success }}>
           {line.data.success ? '✓' : '✗'} [{line.data.step_name}] {line.data.success ? '完成' : '失败'}
         </span>
       );
@@ -149,14 +149,14 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
         content = renderAnsi(line.data.content);
       }
     } else if (line.event === 'build_finished') {
-      content = <span style={{ color: line.data.success ? '#30d158' : '#ff6961' }}>═══ 构建{line.data.success ? '成功' : '失败'} ═══</span>;
+      content = <span style={{ color: line.data.success ? logTheme.success : logTheme.error }}>═══ 构建{line.data.success ? '成功' : '失败'} ═══</span>;
     } else {
       content = line.data.content || '';
     }
 
     const isMatch = currentMatch === idx;
     const lineStyle: React.CSSProperties = {
-      ...(isMatch ? { background: 'rgba(255, 214, 10, 0.15)', borderRadius: 2 } : {}),
+      ...(isMatch ? { background: logTheme.highlightBg, borderRadius: 2 } : {}),
     };
 
     return (
@@ -166,7 +166,7 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
         style={lineStyle}
       >
         {showLineNumbers && isLog && (
-          <span style={{ color: '#6e6e73', marginRight: 12, userSelect: 'none', minWidth: 40, display: 'inline-block', textAlign: 'right', fontSize: 11 }}>
+          <span style={{ color: palette.textSecondary, marginRight: 12, userSelect: 'none', minWidth: 40, display: 'inline-block', textAlign: 'right', fontSize: 11 }}>
             {idx + 1}
           </span>
         )}
@@ -176,8 +176,8 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
   };
 
   const containerStyle: React.CSSProperties = {
-    background: '#1c1c1e',
-    color: '#e5e5ea',
+    background: logTheme.bg,
+    color: logTheme.text,
     fontFamily: 'var(--sm-font-mono)',
     fontSize: 13,
     lineHeight: 1.6,
@@ -229,12 +229,12 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
             />
           </Tooltip>
           {shouldTruncate && (
-            <Button size="small" type="link" onClick={() => setShowAll(true)} style={{ color: '#0a84ff', fontSize: 12 }}>
+            <Button size="small" type="link" onClick={() => setShowAll(true)} style={{ color: palette.primaryHover, fontSize: 12 }}>
               显示全部 ({lines.length} 行)
             </Button>
           )}
           {showAll && lines.length > TRUNCATE_THRESHOLD && (
-            <Button size="small" type="link" onClick={() => setShowAll(false)} style={{ color: '#0a84ff', fontSize: 12 }}>
+            <Button size="small" type="link" onClick={() => setShowAll(false)} style={{ color: palette.primaryHover, fontSize: 12 }}>
               收起（显示尾部 {TRUNCATE_KEEP} 行）
             </Button>
           )}
@@ -255,7 +255,7 @@ const LogViewer: React.FC<Props> = ({ lines, autoScroll = true, loading, buildNu
         tabIndex={0}
       >
         {displayedLines.length === 0 && (
-          <span style={{ color: '#6e6e73' }}>{loading ? '加载中...' : '等待日志输出...'}</span>
+          <span style={{ color: palette.textSecondary }}>{loading ? '加载中...' : '等待日志输出...'}</span>
         )}
         {displayedLines.map((line, i) => renderLine(line, i))}
       </div>

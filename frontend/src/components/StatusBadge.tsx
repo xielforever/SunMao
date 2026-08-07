@@ -1,5 +1,5 @@
 import type { BuildStatus } from '../types';
-import { semantic, type ToneName } from '../theme';
+import { semantic, tintStyle, type ToneName } from '../theme';
 
 // 状态 → Apple 语义色调 + 文案
 const statusConfig: Record<BuildStatus, { tone: ToneName; label: string; pulse?: boolean }> = {
@@ -17,19 +17,15 @@ interface Props {
 
 const StatusBadge: React.FC<Props> = ({ status }) => {
   const cfg = statusConfig[status as BuildStatus] || { tone: 'gray' as ToneName, label: status };
-  const c = semantic[cfg.tone];
 
   return (
     <span
       style={{
+        // 胶囊基础样式（圆角 / padding / 字重 / 语义色）统一由 tintStyle 提供
+        ...tintStyle(cfg.tone),
         display: 'inline-flex',
         alignItems: 'center',
         gap: 6,
-        padding: '2px 10px',
-        borderRadius: 999,
-        background: c.bg,
-        color: c.color,
-        fontWeight: 500,
         fontSize: 13,
         lineHeight: '20px',
         whiteSpace: 'nowrap',
@@ -41,7 +37,7 @@ const StatusBadge: React.FC<Props> = ({ status }) => {
           width: 7,
           height: 7,
           borderRadius: '50%',
-          background: c.dot,
+          background: semantic[cfg.tone].dot,
           flex: 'none',
         }}
       />

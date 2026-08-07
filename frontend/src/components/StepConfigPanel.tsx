@@ -2,6 +2,7 @@ import React, { useEffect } from 'react';
 import { Drawer, Form, Input, InputNumber, Switch, Select, Button, Space, message, Typography, Collapse } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { STEP_TYPE_CONFIG, type FormFieldDef } from '../utils/stepConfig';
+import { palette } from '../theme';
 import type { StepDef } from '../types';
 
 const { TextArea } = Input;
@@ -307,7 +308,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
           size="small"
           items={[{
             key: 'common',
-            label: <span style={{ fontSize: 13, color: '#8e8e93' }}>公共字段</span>,
+            label: <span style={{ fontSize: 13, color: palette.textSecondary }}>公共字段</span>,
             children: (
               <div>
                 <Form.Item name="_when" label="when (条件执行)">

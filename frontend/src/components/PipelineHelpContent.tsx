@@ -1,5 +1,6 @@
 import React from 'react';
 import { Typography, Table, Tag, Collapse, Alert } from 'antd';
+import { tintStyle, palette, tokens } from '../theme';
 import {
   TOP_LEVEL_FIELDS,
   PARAM_FIELDS,
@@ -25,7 +26,7 @@ const fieldColumns = [
     dataIndex: 'required',
     key: 'required',
     width: 70,
-    render: (v: boolean) => (v ? <Tag color="red">是</Tag> : <Tag>否</Tag>),
+    render: (v: boolean) => (v ? <Tag bordered={false} style={tintStyle('red')}>是</Tag> : <Tag>否</Tag>),
   },
   {
     title: '默认',
@@ -51,9 +52,10 @@ const FieldTable: React.FC<{ data: FieldDoc[] }> = ({ data }) => (
 const CodeBlock: React.FC<{ code: string }> = ({ code }) => (
   <pre
     style={{
-      background: '#f6f8fa',
+      background: 'rgba(255, 255, 255, 0.6)',
+      border: `1px solid ${palette.glassBorder}`,
       padding: 12,
-      borderRadius: 6,
+      borderRadius: tokens.radiusSm,
       overflowX: 'auto',
       fontSize: 12,
       lineHeight: 1.5,

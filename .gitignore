@@ -1,0 +1,36 @@
+# Rust
+/target
+**/*.rs.bk
+*.pdb
+
+# sqlx offline data (keep in repo for CI)
+# .sqlx/
+
+# Environment
+.env
+.env.local
+*.local
+
+# IDE
+.idea/
+.vscode/
+.qoder/
+.zcode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Build artifacts
+*.log
+tmp/
+.debug-sse/
+frontend/tsconfig.tsbuildinfo

@@ -1,0 +1,39 @@
+[package]
+name = "sunmao-engine"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+sunmao-shared = { workspace = true }
+
+tokio = { workspace = true }
+tokio-stream = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+bytes = { workspace = true }
+sqlx = { workspace = true }
+futures-util = { workspace = true }
+
+# Container / K8s
+bollard = { workspace = true }
+kube = { workspace = true }
+k8s-openapi = { workspace = true }
+
+# HTTP client
+reqwest = { workspace = true }
+
+# Encoding & text
+base64 = { workspace = true }
+regex = { workspace = true }
+
+# DSL: minijinja (Jinja2-compatible template/expression engine)
+minijinja = { workspace = true }

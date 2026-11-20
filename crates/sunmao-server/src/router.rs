@@ -1,0 +1,89 @@
+//! API 路由定义
+//!
+//! 集中定义所有 API 端点，是前后端契约的唯一真实来源。
+
+use crate::app_state::AppState;
+use crate::handlers;
+use crate::middleware;
+use axum::http::{header, Method};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use std::time::Duration;
+use tower_http::cors::CorsLayer;
+use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::trace::TraceLayer;
+
+/// 创建应用路由
+pub fn create_router(state: AppState) -> Router {
+    // API 路由
+    let api_routes = Router::new()
+        // 项目管理
+        .route("/projects", get(handlers::projects::list).post(handlers::projects::create))
+        .route("/projects/{id}", get(handlers::projects::get).put(handlers::projects::update).delete(handlers::projects::remove))
+        // Pipeline 管理
+        .route("/projects/{project_id}/pipelines", get(handlers::pipelines::list).post(handlers::pipelines::create))
+        .route("/pipelines/{id}", get(handlers::pipelines::get).put(handlers::pipelines::update).delete(handlers::pipelines::remove))
+                // DSL: 静态校验（编辑器实时校验，无副作用）
+                .route("/pipelines/validate", post(handlers::pipelines::validate))
+        // 构建管理
+        .route("/pipelines/{pipeline_id}/builds", get(handlers::builds::list))
+        .route("/pipelines/{pipeline_id}/trigger", post(handlers::builds::trigger))
+        .route("/builds/{id}", get(handlers::builds::get))
+        .route("/builds/{id}/cancel", post(handlers::builds::cancel))
+        .route("/builds/{id}/retry", post(handlers::builds::retry))
+        .route("/builds/{id}/approve", post(handlers::builds::approve))
+        .route("/builds/{id}/reject", post(handlers::builds::reject))
+        .route("/builds/{id}/logs", get(handlers::logs::stream_logs))
+        // 凭证管理
+        .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
+        .route("/credentials/{id}", delete(handlers::credentials::remove))
+        // 模板管理
+        .route("/templates", get(handlers::templates::list).post(handlers::templates::create))
+        .route("/templates/{id}", delete(handlers::templates::remove))
+        // Gitee 集成
+        .route("/gitee/branches", get(handlers::gitee::list_branches))
+        // Dashboard 统计
+        .route("/stats", get(handlers::stats::get_stats))
+        // 待审批列表
+        .route("/approvals", get(handlers::approvals::list))
+        // 审计日志
+        .route("/audit-logs", get(handlers::audit_logs::list))
+        // 认证中间件（应用于所有 /api 路由）
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            middleware::auth::auth_middleware,
+        ));
+
+    // CORS 配置（白名单模式）
+    let cors_origins: Vec<_> = state
+        .config
+        .server
+        .cors_origins
+        .iter()
+        .filter_map(|o| o.parse().ok())
+        .collect();
+
+    let cors = CorsLayer::new()
+        .allow_origin(cors_origins)
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
+        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+        .max_age(Duration::from_secs(3600));
+
+    // 主路由
+    Router::new()
+        // 健康检查（不在 /api 前缀下，无需认证）
+        .route("/healthz", get(handlers::health::check))
+        .route("/readyz", get(handlers::health::ready))
+        // Webhook（无需认证，由外部服务调用）
+        .route("/api/webhooks/gitee", post(handlers::webhooks::gitee_push))
+        // 认证端点（无需认证）
+        .route("/api/auth/login", post(handlers::auth::login))
+        // API 路由组
+        .nest("/api", api_routes)
+        // 中间件
+        .layer(RequestBodyLimitLayer::new(1024 * 1024)) // 1MB 请求体限制
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        // 共享状态
+        .with_state(state)
+}

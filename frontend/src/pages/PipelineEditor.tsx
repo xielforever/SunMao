@@ -1,0 +1,523 @@
+import React, { useState, useEffect, useCallback } from 'react';
+import { useParams, useNavigate } from 'react-router-dom';
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
+import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch } from 'antd';
+import {
+  SaveOutlined, ArrowLeftOutlined, BookOutlined, FileTextOutlined,
+  CloudUploadOutlined, EyeOutlined, CodeOutlined, PlusOutlined, DeleteOutlined,
+} from '@ant-design/icons';
+import * as yaml from 'js-yaml';
+import { getPipeline, createPipeline, updatePipeline, validatePipelineYaml } from '../api/pipelines';
+import { getTemplates, createTemplate } from '../api/templates';
+import { usePipelineEditor } from '../hooks/usePipelineEditor';
+import YamlEditor from '../components/YamlEditor';
+import PipelineCanvas from '../components/PipelineCanvas';
+import StepPalette from '../components/StepPalette';
+import StepConfigPanel from '../components/StepConfigPanel';
+import AddStepModal from '../components/AddStepModal';
+import PipelineHelpContent from '../components/PipelineHelpContent';
+import { STEP_TYPE_CONFIG } from '../utils/stepConfig';
+import type { StepDef } from '../types';
+import { palette, tokens } from '../theme';
+
+const { Text } = Typography;
+
+/** 编辑器页面主体高度：100vh 扣减 外层padding16×2 + Header60 + gap16 + Content padding24×2 */
+const EDITOR_HEIGHT = 'calc(100vh - 156px)';
+
+const DEFAULT_YAML = `name: my-pipeline
+description: ""
+
+env:
+  SWR_REGISTRY: swr.cn-east-2.myhuaweicloud.com
+  SWR_ORG: dx_x2era
+
+steps:
+  - type: kaniko_build
+    name: build
+    dockerfile: Dockerfile
+    context: .
+    destination: \${SWR_REGISTRY}/\${SWR_ORG}/my-app:latest
+    credential: swr-auth
+    timeout_secs: 600
+`;
+
+const PipelineEditor: React.FC = () => {
+  const { pipelineId, projectId } = useParams<{ pipelineId: string; projectId: string }>();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const isNew = !pipelineId || pipelineId === 'new';
+
+  // Tab: 'builder' | 'yaml'
+  const [tab, setTab] = useState<string>('builder');
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [templateModalOpen, setTemplateModalOpen] = useState(false);
+  const [saveTemplateModalOpen, setSaveTemplateModalOpen] = useState(false);
+  const [templateForm] = Form.useForm();
+
+  // Step outline state
+  const [selectedStepIdx, setSelectedStepIdx] = useState<number | null>(null);
+  const [configPanelOpen, setConfigPanelOpen] = useState(false);
+  const [addStepModalOpen, setAddStepModalOpen] = useState(false);
+  const [addStepPosition, setAddStepPosition] = useState<number | null>(null);
+  const [pendingAddType, setPendingAddType] = useState<string | null>(null);
+  const [paletteCollapsed, setPaletteCollapsed] = useState(false);
+
+  // Params & env editing state
+  const [paramsEditing, setParamsEditing] = useState(false);
+  const [paramForm] = Form.useForm();
+  const [envEditing, setEnvEditing] = useState(false);
+  const [envForm] = Form.useForm();
+
+  const { data: pipeline } = useQuery({
+    queryKey: ['pipeline', pipelineId],
+    queryFn: () => getPipeline(pipelineId!),
+    enabled: !isNew && !!pipelineId,
+  });
+
+  const initialYaml = isNew ? DEFAULT_YAML : (pipeline ? yaml.dump(pipeline.definition, { lineWidth: 120, noRefs: true }) : '');
+
+  const editor = usePipelineEditor(isNew ? DEFAULT_YAML : undefined);
+
+  // Load from API when pipeline loaded
+  useEffect(() => {
+    if (pipeline && initialYaml) {
+      editor.loadFromObject(pipeline.definition);
+    }
+  }, [pipeline]);
+
+  // YAML content for Monaco (kept in sync)
+  const [yamlContent, setYamlContent] = useState(initialYaml);
+
+  // Sync YAML → pipelineDef when switching to builder tab
+  const switchToBuilder = useCallback(() => {
+    try {
+      const parsed = yaml.load(yamlContent) as any;
+      if (parsed && typeof parsed === 'object') {
+        editor.loadFromObject(parsed);
+        setTab('builder');
+      }
+    } catch (e: any) {
+      message.error(`YAML 解析错误: ${e.message}`);
+    }
+  }, [yamlContent]);
+
+  // Sync pipelineDef → YAML when switching to yaml tab
+  const switchToYaml = useCallback(() => {
+    const y = editor.toYaml();
+    if (y) {
+      setYamlContent(y);
+    }
+    setTab('yaml');
+  }, [editor]);
+
+  // Save mutation
+  const saveMut = useMutation({
+    mutationFn: async () => {
+      const content = tab === 'yaml' ? yamlContent : editor.toYaml();
+      try {
+        yaml.load(content);
+      } catch (e: unknown) {
+        throw new Error(`YAML 解析错误: ${(e as Error).message}`);
+      }
+      // 提交保存前先做一次服务端静态校验（DSL 表达式 / for_each 展开）
+      try {
+        await validatePipelineYaml(content);
+      } catch (e: unknown) {
+        const msg = (e as Error & { response?: { data?: { message?: string } } })?.response?.data?.message
+          ?? (e as Error).message;
+        throw new Error(`Pipeline 校验失败: ${msg}`);
+      }
+      if (isNew) {
+        return createPipeline(projectId!, { name: editor.pipelineDef?.name || 'unnamed', definition_yaml: content });
+      }
+      return updatePipeline(pipelineId!, { name: editor.pipelineDef?.name || 'unnamed', definition_yaml: content });
+    },
+    onSuccess: () => {
+      message.success('保存成功');
+      queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      if (projectId) navigate(`/projects/${projectId}`);
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  // Templates
+  const { data: templates } = useQuery({
+    queryKey: ['templates'],
+    queryFn: getTemplates,
+    enabled: isNew,
+  });
+
+  const saveTemplateMut = useMutation({
+    mutationFn: (values: { name: string; description?: string; category?: string }) => {
+      const content = tab === 'yaml' ? yamlContent : editor.toYaml();
+      const definition = yaml.load(content) as Record<string, unknown>;
+      return createTemplate({
+        name: values.name,
+        description: values.description || '',
+        definition,
+        category: values.category || 'general',
+      });
+    },
+    onSuccess: () => {
+      message.success('模板已保存');
+      setSaveTemplateModalOpen(false);
+      templateForm.resetFields();
+      queryClient.invalidateQueries({ queryKey: ['templates'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const applyTemplate = (templateId: string) => {
+    const tpl = templates?.find(t => t.id === templateId);
+    if (!tpl) return;
+    const newYaml = yaml.dump(tpl.definition, { lineWidth: 120, noRefs: true });
+    setYamlContent(newYaml);
+    editor.loadFromObject(tpl.definition);
+    setTemplateModalOpen(false);
+    message.success(`已应用模板: ${tpl.name}`);
+  };
+
+  // Step handlers
+  /** 从 AddStepModal 选择类型后 */
+  const handleAddStep = (type: string) => {
+    setPendingAddType(type);
+    setAddStepModalOpen(false);
+    const pos = addStepPosition ?? editor.pipelineDef?.steps.length ?? 0;
+    setSelectedStepIdx(pos);
+    setConfigPanelOpen(true);
+  };
+
+  /** 从 StepPalette 直接添加到末尾 */
+  const handleAddFromPalette = (type: string) => {
+    // 先添加一个默认步骤，再打开配置面板编辑
+    const defaults = STEP_TYPE_CONFIG[type]?.default;
+    const newStep: StepDef = { type, ...defaults } as StepDef;
+    if ('name' in newStep && defaults) {
+      newStep.name = defaults.name || type;
+    }
+    editor.addStep(newStep);
+    const idx = (editor.pipelineDef?.steps.length ?? 1) - 1;
+    setSelectedStepIdx(idx);
+    setConfigPanelOpen(true);
+  };
+
+  /** 在步骤之间插入 */
+  const handleAddBetween = (position: number) => {
+    setAddStepPosition(position);
+    setAddStepModalOpen(true);
+  };
+
+  /** 添加到最后 */
+  const handleAddEnd = () => {
+    setAddStepPosition(null);
+    setAddStepModalOpen(true);
+  };
+
+  const handleStepSave = (index: number, step: StepDef) => {
+    if (pendingAddType) {
+      editor.addStep(step, index);
+      setPendingAddType(null);
+      setAddStepPosition(null);
+    } else {
+      editor.updateStep(index, step);
+    }
+    setConfigPanelOpen(false);
+    setSelectedStepIdx(null);
+  };
+
+  const handleDeleteStep = (index: number) => {
+    editor.removeStep(index);
+    if (selectedStepIdx === index) {
+      setSelectedStepIdx(null);
+    } else if (selectedStepIdx && selectedStepIdx > index) {
+      setSelectedStepIdx(selectedStepIdx - 1);
+    }
+  };
+
+  // Params editing
+  const openParamsEditor = () => {
+    paramForm.setFieldsValue({ params: editor.pipelineDef?.params || [] });
+    setParamsEditing(true);
+  };
+
+  const saveParams = () => {
+    const values = paramForm.getFieldsValue();
+    if (values.params) {
+      values.params.forEach((p: any) => {
+        if (p.type === 'bool' && p.default !== undefined) {
+          // keep as string for storage
+        }
+      });
+      // @ts-ignore
+      editor.updateMeta('params', values.params.length > 0 ? values.params : undefined);
+    } else {
+      editor.updateMeta('params', undefined);
+    }
+    setParamsEditing(false);
+  };
+
+  // Env editing
+  const openEnvEditor = () => {
+    envForm.setFieldsValue({ entries: Object.entries(editor.pipelineDef?.env || {}) });
+    setEnvEditing(true);
+  };
+
+  const saveEnv = () => {
+    const values = envForm.getFieldsValue();
+    const env: Record<string, string> = {};
+    (values.entries || []).forEach(([k, v]: [string, string]) => {
+      if (k.trim()) env[k.trim()] = v;
+    });
+    editor.updateMeta('env', Object.keys(env).length > 0 ? env : undefined);
+    setEnvEditing(false);
+  };
+
+  const canSave = editor.pipelineDef && editor.pipelineDef.name && editor.pipelineDef.steps.length > 0;
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', height: EDITOR_HEIGHT }}>
+      {/* Header */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: tokens.space.md, flexShrink: 0 }}>
+        <Space>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>返回</Button>
+          <h2 className="sm-page-title" style={{ margin: 0 }}>
+            {isNew ? '新建管道' : `编辑: ${pipeline?.name || ''}`}
+          </h2>
+        </Space>
+        <Space>
+          <Button icon={<FileTextOutlined />} onClick={() => setTemplateModalOpen(true)} disabled={!isNew}>
+            从模板创建
+          </Button>
+          <Button icon={<BookOutlined />} onClick={() => setHelpOpen(true)}>语法帮助</Button>
+          <Button icon={<CloudUploadOutlined />} onClick={() => { templateForm.resetFields(); setSaveTemplateModalOpen(true); }}>
+            存为模板
+          </Button>
+          <Button type="primary" icon={<SaveOutlined />} onClick={() => saveMut.mutate()} loading={saveMut.isPending} disabled={!canSave}>
+            保存
+          </Button>
+        </Space>
+      </div>
+
+      {/* Pipeline name */}
+      {editor.pipelineDef && (
+        <div style={{ marginBottom: 8, flexShrink: 0 }}>
+          <Input
+            placeholder="管道名称"
+            size="small"
+            style={{ maxWidth: 400 }}
+            value={editor.pipelineDef.name}
+            onChange={(e) => editor.updateMeta('name', e.target.value)}
+          />
+        </div>
+      )}
+
+      {/* Parse error alert */}
+      {editor.parseError && tab === 'builder' && (
+        <Alert type="error" message={editor.parseError} style={{ marginBottom: 8, flexShrink: 0 }} closable />
+      )}
+
+      {/* Tab bar */}
+      <div style={{ marginBottom: 8, flexShrink: 0 }}>
+        <Tabs
+          activeKey={tab}
+          onChange={(key) => key === 'builder' ? switchToBuilder() : switchToYaml()}
+          size="small"
+          items={[
+            { key: 'builder', label: <span><EyeOutlined /> 编排</span> },
+            { key: 'yaml', label: <span><CodeOutlined /> YAML</span> },
+          ]}
+        />
+      </div>
+
+      {/* Main content area */}
+      {tab === 'builder' && editor.pipelineDef ? (
+        <div style={{ display: 'flex', flex: 1, gap: 12, overflow: 'hidden' }}>
+          {/* Left: Step Palette */}
+          <StepPalette
+            collapsed={paletteCollapsed}
+            onToggle={() => setPaletteCollapsed(!paletteCollapsed)}
+            onAddType={handleAddFromPalette}
+            stepCount={editor.pipelineDef.steps.length}
+          />
+
+          {/* Canvas: Visual step flow */}
+          <div style={{
+            flex: 1, overflow: 'auto', borderRadius: tokens.radius,
+            background: palette.glassBg, border: `1px solid ${palette.glassBorder}`,
+            padding: '16px 10px',
+          }}>
+            {/* Params & Env quick edit */}
+            <div style={{ marginBottom: 12, display: 'flex', gap: 8, justifyContent: 'center' }}>
+              <Button size="small" type="default" onClick={openParamsEditor} style={{ fontSize: 12 }}>
+                构建参数 {editor.pipelineDef.params?.length ? `(${editor.pipelineDef.params.length})` : ''}
+              </Button>
+              <Button size="small" type="default" onClick={openEnvEditor} style={{ fontSize: 12 }}>
+                环境变量 {editor.pipelineDef.env ? `(${Object.keys(editor.pipelineDef.env).length})` : ''}
+              </Button>
+            </div>
+
+            <PipelineCanvas
+              steps={editor.pipelineDef.steps}
+              selectedIndex={selectedStepIdx}
+              onSelect={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
+              onReorder={editor.reorderSteps}
+              onAddBetween={handleAddBetween}
+              onAddEnd={handleAddEnd}
+              onEdit={(i) => { setSelectedStepIdx(i); setConfigPanelOpen(true); setPendingAddType(null); }}
+              onDelete={handleDeleteStep}
+              onDuplicate={editor.duplicateStep}
+            />
+          </div>
+        </div>
+      ) : (
+        /* YAML Tab: Full Monaco editor */
+        <div style={{ flex: 1, overflow: 'hidden', borderRadius: tokens.radius, border: `1px solid ${palette.glassBorder}` }}>
+          <YamlEditor
+            value={yamlContent}
+            onChange={(v) => setYamlContent(v || '')}
+            height="100%"
+          />
+        </div>
+      )}
+
+      {/* Step Config Drawer */}
+      <StepConfigPanel
+        open={configPanelOpen}
+        step={selectedStepIdx !== null && editor.pipelineDef ? editor.pipelineDef.steps[selectedStepIdx] : null}
+        index={selectedStepIdx}
+        onSave={handleStepSave}
+        onClose={() => { setConfigPanelOpen(false); setPendingAddType(null); }}
+      />
+
+      {/* Add Step Modal */}
+      <AddStepModal
+        open={addStepModalOpen}
+        onClose={() => setAddStepModalOpen(false)}
+        onSelect={handleAddStep}
+      />
+
+      {/* Help Drawer */}
+      <Drawer title="Pipeline 语法帮助" placement="right" width={720} open={helpOpen} onClose={() => setHelpOpen(false)}>
+        <PipelineHelpContent />
+      </Drawer>
+
+      {/* From Template Modal */}
+      <Modal title="从模板创建" open={templateModalOpen} onCancel={() => setTemplateModalOpen(false)} footer={null} width={600}>
+        <Select
+          style={{ width: '100%' }}
+          placeholder="选择一个模板..."
+          showSearch
+          optionFilterProp="label"
+          onChange={applyTemplate}
+          options={(templates ?? []).map(t => ({ value: t.id, label: `${t.name} (${t.category})` }))}
+        />
+        <div style={{ marginTop: 12 }}>
+          <Text type="secondary" style={{ fontSize: 13 }}>
+            选择模板后将覆盖当前编辑器的内容。
+          </Text>
+        </div>
+      </Modal>
+
+      {/* Save as Template Modal */}
+      <Modal
+        title="存为模板"
+        open={saveTemplateModalOpen}
+        onCancel={() => setSaveTemplateModalOpen(false)}
+        onOk={() => templateForm.submit()}
+        confirmLoading={saveTemplateMut.isPending}
+      >
+        <Form form={templateForm} layout="vertical" onFinish={saveTemplateMut.mutate}>
+          <Form.Item name="name" label="模板名称" rules={[{ required: true, message: '请输入模板名称' }]}>
+            <Input placeholder="my-template" />
+          </Form.Item>
+          <Form.Item name="category" label="分类" initialValue="general">
+            <Select options={[
+              { value: 'general', label: '通用' },
+              { value: 'build', label: '构建' },
+              { value: 'deploy', label: '部署' },
+              { value: 'notification', label: '通知' },
+            ]} />
+          </Form.Item>
+          <Form.Item name="description" label="描述">
+            <Input.TextArea rows={2} placeholder="模板描述" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      {/* Params Editor Modal */}
+      <Modal title="构建参数" open={paramsEditing} onCancel={() => setParamsEditing(false)} onOk={saveParams} width={640}>
+        <Form form={paramForm} layout="vertical" initialValues={{ params: [] }}>
+          <Form.List name="params">
+            {(fields, { add, remove }) => (
+              <div>
+                {fields.map(({ key, name, ...rest }) => (
+                  <Card key={key} size="small" style={{ marginBottom: 8 }}>
+                    <Space direction="vertical" style={{ width: '100%' }}>
+                      <Space style={{ width: '100%' }}>
+                        <Form.Item {...rest} name={[name, 'name']} rules={[{ required: true }]} style={{ marginBottom: 0, width: 140 }}>
+                          <Input placeholder="参数名" size="small" />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'type']} initialValue="string" style={{ marginBottom: 0, width: 100 }}>
+                          <Select size="small" options={[
+                            { value: 'string', label: 'string' },
+                            { value: 'bool', label: 'bool' },
+                            { value: 'choice', label: 'choice' },
+                          ]} />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'default']} style={{ marginBottom: 0, width: 120 }}>
+                          <Input placeholder="默认值" size="small" />
+                        </Form.Item>
+                        <Form.Item {...rest} name={[name, 'required']} style={{ marginBottom: 0 }} valuePropName="checked">
+                          <Switch size="small" checkedChildren="必填" unCheckedChildren="可选" />
+                        </Form.Item>
+                        <Button size="small" icon={<DeleteOutlined />} danger onClick={() => remove(name)} />
+                      </Space>
+                      <Form.Item {...rest} name={[name, 'description']} style={{ marginBottom: 0 }}>
+                        <Input placeholder="参数说明" size="small" />
+                      </Form.Item>
+                      <Form.Item {...rest} name={[name, 'options']} style={{ marginBottom: 0 }}>
+                        <Select mode="tags" size="small" placeholder="choice 选项（逗号分隔）" tokenSeparators={[',']} />
+                      </Form.Item>
+                    </Space>
+                  </Card>
+                ))}
+                <Button type="dashed" onClick={() => add()} icon={<PlusOutlined />} block>
+                  添加参数
+                </Button>
+              </div>
+            )}
+          </Form.List>
+        </Form>
+      </Modal>
+
+      {/* Env Editor Modal */}
+      <Modal title="环境变量" open={envEditing} onCancel={() => setEnvEditing(false)} onOk={saveEnv} width={500}>
+        <Form form={envForm} layout="vertical" initialValues={{ entries: [] }}>
+          <Form.List name="entries">
+            {(fields, { add, remove }) => (
+              <div>
+                {fields.map(({ key, name, ...rest }) => (
+                  <Space key={key} style={{ marginBottom: 6, width: '100%' }}>
+                    <Form.Item {...rest} name={[name, 0]} rules={[{ required: true }]} style={{ marginBottom: 0, width: 140 }}>
+                      <Input placeholder="KEY" size="small" />
+                    </Form.Item>
+                    <Form.Item {...rest} name={[name, 1]} style={{ marginBottom: 0, width: 240 }}>
+                      <Input placeholder="value" size="small" />
+                    </Form.Item>
+                    <Button size="small" icon={<DeleteOutlined />} danger onClick={() => remove(name)} />
+                  </Space>
+                ))}
+                <Button type="dashed" onClick={() => add() as any} icon={<PlusOutlined />} block>
+                  添加变量
+                </Button>
+              </div>
+            )}
+          </Form.List>
+        </Form>
+      </Modal>
+    </div>
+  );
+};
+
+export default PipelineEditor;

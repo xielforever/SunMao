@@ -1,0 +1,57 @@
+# SunMao Server - 多阶段构建
+# Stage 1: Rust 编译
+# Stage 2: 最小运行时镜像
+
+# === Build Stage ===
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.96-slim AS builder
+
+# 使用华为云镜像源加速 apt
+RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list 2>/dev/null || true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# 配置 Cargo 使用中科大镜像源加速 crates.io
+RUN mkdir -p /usr/local/cargo && \
+    printf '[source.crates-io]\nreplace-with = "ustc"\n\n[source.ustc]\nregistry = "sparse+https://mirrors.ustc.edu.cn/crates.io-index/"\n\n[net]\ngit-fetch-with-cli = true\n' > /usr/local/cargo/config.toml
+
+WORKDIR /app
+
+# 复制所有源码
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+COPY config/ config/
+COPY migrations/ migrations/
+
+# 编译 release
+RUN cargo build --release --package sunmao-server
+
+# === Runtime Stage ===
+FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:trixie-slim
+
+# 使用华为云镜像源加速 apt
+RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
+    sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list 2>/dev/null || true
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -s /bin/false sunmao
+
+WORKDIR /app
+
+COPY --from=builder /app/target/release/sunmao-server /app/sunmao-server
+COPY --from=builder /app/config/ /app/config/
+COPY --from=builder /app/migrations/ /app/migrations/
+
+USER sunmao
+
+EXPOSE 8080
+
+ENV SUNMAO_CONFIG=/app/config/production.toml
+
+ENTRYPOINT ["/app/sunmao-server"]

@@ -1,0 +1,349 @@
+import React from 'react';
+import type { StepDef } from '../types';
+import { semantic } from '../theme';
+import {
+  CodeOutlined, BuildOutlined, CloudUploadOutlined, HeartOutlined,
+  BellOutlined, GlobalOutlined, HourglassOutlined,
+  CheckCircleOutlined, LockOutlined,
+  FileTextOutlined, RetweetOutlined,
+} from '@ant-design/icons';
+
+/** 步骤类型元数据 */
+export interface StepTypeMeta {
+  type: string;
+  title: string;
+  stage: string;
+  summary: string;
+  icon: React.ReactNode;
+  color: string;
+  /** 默认步骤定义（新添加时预填） */
+  default: Record<string, any>;
+  /** 表单字段定义 */
+  fields: FormFieldDef[];
+  /** 子结构（仅 ssh_deploy） */
+  substructs?: SubstructDef[];
+}
+
+/** 表单字段定义 */
+export interface FormFieldDef {
+  name: string;
+  label: string;
+  /** 控件类型 */
+  control: 'input' | 'number' | 'switch' | 'select' | 'tags' | 'textarea' | 'keyvalue' | 'imageOverrides' | 'resourceDef' | 'substruct';
+  required?: boolean;
+  placeholder?: string;
+  tooltip?: string;
+  defaultValue?: any;
+  /** 针对 select */
+  options?: string[];
+  /** 针对 ssh_deploy 子结构引用 */
+  substruct?: string;
+}
+
+/** 子结构定义 */
+export interface SubstructDef {
+  key: string;
+  title: string;
+  fields: FormFieldDef[];
+}
+
+// 步骤类型颜色 —— 派生自 theme.ts 语义色（各 tone 的 dot 色），保持单一色源
+const STEP_COLORS = {
+  blue: semantic.blue.dot,
+  orange: semantic.orange.dot,
+  green: semantic.green.dot,
+  teal: semantic.teal.dot,
+  purple: semantic.purple.dot,
+  yellow: semantic.yellow.dot,
+  gray: semantic.gray.dot,
+  red: semantic.red.dot,
+} as const;
+
+/** 步骤类型配置注册表 */
+export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
+  git_clone: {
+    type: 'git_clone',
+    title: 'Git 克隆',
+    stage: '基础',
+    summary: '克隆 Git 仓库到工作目录。',
+    icon: <CodeOutlined />,
+    color: STEP_COLORS.blue,
+    default: { name: 'clone', url: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'clone' },
+      { name: 'url', label: '仓库地址', control: 'input', required: true, placeholder: 'https://gitee.com/owner/repo.git' },
+      { name: 'branch', label: '分支', control: 'input', placeholder: '默认使用构建分支' },
+      { name: 'credential', label: '凭证名', control: 'input', placeholder: '私有仓库凭证' },
+    ],
+  },
+  kaniko_build: {
+    type: 'kaniko_build',
+    title: 'Kaniko 镜像构建',
+    stage: '基础',
+    summary: '隔离 Pod 内用 Kaniko 构建并推送镜像。',
+    icon: <BuildOutlined />,
+    color: STEP_COLORS.orange,
+    default: { name: 'build', dockerfile: 'Dockerfile', context: '.', destination: '', credential: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'build' },
+      { name: 'dockerfile', label: 'Dockerfile 路径', control: 'input', required: true, placeholder: 'Dockerfile' },
+      { name: 'context', label: '构建上下文', control: 'input', required: true, placeholder: '.' },
+      { name: 'destination', label: '镜像目标地址', control: 'input', required: true, placeholder: 'registry/org/app:tag' },
+      { name: 'credential', label: '仓库凭证', control: 'input', required: true, placeholder: 'swr-auth' },
+      { name: 'resources', label: '资源限制', control: 'resourceDef', tooltip: 'CPU 和内存限制' },
+      { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
+    ],
+  },
+  deploy: {
+    type: 'deploy',
+    title: 'K8s 部署',
+    stage: '基础',
+    summary: '更新 K8s Deployment 镜像，滚动更新 + 失败回滚。',
+    icon: <CloudUploadOutlined />,
+    color: STEP_COLORS.green,
+    default: { name: 'deploy', namespace: '', deployment: '', image_overrides: [{ container: '', image: '' }] },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'deploy' },
+      { name: 'namespace', label: '命名空间', control: 'input', required: true, placeholder: 'sunmao-system' },
+      { name: 'deployment', label: 'Deployment 名称', control: 'input', required: true, placeholder: 'my-app' },
+      { name: 'image_overrides', label: '镜像覆盖', control: 'imageOverrides', required: true },
+    ],
+  },
+  health_check: {
+    type: 'health_check',
+    title: '健康检查',
+    stage: '基础',
+    summary: '轮询 Deployment 就绪或 HTTP 端点直至健康或超时。',
+    icon: <HeartOutlined />,
+    color: STEP_COLORS.teal,
+    default: { name: 'verify', namespace: '', deployment: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'verify' },
+      { name: 'namespace', label: '命名空间', control: 'input', required: true, placeholder: 'sunmao-system' },
+      { name: 'deployment', label: 'Deployment 名称', control: 'input', required: true, placeholder: 'my-app' },
+      { name: 'http_url', label: 'HTTP 检查地址', control: 'input', placeholder: 'http://service:8080/healthz' },
+      { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '120' },
+      { name: 'poll_interval_secs', label: '轮询间隔秒数', control: 'number', placeholder: '5' },
+    ],
+  },
+  notification: {
+    type: 'notification',
+    title: '通知',
+    stage: '阶段一',
+    summary: '向 URL 发送 POST webhook 通知。',
+    icon: <BellOutlined />,
+    color: STEP_COLORS.purple,
+    default: { name: 'notify', url: '', payload: '{}' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'notify' },
+      { name: 'url', label: 'Webhook 地址', control: 'input', required: true, placeholder: 'https://hooks.example.com/...' },
+      { name: 'payload', label: '请求体', control: 'textarea', placeholder: '{"status":"ok"}' },
+    ],
+  },
+  http_request: {
+    type: 'http_request',
+    title: 'HTTP 请求',
+    stage: '阶段一',
+    summary: '可配置方法/头/请求体的 HTTP 请求。',
+    icon: <GlobalOutlined />,
+    color: STEP_COLORS.blue,
+    default: { name: 'http-req', url: '', method: 'GET' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'http-request' },
+      { name: 'url', label: '请求地址', control: 'input', required: true, placeholder: 'https://api.example.com/...' },
+      { name: 'method', label: 'HTTP 方法', control: 'select', options: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'], defaultValue: 'GET' },
+      { name: 'headers', label: '请求头', control: 'keyvalue', tooltip: '自定义 HTTP 头' },
+      { name: 'body', label: '请求体', control: 'textarea', placeholder: '{"key": "value"}' },
+      { name: 'expect_status', label: '期望状态码', control: 'number', placeholder: '200' },
+    ],
+  },
+  wait: {
+    type: 'wait',
+    title: '等待',
+    stage: '阶段一',
+    summary: '等待固定时长。',
+    icon: <HourglassOutlined />,
+    color: STEP_COLORS.yellow,
+    default: { name: 'wait', duration_secs: 30 },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'cool-down' },
+      { name: 'duration_secs', label: '等待秒数', control: 'number', required: true, placeholder: '30' },
+    ],
+  },
+  shell: {
+    type: 'shell',
+    title: 'Shell 脚本',
+    stage: '阶段二',
+    summary: '隔离 Pod 内执行 shell 脚本。',
+    icon: <CodeOutlined />,
+    color: STEP_COLORS.gray,
+    default: { name: 'shell', script: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
+      { name: 'script', label: '脚本内容', control: 'textarea', required: true, placeholder: '#!/bin/sh\necho hello' },
+      { name: 'image', label: '执行镜像', control: 'input', placeholder: 'alpine:3.19', defaultValue: 'alpine:3.19' },
+      { name: 'resources', label: '资源限制', control: 'resourceDef' },
+      { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
+    ],
+  },
+  manual_approval: {
+    type: 'manual_approval',
+    title: '人工审批',
+    stage: '阶段三',
+    summary: '暂停流水线等待人工批准，批准后从检查点续跑。',
+    icon: <CheckCircleOutlined />,
+    color: STEP_COLORS.orange,
+    default: { name: 'approve', prompt: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'approve-prod' },
+      { name: 'prompt', label: '审批提示', control: 'input', placeholder: '确认部署到生产环境？' },
+      { name: 'approvers', label: '审批人列表', control: 'tags', tooltip: '可批准的用户名列表（逗号分隔），为空则任意用户可批' },
+    ],
+  },
+  ssh_deploy: {
+    type: 'ssh_deploy',
+    title: 'SSH 滚动部署',
+    stage: '阶段四',
+    summary: '面向 VM/裸机的批量滚动部署。',
+    icon: <LockOutlined />,
+    color: STEP_COLORS.red,
+    default: { name: 'rolling-deploy', credential: '', user: 'root', hosts: '', artifact: { src: '', dest: '' } },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'rolling-deploy' },
+      { name: 'credential', label: 'SSH 凭证', control: 'input', required: true, placeholder: 'prod-ssh-key' },
+      { name: 'user', label: 'SSH 用户', control: 'input', required: true, placeholder: 'root' },
+      { name: 'hosts', label: '主机列表', control: 'textarea', required: true, placeholder: '10.0.0.1,10.0.0.2' },
+      { name: 'artifact', label: '产物 Artifact', control: 'substruct', substruct: 'artifact' },
+      { name: 'strategy', label: '滚动策略', control: 'substruct', substruct: 'strategy' },
+      { name: 'hooks', label: '部署钩子', control: 'substruct', substruct: 'hooks' },
+      { name: 'health_check', label: '健康检查', control: 'substruct', substruct: 'health_check' },
+      { name: 'on_failure', label: '失败策略', control: 'select', options: ['stop', 'rollback', 'continue'], defaultValue: 'stop' },
+      { name: 'rollback', label: '回滚定义', control: 'substruct', substruct: 'rollback' },
+    ],
+    substructs: [
+      {
+        key: 'strategy',
+        title: '滚动策略 (RollingStrategy)',
+        fields: [
+          { name: 'batch_size', label: '批次大小', control: 'input', placeholder: '1 或 25%', defaultValue: '1' },
+          { name: 'pause_between_batches_secs', label: '批次暂停秒数', control: 'number', defaultValue: 0 },
+          { name: 'max_failed_hosts', label: '最大失败主机数', control: 'number', defaultValue: 0 },
+        ],
+      },
+      {
+        key: 'artifact',
+        title: '产物定义 (SshArtifact)',
+        fields: [
+          { name: 'src', label: '本地路径', control: 'input', required: true, placeholder: 'dist/app.tar.gz' },
+          { name: 'dest', label: '远程路径', control: 'input', required: true, placeholder: '/opt/app/releases/${BUILD_NUMBER}/app' },
+        ],
+      },
+      {
+        key: 'hooks',
+        title: '部署钩子 (SshHooks)',
+        fields: [
+          { name: 'pre_stop', label: '停止前钩子', control: 'textarea', placeholder: '从 LB 摘除等' },
+          { name: 'deploy', label: '部署命令', control: 'textarea', placeholder: '切换软链、重启服务等' },
+          { name: 'post_start', label: '启动后钩子', control: 'textarea', placeholder: '注册到 LB 等' },
+        ],
+      },
+      {
+        key: 'health_check',
+        title: '远程健康检查 (SshHealthCheck)',
+        fields: [
+          { name: 'url', label: '检查地址', control: 'input', required: true, placeholder: 'http://${HOST}:8080/healthz' },
+          { name: 'expect_status', label: '期望状态码', control: 'number', defaultValue: 200 },
+          { name: 'interval_secs', label: '轮询间隔秒数', control: 'number', defaultValue: 5 },
+          { name: 'timeout_secs', label: '超时秒数', control: 'number', defaultValue: 60 },
+        ],
+      },
+      {
+        key: 'rollback',
+        title: '回滚定义 (RollbackDef)',
+        fields: [
+          { name: 'scope', label: '回滚范围', control: 'select', options: ['batch', 'all'], defaultValue: 'batch' },
+          { name: 'script', label: '回滚脚本', control: 'textarea', required: true, placeholder: '切回上一版本软链等' },
+        ],
+      },
+    ],
+  },
+  // ---- DSL: 模板渲染 + for_each ----
+  render_template: {
+    type: 'render_template',
+    title: '模板渲染',
+    stage: 'DSL',
+    summary: '读取工作区内的模板，用 minijinja (白名单) 渲染后写出。取代 shell sed -i 变量替换。',
+    icon: <FileTextOutlined />,
+    color: STEP_COLORS.purple,
+    default: { name: 'render-cfg', template: 'tpl/app.conf.j2', output: 'out/app.conf' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'render-cfg' },
+      { name: 'template', label: '模板路径', control: 'input', required: true, placeholder: 'tpl/app.conf.j2（相对 work_dir）' },
+      { name: 'output', label: '输出路径', control: 'input', required: true, placeholder: 'out/app.conf（相对 work_dir，不能含 ..）' },
+      { name: 'vars', label: '额外变量', control: 'keyvalue', placeholder: '覆盖 env 中的同名变量' },
+    ],
+  },
+  for_each: {
+    type: 'for_each',
+    title: '循环（for_each）',
+    stage: 'DSL',
+    summary: '对 items 求值为列表，逐项执行子步骤。执行前展开，控制流不感知循环。',
+    icon: <RetweetOutlined />,
+    color: STEP_COLORS.teal,
+    default: { name: 'loop-hosts', items: '10.0.0.1,10.0.0.2', var: 'host', steps: [] },
+    fields: [
+      { name: 'name', label: '循环名称', control: 'input', required: true, placeholder: 'loop-hosts' },
+      { name: 'items', label: 'items 表达式', control: 'input', required: true, placeholder: '逗号串 / from_yaml("[..]") / ${HOSTS}' },
+      { name: 'var', label: '迭代变量名', control: 'input', placeholder: '默认 item' },
+      { name: 'steps', label: '子步骤', control: 'substruct', substruct: 'for_each_steps' },
+    ],
+    substructs: [
+      {
+        key: 'for_each_steps',
+        title: '子步骤（循环体）',
+        fields: [
+          { name: '_nested', label: '循环内步骤', control: 'textarea', required: true, placeholder: 'YAML 中以 steps: 嵌套子步骤；编辑器逐步添加。禁止 manual_approval。' },
+        ],
+      },
+    ],
+  },
+};
+
+/** 获取步骤的概要摘要文本（用于卡片显示） */
+export function getStepSummary(step: StepDef): string {
+  switch (step.type) {
+    case 'git_clone':
+      return step.url ? step.url.split('/').pop() || step.url : '?';
+    case 'kaniko_build':
+      return step.destination || '?';
+    case 'deploy':
+      return `${step.namespace}/${step.deployment}`;
+    case 'health_check':
+      return step.http_url || step.deployment;
+    case 'notification':
+      try { return new URL(step.url).host; } catch { return step.url; }
+    case 'http_request':
+      return `${step.method || 'GET'} ${step.url ? step.url.split('/').pop() : '?'}`;
+    case 'wait':
+      return `${step.duration_secs}s`;
+    case 'shell':
+      return step.script ? step.script.split('\n')[0].slice(0, 40) + (step.script.length > 40 ? '...' : '') : '?';
+    case 'manual_approval':
+      return step.prompt || (step.approvers?.length ? `审批人: ${step.approvers.join(',')}` : '任意用户可批');
+    case 'ssh_deploy':
+      return `${step.user}@${step.hosts ? (Array.isArray(step.hosts) ? step.hosts.join(',') : step.hosts) : '?'}`;
+    case 'render_template':
+      return `${step.template} → ${step.output}`;
+    case 'for_each':
+      return `items=${step.items}${step.var ? ` (var=${step.var})` : ''}`;
+    default:
+      return '?';
+  }
+}
+
+/** 创建空步骤默认值 */
+export function createDefaultStep(type: string): Record<string, any> {
+  const config = STEP_TYPE_CONFIG[type];
+  if (!config) return { name: 'step', type };
+  return { ...JSON.parse(JSON.stringify(config.default)), type };
+}

@@ -22,8 +22,8 @@ import { palette, tokens } from '../theme';
 
 const { Text } = Typography;
 
-/** 编辑器页面主体高度（视口高度减去头部导航与页边距） */
-const EDITOR_HEIGHT = 'calc(100vh - 140px)';
+/** 编辑器页面主体高度：100vh 扣减 外层padding16×2 + Header60 + gap16 + Content padding24×2 */
+const EDITOR_HEIGHT = 'calc(100vh - 156px)';
 
 const DEFAULT_YAML = `name: my-pipeline
 description: ""
@@ -278,10 +278,10 @@ const PipelineEditor: React.FC = () => {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: EDITOR_HEIGHT }}>
       {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 12, flexShrink: 0 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: tokens.space.md, flexShrink: 0 }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>返回</Button>
-          <h2 className="sm-page-title" style={{ margin: 0, fontSize: 18 }}>
+          <h2 className="sm-page-title" style={{ margin: 0 }}>
             {isNew ? '新建管道' : `编辑: ${pipeline?.name || ''}`}
           </h2>
         </Space>

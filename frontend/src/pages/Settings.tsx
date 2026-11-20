@@ -4,7 +4,7 @@ import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Ca
 import { PlusOutlined } from '@ant-design/icons';
 import { getCredentials, createCredential, deleteCredential } from '../api/credentials';
 import type { Credential } from '../types';
-import { tintStyle, type ToneName } from '../theme';
+import { tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
 
 const credTypeLabels: Record<string, string> = {
@@ -91,7 +91,7 @@ const Settings: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
           新建凭证
@@ -101,6 +101,7 @@ const Settings: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

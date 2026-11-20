@@ -1,13 +1,14 @@
 import React, { useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Button, Space, Select, Input, Card } from 'antd';
+import { Table, Button, Space, Select, Input, Card, Typography } from 'antd';
 import { ArrowLeftOutlined, SearchOutlined } from '@ant-design/icons';
 import { getBuilds } from '../api/builds';
 import type { BuildFilters } from '../api/builds';
 import StatusBadge from '../components/StatusBadge';
 import type { Build } from '../types';
 import dayjs from 'dayjs';
+import { tokens } from '../theme';
 
 const STATUS_OPTIONS = [
   { value: 'pending', label: 'Pending' },
@@ -46,7 +47,7 @@ const BuildHistory: React.FC = () => {
       key: 'number',
       width: 60,
       render: (n: number, record: Build) => (
-        <a className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
       ),
     },
     {
@@ -86,14 +87,14 @@ const BuildHistory: React.FC = () => {
       render: (_: unknown, record: Build) => {
         if (!record.started_at || !record.finished_at) return '-';
         const secs = dayjs(record.finished_at).diff(dayjs(record.started_at), 'second');
-        return secs >= 60 ? `${Math.floor(secs / 60)}m${secs % 60}s` : `${secs}s`;
+        return <span className="sm-mono">{secs >= 60 ? `${Math.floor(secs / 60)}m${secs % 60}s` : `${secs}s`}</span>;
       },
     },
   ];
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
@@ -123,6 +124,7 @@ const BuildHistory: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

@@ -150,11 +150,7 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
 
   return (
     <Modal
-      title={
-        <span style={{ fontSize: 17, fontWeight: 600, color: palette.textBase }}>
-          选择步骤类型
-        </span>
-      }
+      title="选择步骤类型"
       open={open}
       onCancel={onClose}
       footer={null}
@@ -173,7 +169,7 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
           background: 'rgba(0,0,0,0.04)',
           borderRadius: tokens.radiusSm,
           padding: '6px 12px',
-          marginBottom: 20,
+          marginBottom: tokens.space.lg,
           fontSize: 14,
         }}
       />
@@ -188,7 +184,7 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
       ) : (
         <div style={{ maxHeight: 480, overflow: 'auto', marginRight: -4, paddingRight: 4 }}>
           {stageOrder.filter(s => grouped[s]).map(stage => (
-            <div key={stage} style={{ marginBottom: 20 }}>
+            <div key={stage} style={{ marginBottom: tokens.space.lg }}>
               <div
                 style={{
                   fontSize: 11,

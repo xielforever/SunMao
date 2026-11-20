@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Table, Button, Space, Modal, Input, message, Typography, Card } from 'antd';
 import { CheckCircleOutlined, CloseCircleOutlined, ArrowLeftOutlined } from '@ant-design/icons';
 import { getApprovals } from '../api/approvals';
+import { tokens } from '../theme';
 import { approveBuild, rejectBuild } from '../api/builds';
 import dayjs from 'dayjs';
 
@@ -45,7 +46,7 @@ const Approvals: React.FC = () => {
       key: 'number',
       width: 60,
       render: (n: number, record: any) => (
-        <a className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
       ),
     },
     { title: '项目', dataIndex: 'project_name', key: 'project_name', width: 130 },
@@ -78,8 +79,8 @@ const Approvals: React.FC = () => {
       render: (_: any, record: any) => {
         if (!record.waiting_since) return '-';
         const mins = dayjs().diff(dayjs(record.waiting_since), 'minute');
-        if (mins >= 60) return `${Math.floor(mins / 60)}h${mins % 60}m`;
-        return `${mins}m`;
+        const text = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
+        return <span className="sm-mono">{text}</span>;
       },
     },
     {
@@ -111,7 +112,7 @@ const Approvals: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
@@ -123,6 +124,7 @@ const Approvals: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={approvals}
           loading={isLoading}

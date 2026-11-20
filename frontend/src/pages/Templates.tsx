@@ -109,7 +109,7 @@ const Templates: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>Pipeline 模板</h2>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setYamlText(''); setModalOpen(true); }}>
           新建模板
@@ -119,6 +119,7 @@ const Templates: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={templates}
           loading={isLoading}

@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Modal, Form, Input, Space, message, Popconfirm, Select, Card } from 'antd';
+import { Table, Button, Modal, Form, Input, Space, message, Popconfirm, Select, Card, Typography } from 'antd';
 import { PlusOutlined, EditOutlined, SearchOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import { getProjects, createProject, updateProject, deleteProject } from '../api/projects';
 import { getCredentials } from '../api/credentials';
+import { tokens } from '../theme';
 import type { Project } from '../types';
 import dayjs from 'dayjs';
 
@@ -85,7 +86,7 @@ const ProjectList: React.FC = () => {
       dataIndex: 'name',
       key: 'name',
       render: (name: string, record: Project) => (
-        <a onClick={() => navigate(`/projects/${record.id}`)}>{name}</a>
+        <Typography.Link onClick={() => navigate(`/projects/${record.id}`)}>{name}</Typography.Link>
       ),
     },
     { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true },
@@ -122,7 +123,7 @@ const ProjectList: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <Space>
           <h2 className="sm-page-title" style={{ margin: 0 }}>项目列表</h2>
           <Input
@@ -142,6 +143,7 @@ const ProjectList: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

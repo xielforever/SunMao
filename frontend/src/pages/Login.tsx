@@ -5,8 +5,6 @@ import { UserOutlined, LockOutlined, RocketOutlined } from '@ant-design/icons';
 import client from '../api/client';
 import { palette, tokens } from '../theme';
 
-const { Title } = Typography;
-
 interface LoginForm {
   username: string;
   password: string;
@@ -56,7 +54,7 @@ const Login: React.FC = () => {
           borderRadius: tokens.radiusLg,
         }}
       >
-        <div style={{ textAlign: 'center', marginBottom: 28 }}>
+        <div style={{ textAlign: 'center', marginBottom: tokens.space.lg }}>
           <div
             style={{
               width: 52,
@@ -73,9 +71,9 @@ const Login: React.FC = () => {
           >
             <RocketOutlined />
           </div>
-          <Title level={3} style={{ marginBottom: 4 }}>
+          <h2 className="sm-page-title" style={{ marginBottom: 4 }}>
             <span className="sm-brand">SunMao</span> CI/CD
-          </Title>
+          </h2>
           <Typography.Text type="secondary">
             构建管理平台
           </Typography.Text>

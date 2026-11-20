@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Table, Tag, Space, Select, Input, Card } from 'antd';
 import { getAuditLogs } from '../api/audit';
 import type { AuditLogFilters } from '../api/audit';
-import { tintStyle, type ToneName } from '../theme';
+import { tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
 
 const ACTION_OPTIONS = ['create_project', 'update_project', 'delete_project',
@@ -68,7 +68,7 @@ const AuditLogPage: React.FC = () => {
       key: 'resource_id',
       width: 260,
       ellipsis: true,
-      render: (v: string | null) => v ? <span className="sm-mono">{v.slice(0, 8)}...</span> : '-',
+      render: (v: string | null) => v ? <><span className="sm-mono">{v.slice(0, 8)}</span>...</> : '-',
     },
     { title: '操作人', dataIndex: 'username', key: 'username', width: 100 },
     {
@@ -82,10 +82,10 @@ const AuditLogPage: React.FC = () => {
 
   return (
     <div>
-      <h2 className="sm-page-title" style={{ marginBottom: 16 }}>操作审计日志</h2>
+      <h2 className="sm-page-title" style={{ marginBottom: tokens.space.md }}>操作审计日志</h2>
 
       {/* 过滤栏 */}
-      <Space style={{ marginBottom: 16 }} wrap>
+      <Space style={{ marginBottom: tokens.space.md }} wrap>
         <Input
           placeholder="按用户名过滤"
           allowClear
@@ -114,6 +114,7 @@ const AuditLogPage: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

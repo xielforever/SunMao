@@ -106,6 +106,33 @@ a:hover {
   color: var(--sm-color-primary-hover);
 }
 
+/* antd Typography 内的标题元素统一用标题字体（Manrope），
+ * 修复 Typography.Title 与 .sm-page-title 之间的字体断裂 */
+.ant-typography h1,
+.ant-typography h2,
+.ant-typography h3,
+.ant-typography h4,
+.ant-typography h5,
+.ant-typography h6,
+h1.ant-typography,
+h2.ant-typography,
+h3.ant-typography,
+h4.ant-typography,
+h5.ant-typography,
+h6.ant-typography {
+  font-family: var(--sm-font-heading);
+}
+
+/* 表格数字统一等宽数字字形，避免列宽随数值抖动 */
+.ant-table {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Statistic 大数字同样启用等宽数字 */
+.ant-statistic-content {
+  font-variant-numeric: tabular-nums;
+}
+
 /* ------------------------------------------------------------------
  * 磨砂玻璃工具类
  * ------------------------------------------------------------------ */

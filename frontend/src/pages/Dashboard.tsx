@@ -1,5 +1,5 @@
 import React from 'react';
-import { Row, Col, Card, Statistic, Table, Progress, Space, Button } from 'antd';
+import { Row, Col, Card, Statistic, Table, Progress, Space, Button, Spin, Empty, Typography } from 'antd';
 import {
   PlayCircleOutlined,
   CheckCircleOutlined,
@@ -13,7 +13,7 @@ import { approveBuild, rejectBuild } from '../api/builds';
 import { getApprovals } from '../api/approvals';
 import StatusBadge from '../components/StatusBadge';
 import dayjs from 'dayjs';
-import { palette } from '../theme';
+import { palette, tokens } from '../theme';
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
@@ -55,7 +55,7 @@ const Dashboard: React.FC = () => {
       key: 'number',
       width: 60,
       render: (n: number, record: any) => (
-        <a className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
       ),
     },
     {
@@ -91,7 +91,7 @@ const Dashboard: React.FC = () => {
       key: 'number',
       width: 60,
       render: (n: number, record: any) => (
-        <a className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</a>
+        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
       ),
     },
     { title: '管道', dataIndex: 'pipeline_name', key: 'pipeline_name', ellipsis: true },
@@ -111,7 +111,7 @@ const Dashboard: React.FC = () => {
       render: (_: any, record: any) => {
         if (!record.waiting_since) return '-';
         const mins = dayjs().diff(dayjs(record.waiting_since), 'minute');
-        return `${mins}m`;
+        return <span className="sm-mono">{`${mins}m`}</span>;
       },
     },
     {
@@ -132,17 +132,21 @@ const Dashboard: React.FC = () => {
   ];
 
   if (isLoading) {
-    return <div style={{ padding: 40, textAlign: 'center', color: palette.textTertiary }}>加载中...</div>;
+    return (
+      <div style={{ padding: 40, textAlign: 'center' }}>
+        <Spin />
+      </div>
+    );
   }
 
   return (
     <div>
-      <h2 className="sm-page-title" style={{ marginTop: 0 }}>仪表盘</h2>
+      <h2 className="sm-page-title" style={{ marginTop: 0, marginBottom: tokens.space.md }}>仪表盘</h2>
 
       {/* 统计卡片 */}
       <Row gutter={[16, 16]} style={{ marginBottom: 24 }}>
         <Col xs={24} sm={12} md={6}>
-          <Card className="sm-glass" size="small">
+          <Card className="sm-glass" size="small" style={{ height: '100%' }}>
             <Statistic
               title="运行中"
               value={stats?.running ?? 0}
@@ -152,7 +156,7 @@ const Dashboard: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} sm={12} md={6}>
-          <Card className="sm-glass" size="small">
+          <Card className="sm-glass" size="small" style={{ height: '100%' }}>
             <Statistic
               title="待审批"
               value={stats?.waiting ?? 0}
@@ -162,7 +166,7 @@ const Dashboard: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} sm={12} md={6}>
-          <Card className="sm-glass" size="small">
+          <Card className="sm-glass" size="small" style={{ height: '100%' }}>
             <Statistic
               title="今日构建"
               value={stats?.builds_today ?? 0}
@@ -172,7 +176,7 @@ const Dashboard: React.FC = () => {
           </Card>
         </Col>
         <Col xs={24} sm={12} md={6}>
-          <Card className="sm-glass" size="small">
+          <Card className="sm-glass" size="small" style={{ height: '100%' }}>
             <Statistic
               title="30 天成功率"
               value={stats ? Math.round(stats.success_rate_30d * 100) : 0}
@@ -180,11 +184,11 @@ const Dashboard: React.FC = () => {
               prefix={<Progress
                 type="circle"
                 percent={stats ? Math.round(stats.success_rate_30d * 100) : 0}
-                size={30}
+                size={24}
                 strokeColor={palette.success}
                 format={() => ''}
               />}
-              valueStyle={{ color: palette.success, fontSize: 24 }}
+              valueStyle={{ color: palette.success }}
             />
           </Card>
         </Col>
@@ -196,7 +200,7 @@ const Dashboard: React.FC = () => {
           <Card
             className="sm-glass"
             size="small"
-            title="最近构建"
+            title={<span className="sm-heading">最近构建</span>}
             extra={
               <Button type="link" size="small" onClick={() => navigate('/projects')}>
                 查看全部 <ArrowRightOutlined />
@@ -217,7 +221,7 @@ const Dashboard: React.FC = () => {
           <Card
             className="sm-glass"
             size="small"
-            title="待审批"
+            title={<span className="sm-heading">待审批</span>}
             extra={
               <Button type="link" size="small" onClick={() => navigate('/approvals')}>
                 查看全部 <ArrowRightOutlined />
@@ -233,9 +237,7 @@ const Dashboard: React.FC = () => {
                 size="small"
               />
             ) : (
-              <div style={{ color: palette.textTertiary, textAlign: 'center', padding: 20 }}>
-                暂无待审批构建
-              </div>
+              <Empty description="暂无待审批构建" style={{ padding: 20 }} />
             )}
           </Card>
         </Col>

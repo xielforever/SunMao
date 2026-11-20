@@ -7,6 +7,7 @@ import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl, approveBuild, rejec
 import { useSSE } from '../hooks/useSSE';
 import LogViewer from '../components/LogViewer';
 import StatusBadge from '../components/StatusBadge';
+import { tokens } from '../theme';
 import dayjs from 'dayjs';
 
 const BuildDetail: React.FC = () => {
@@ -84,7 +85,7 @@ const BuildDetail: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
@@ -134,7 +135,7 @@ const BuildDetail: React.FC = () => {
       </div>
 
       {build && (
-        <Card size="small" style={{ marginBottom: 16 }}>
+        <Card className="sm-glass" size="small" style={{ marginBottom: tokens.space.md }}>
           <Descriptions column={3} size="small">
             <Descriptions.Item label="分支">{build.branch}</Descriptions.Item>
             <Descriptions.Item label="Commit">
@@ -153,23 +154,29 @@ const BuildDetail: React.FC = () => {
       )}
 
       {build?.steps && build.steps.length > 0 && (
-        <Card size="small" style={{ marginBottom: 16 }}>
+        <Card className="sm-glass" size="small" style={{ marginBottom: tokens.space.md }}>
           <Steps
             size="small"
             items={build.steps.map((s) => ({
               title: s.step_name,
-              description: [
-                s.step_type,
-                s.started_at ? dayjs(s.started_at).format('HH:mm:ss') : null,
-                formatStepDuration(s) ? `耗时 ${formatStepDuration(s)}` : null,
-              ].filter(Boolean).join(' · '),
+              description: (
+                <span>
+                  {s.step_type}
+                  {s.started_at && (
+                    <> · <span className="sm-mono">{dayjs(s.started_at).format('HH:mm:ss')}</span></>
+                  )}
+                  {formatStepDuration(s) && (
+                    <> · 耗时 <span className="sm-mono">{formatStepDuration(s)}</span></>
+                  )}
+                </span>
+              ),
               status: stepStatusMap[s.status] || 'wait',
             }))}
           />
         </Card>
       )}
 
-      <Card title="构建日志" size="small">
+      <Card className="sm-glass" title={<span className="sm-heading">构建日志</span>} size="small">
         {build?.steps && build.steps.length > 0 && (
           <Tabs
             activeKey={activeStep}

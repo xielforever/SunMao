@@ -10,10 +10,13 @@ import '@fontsource-variable/manrope';
 import '@fontsource-variable/sora';
 // JetBrains Mono：等宽（可变）—— 编号/SHA/时长/日志
 import '@fontsource-variable/jetbrains-mono';
-// Noto Sans SC：仅加载简体中文子集（400 正文 / 500 中标题），控制体积
-// 中文无 700 需求（品牌等粗体为拉丁文，由 Inter/Manrope/Sora 承担）
+// Noto Sans SC：仅加载简体中文子集（400 正文 / 500 中标题 / 600 半粗 / 700 粗体），控制体积
+// 中文标题需真粗体：sm-page-title / sm-heading 的 font-weight:700 与 Card 标题的 600
+// 在中文回退到 Noto 时必须有对应字重文件，否则浏览器会合成伪粗体
 import '@fontsource/noto-sans-sc/chinese-simplified-400.css';
 import '@fontsource/noto-sans-sc/chinese-simplified-500.css';
+import '@fontsource/noto-sans-sc/chinese-simplified-600.css';
+import '@fontsource/noto-sans-sc/chinese-simplified-700.css';
 // 字体加载层（CDN 接入的单一配置入口）
 import './styles/fonts.css';
 import './styles/global.css';

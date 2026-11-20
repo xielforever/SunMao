@@ -1,16 +1,17 @@
 /**
- * SunMao 字体加载层（单一配置入口）
+ * SunMao 字体 CDN 切换层（模板 / 备用配置入口）
  * =============================================================
- * 本文件是全站字体的「加载」唯一入口。字体的「使用」（各场景映射）
- * 见 theme.ts 的 tokens.fontFamily* 与 global.css 的 --sm-font-* 变量。
- *
- * 目前字体通过 @fontsource 自托管（见 main.tsx 顶部的 import）：
+ * ⚠️ 本文件当前不加载任何字体！实际的字体加载在 main.tsx 顶部，
+ * 通过 @fontsource 自托管 import 完成：
  *   - Inter          → UI / 正文
  *   - Manrope        → 标题 / 展示
  *   - Sora           → 品牌字标
  *   - JetBrains Mono → 编号 / SHA / 时长 / 日志
- *   - Noto Sans SC   → 简体中文
+ *   - Noto Sans SC   → 简体中文（400/500/600/700 简体子集）
+ * 字体的「使用」（各场景映射）见 theme.ts 的 tokens.fontFamily*
+ * 与 global.css 的 --sm-font-* 变量。
  *
+ * 本文件只是后期接入 CDN 时的「单一改动点」与模板库。
  * ─────────────────────────────────────────────────────────────
  * 【后期接入 CDN 的方法】三选一，改动都只在本文件 + global.css：
  *

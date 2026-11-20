@@ -1,11 +1,12 @@
 import React from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Space, message, Popconfirm, Descriptions, Card, Modal, Form, Input, Select, Switch } from 'antd';
+import { Table, Button, Space, message, Popconfirm, Descriptions, Card, Modal, Form, Input, Select, Switch, Typography } from 'antd';
 import { PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { getProject } from '../api/projects';
 import { getPipelines, triggerBuild, deletePipeline } from '../api/pipelines';
 import { getBranches } from '../api/gitee';
+import { tokens } from '../theme';
 import type { Pipeline, ParamDef } from '../types';
 import dayjs from 'dayjs';
 
@@ -135,10 +136,16 @@ const PipelineDetail: React.FC = () => {
       dataIndex: 'name',
       key: 'name',
       render: (name: string, record: Pipeline) => (
-        <a onClick={() => navigate(`/pipelines/${record.id}/edit`)}>{name}</a>
+        <Typography.Link onClick={() => navigate(`/pipelines/${record.id}/edit`)}>{name}</Typography.Link>
       ),
     },
-    { title: '版本', dataIndex: 'version', key: 'version', width: 60 },
+    {
+      title: '版本',
+      dataIndex: 'version',
+      key: 'version',
+      width: 60,
+      render: (v: number) => <span className="sm-mono">{v}</span>,
+    },
     {
       title: '步骤数',
       key: 'steps',
@@ -186,7 +193,7 @@ const PipelineDetail: React.FC = () => {
   return (
     <div>
       {project && (
-        <Card size="small" className="sm-glass" style={{ marginBottom: 16 }}>
+        <Card size="small" className="sm-glass" style={{ marginBottom: tokens.space.md }}>
           <Descriptions column={3} size="small">
             <Descriptions.Item label="项目">{project.name}</Descriptions.Item>
             <Descriptions.Item label="仓库">{project.repo_url}</Descriptions.Item>
@@ -195,7 +202,7 @@ const PipelineDetail: React.FC = () => {
         </Card>
       )}
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 16 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>管道列表</h2>
         <Button
           type="primary"
@@ -209,6 +216,7 @@ const PipelineDetail: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
+          scroll={{ x: 'max-content' }}
           columns={columns}
           dataSource={pipelinesData?.items}
           loading={isLoading}

@@ -110,7 +110,7 @@ export const tokens = {
     "'Manrope Variable', 'Inter Variable', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
   // 等宽：编号 / SHA / 时长 / 日志
   fontFamilyMono:
-    "'JetBrains Mono Variable', 'SF Mono', 'Roboto Mono', 'Noto Sans SC', ui-monospace, Menlo, Consolas, monospace",
+    "'JetBrains Mono Variable', 'SF Mono', 'Noto Sans SC', ui-monospace, Menlo, Consolas, monospace",
   radiusSm: 10,
   radius: 14,
   radiusLg: 20,
@@ -160,7 +160,6 @@ export const antdTheme: ThemeConfig = {
     Layout: {
       headerBg: 'transparent',
       headerHeight: 60,
-      headerPadding: '0 28px',
       bodyBg: 'transparent',
       siderBg: 'transparent',
     },

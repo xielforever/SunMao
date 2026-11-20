@@ -168,6 +168,8 @@ const AppLayout: React.FC = () => {
     >
       <Sider
         width={230}
+        breakpoint="lg"
+        collapsedWidth={0}
         style={{
           ...glass,
           borderRadius: tokens.radiusLg,
@@ -182,9 +184,6 @@ const AppLayout: React.FC = () => {
             alignItems: 'center',
             padding: '0 22px',
             color: palette.textBase,
-            fontSize: 19,
-            fontWeight: 700,
-            letterSpacing: '-0.02em',
           }}
         >
           <RocketOutlined style={{ marginRight: 10, color: palette.primary }} />
@@ -201,13 +200,16 @@ const AppLayout: React.FC = () => {
         >
           持续集成 / 持续交付
         </div>
-        <Menu
-          mode="inline"
-          selectedKeys={[getSelectedKey()]}
-          items={itemsWithBadge}
-          onClick={({ key }) => navigate(key)}
-          style={{ borderInlineEnd: 'none', background: 'transparent' }}
-        />
+        {/* 菜单区独立滚动：矮窗口下不挤压品牌区（60 品牌区 + ~33 副标题 + 32 外层 padding） */}
+        <div style={{ overflowY: 'auto', maxHeight: 'calc(100vh - 125px)' }}>
+          <Menu
+            mode="inline"
+            selectedKeys={[getSelectedKey()]}
+            items={itemsWithBadge}
+            onClick={({ key }) => navigate(key)}
+            style={{ borderInlineEnd: 'none', background: 'transparent' }}
+          />
+        </div>
       </Sider>
       <AntLayout style={{ gap: tokens.space.md, background: 'transparent' }}>
         <Header
@@ -223,7 +225,15 @@ const AppLayout: React.FC = () => {
         >
           <Breadcrumb
             items={breadcrumbItems}
-            style={{ fontSize: 15, color: palette.textBase }}
+            style={{
+              fontSize: 14,
+              color: palette.textBase,
+              // 防长项目名挤压右侧用户菜单：限宽 + 单行省略
+              maxWidth: '70%',
+              overflow: 'hidden',
+              whiteSpace: 'nowrap',
+              textOverflow: 'ellipsis',
+            }}
           />
           <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">
             <Space style={{ cursor: 'pointer', color: palette.textSecondary }}>

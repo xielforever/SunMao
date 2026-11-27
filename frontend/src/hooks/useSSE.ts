@@ -26,6 +26,7 @@ export function useSSE(url: string | null, options: UseSSEOptions = {}) {
   }, []);
 
   useEffect(() => {
+    setLines([]);
     if (!url || !enabled) {
       close();
       return;
@@ -40,7 +41,7 @@ export function useSSE(url: string | null, options: UseSSEOptions = {}) {
     const handler = (eventType: string) => (e: Event) => {
       try {
         const data = JSON.parse((e as MessageEvent).data);
-        const parsed: LogEvent = { event: eventType, data };
+        const parsed: LogEvent = { event: eventType, receivedAt: Date.now(), data };
         setLines((prev) => [...prev, parsed]);
         onEventRef.current?.(parsed);
         // 构建结束后关闭连接，防止 EventSource 自动重连导致日志重复

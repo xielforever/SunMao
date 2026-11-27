@@ -11,7 +11,7 @@ import {
 import { CSS } from '@dnd-kit/utilities';
 import { STEP_TYPE_CONFIG, getStepSummary } from '../utils/stepConfig';
 import type { StepDef } from '../types';
-import { palette, tokens } from '../theme';
+import { palette, tintStyle, tokens } from '../theme';
 
 interface PipelineCanvasProps {
   steps: StepDef[];
@@ -62,6 +62,15 @@ const StepNode: React.FC<{
   };
 
   const hasParallel = 'parallel_group' in step && step.parallel_group;
+  const hasWhen = 'when' in step && Boolean(step.when);
+  const hasWorkspace = 'workspace' in step && Boolean(step.workspace);
+
+  const summarizeSubsteps = (items?: StepDef[]) => {
+    const list = items ?? [];
+    if (list.length === 0) return '无';
+    const names = list.slice(0, 4).map((s) => s.name || s.type).join(' → ');
+    return list.length > 4 ? `${names} …` : names;
+  };
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', width: '100%' }}>
@@ -164,12 +173,37 @@ const StepNode: React.FC<{
           {summary}
         </div>
 
-        {/* 并行组标记 */}
-        {hasParallel && (
-          <div style={{ marginTop: 6, marginLeft: 44 }}>
-            <Tag color="blue" style={{ fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>
-              ⚡ {step.parallel_group}
-            </Tag>
+        {/* 控制流子步骤摘要（if / while / for_each） */}
+        {step.type === 'if' && (
+          <div style={{ marginTop: 6, marginLeft: 44, fontSize: 11, color: palette.textSecondary, lineHeight: 1.5 }}>
+            <div>then ({step.then_steps?.length ?? 0}): {summarizeSubsteps(step.then_steps)}</div>
+            <div>else ({step.else_steps?.length ?? 0}): {summarizeSubsteps(step.else_steps)}</div>
+          </div>
+        )}
+        {(step.type === 'while' || step.type === 'for_each') && (
+          <div style={{ marginTop: 6, marginLeft: 44, fontSize: 11, color: palette.textSecondary, lineHeight: 1.5 }}>
+            循环体 ({step.steps?.length ?? 0}): {summarizeSubsteps(step.steps)}
+          </div>
+        )}
+
+        {/* 属性标签：共享工作区 / when 条件 / 并行组 */}
+        {(hasWorkspace || hasWhen || hasParallel) && (
+          <div style={{ marginTop: 6, marginLeft: 44, display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+            {hasWorkspace && (
+              <Tag bordered={false} style={{ ...tintStyle('teal'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>
+                共享工作区
+              </Tag>
+            )}
+            {hasWhen && (
+              <Tag bordered={false} style={{ ...tintStyle('purple'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>
+                when: {step.when}
+              </Tag>
+            )}
+            {hasParallel && (
+              <Tag bordered={false} style={{ ...tintStyle('blue'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>
+                ⚡ {step.parallel_group}
+              </Tag>
+            )}
           </div>
         )}
       </div>

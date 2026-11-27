@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/sunmao-shared",
+    "crates/sunmao-plan",
     "crates/sunmao-engine",
     "crates/sunmao-server",
 ]
@@ -46,6 +47,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 
+# Service Registry / Config Center
+nacos-sdk = "0.8.4"
+
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -70,4 +74,5 @@ minijinja = { version = "2", features = ["json", "loader"] }
 
 # Internal crates
 sunmao-shared = { path = "crates/sunmao-shared" }
+sunmao-plan = { path = "crates/sunmao-plan" }
 sunmao-engine = { path = "crates/sunmao-engine" }

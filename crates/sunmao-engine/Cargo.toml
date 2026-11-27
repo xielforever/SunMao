@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 sunmao-shared = { workspace = true }
+sunmao-plan = { workspace = true }
 
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

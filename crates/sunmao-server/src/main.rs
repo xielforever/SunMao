@@ -17,8 +17,37 @@ async fn main() -> anyhow::Result<()> {
 
     info!("Starting SunMao Server v{}", env!("CARGO_PKG_VERSION"));
 
-    // 加载配置
-    let config = AppConfig::load()?;
+    // 加载本地配置与环境变量
+    let mut config = AppConfig::load()?;
+
+    // 若启用 Nacos 配置中心，则拉取远程配置并合并（优先级：环境变量 > Nacos > 本地文件 > 默认值）
+    let mut nacos_config_service = None;
+    if config.nacos.enabled && config.nacos.config_enabled {
+        match sunmao_server::nacos::init_config_center(&config.nacos).await {
+            Ok(Some((cfg_svc, remote_content))) => {
+                nacos_config_service = Some(cfg_svc);
+                match AppConfig::load_with_remote_override(&remote_content, &config.nacos.data_id) {
+                    Ok(merged) => {
+                        config = merged;
+                        info!("Merged remote Nacos configuration successfully");
+                    }
+                    Err(e) if config.nacos.fail_fast => {
+                        anyhow::bail!("解析 Nacos 远程配置失败: {}", e);
+                    }
+                    Err(e) => {
+                        warn!("Failed to parse Nacos remote config ({}), using local config", e);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) if config.nacos.fail_fast => {
+                anyhow::bail!("连接 Nacos 配置中心失败: {}", e);
+            }
+            Err(e) => {
+                warn!("Nacos config center unavailable ({}), using local config", e);
+            }
+        }
+    }
 
     // 生产安全 fail-fast 校验（P0-2 / P0-3）：
     // auth.enabled=true 时，拒绝默认密钥/口令，且必须配置凭证加密密钥。
@@ -37,6 +66,8 @@ async fn main() -> anyhow::Result<()> {
 
     // 创建应用状态
     let state = AppState::new(config).await?;
+    let nacos_cfg = state.config.nacos.clone();
+    let server_port = state.config.server.port;
 
     // 启动后台构建 Worker
     let executor_config = state.config.executor.clone();
@@ -69,10 +100,36 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     info!("Server started successfully");
 
+    // 注册服务实例到 Nacos（若启用）
+    let nacos_runtime = if nacos_cfg.enabled && nacos_cfg.register_enabled {
+        match sunmao_server::nacos::init_service_registration(
+            &nacos_cfg,
+            nacos_config_service,
+            server_port,
+        )
+        .await
+        {
+            Ok(rt) => Some(rt),
+            Err(e) if nacos_cfg.fail_fast => {
+                anyhow::bail!("Nacos 服务注册失败: {}", e);
+            }
+            Err(e) => {
+                warn!("Failed to register service to Nacos ({}), continuing", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // 优雅关闭
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+
+    if let Some(rt) = nacos_runtime {
+        rt.shutdown().await;
+    }
 
     // 通知 Worker 停止轮询
     let _ = shutdown_tx.send(true);

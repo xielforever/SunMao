@@ -174,6 +174,22 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             let _ = name;
             StepDef::ForEach { name: format!("loop-{}", common_label(&common)), items, var, steps: inner, common }
         }
+        StepDef::Print { mut name, message, when, continue_on_error, workspace, parallel_group } => {
+            name = format!("{name}-{suffix}");
+            StepDef::Print { name, message, when, continue_on_error, workspace, parallel_group }
+        }
+        StepDef::If { mut name, condition, then_steps, else_steps, common } => {
+            name = format!("{name}-{suffix}");
+            StepDef::If { name, condition, then_steps, else_steps, common }
+        }
+        StepDef::While { mut name, condition, steps, common } => {
+            name = format!("{name}-{suffix}");
+            StepDef::While { name, condition, steps, common }
+        }
+        StepDef::ContainerDeploy { mut name, image, container_name, when, continue_on_error, workspace, parallel_group } => {
+            name = format!("{name}-{suffix}");
+            StepDef::ContainerDeploy { name, image, container_name, when, continue_on_error, workspace, parallel_group }
+        }
     }
 }
 

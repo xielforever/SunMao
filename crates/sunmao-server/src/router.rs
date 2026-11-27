@@ -37,11 +37,14 @@ pub fn create_router(state: AppState) -> Router {
         // 凭证管理
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
         .route("/credentials/{id}", delete(handlers::credentials::remove))
+        .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))
+        .route("/execution-environments/{id}", delete(handlers::environments::remove))
         // 模板管理
         .route("/templates", get(handlers::templates::list).post(handlers::templates::create))
         .route("/templates/{id}", delete(handlers::templates::remove))
         // Gitee 集成
         .route("/gitee/branches", get(handlers::gitee::list_branches))
+        .route("/gitee/test", post(handlers::gitee::test_connection))
         // Dashboard 统计
         .route("/stats", get(handlers::stats::get_stats))
         // 待审批列表

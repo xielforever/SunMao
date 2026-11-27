@@ -32,3 +32,12 @@ organization = "dx_x2era"
 enabled = true
 token_expiry_secs = 86400
 # jwt_secret / admin 密码通过环境变量注入
+
+[nacos]
+enabled = false
+server_addr = "infra-core-nacos-headless.infra.svc.cluster.local:8848"
+namespace = "sunmao"
+group = "DEFAULT_GROUP"
+data_id = "sunmao.toml"
+service_name = "sunmao-server"
+# 敏感凭据通过 NACOS_USERNAME / NACOS_PASSWORD 环境变量注入

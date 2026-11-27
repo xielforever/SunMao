@@ -1,0 +1,75 @@
+name: go-sample
+params:
+  - name: IMAGE
+    type: string
+    required: true
+  - name: SERVER
+    type: string
+    required: true
+  - name: SKIP
+    type: string
+    default: "false"
+steps:
+  - type: print
+    name: start
+    message: "go sample ${IMAGE}"
+  - type: git_clone
+    name: clone
+    url: ""
+    workspace: true
+  - type: if
+    name: build-gate
+    condition: '${SKIP} != "true"'
+    then_steps:
+      - type: kaniko_build
+        name: build
+        dockerfile: examples/go/Dockerfile
+        context: examples/go
+        destination: ${IMAGE}
+        credential: registry
+        workspace: true
+    else_steps:
+      - type: print
+        name: skipped
+        message: build skipped
+  - type: while
+    name: wait-index
+    condition: '${loop_index} != "1"'
+    steps:
+      - type: print
+        name: tick
+        message: "go loop ${loop_index}"
+  - type: shell
+    name: compile
+    image: golang:1.22
+    workspace: true
+    script: |
+      cd examples/go && CGO_ENABLED=0 go build -o ../go-app .
+  - type: ssh_deploy
+    name: deploy-server
+    credential: deploy-ssh
+    user: deploy
+    hosts: ["${SERVER}"]
+    workspace: true
+    artifact:
+      src: go-app
+      dest: /opt/go-sample/go-app
+    hooks:
+      deploy: "chmod +x /opt/go-sample/go-app"
+  - type: container_deploy
+    name: deploy-container
+    image: ${IMAGE}
+    container_name: go-sample
+  - type: deploy
+    name: deploy-k8s
+    namespace: sunmao-samples
+    deployment: go-sample
+    image_overrides:
+      - container: app
+        image: ${IMAGE}
+  - type: health_check
+    name: verify-k8s
+    namespace: sunmao-samples
+    deployment: go-sample
+    http_url: http://go-sample.sunmao-samples.svc:8080/healthz
+    timeout_secs: 180

@@ -1,0 +1,57 @@
+name: java-sample
+params:
+  - name: IMAGE
+    type: string
+    required: true
+  - name: SERVER
+    type: string
+    required: true
+steps:
+  - type: print
+    name: start
+    message: "java sample ${IMAGE}"
+  - type: git_clone
+    name: clone
+    url: ""
+    workspace: true
+  - type: kaniko_build
+    name: build
+    dockerfile: examples/java/Dockerfile
+    context: examples/java
+    destination: ${IMAGE}
+    credential: registry
+    workspace: true
+  - type: shell
+    name: compile
+    image: maven:3.9-eclipse-temurin-21
+    workspace: true
+    script: |
+      cd examples/java && mvn -B -DskipTests package && cp target/java-sample-1.0.0.jar ../../java-sample.jar
+  - type: ssh_deploy
+    name: deploy-server
+    credential: deploy-ssh
+    user: deploy
+    hosts: ["${SERVER}"]
+    workspace: true
+    artifact:
+      src: java-sample.jar
+      dest: /opt/java-sample/java-sample.jar
+    hooks:
+      deploy: "test -f /opt/java-sample/java-sample.jar"
+  - type: container_deploy
+    name: deploy-container
+    image: ${IMAGE}
+    container_name: java-sample
+  - type: deploy
+    name: deploy-k8s
+    namespace: sunmao-samples
+    deployment: java-sample
+    image_overrides:
+      - container: app
+        image: ${IMAGE}
+  - type: health_check
+    name: verify-k8s
+    namespace: sunmao-samples
+    deployment: java-sample
+    http_url: http://java-sample.sunmao-samples.svc:8080/healthz
+    timeout_secs: 180

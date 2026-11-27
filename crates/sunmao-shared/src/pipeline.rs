@@ -9,6 +9,7 @@ use std::collections::HashMap;
 pub const RESERVED_VARS: &[&str] = &[
     "TIMESTAMP",
     "BUILD_NUMBER",
+    "BRANCH",
     "COMMIT_SHA",
     "COMMIT_SHA_SHORT",
     "COMMIT_MSG",
@@ -30,6 +31,9 @@ pub struct PipelineDef {
     /// 全局环境变量
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    /// 执行环境名称。为空时使用已登记的默认环境。
+    #[serde(default)]
+    pub environment: Option<String>,
     /// 步骤列表（顺序执行）
     pub steps: Vec<StepDef>,
 }
@@ -288,6 +292,54 @@ pub enum StepDef {
         #[serde(default)]
         common: StepCommon,
     },
+    /// 把消息写入构建日志。message 支持 ${VAR} 参数替换。
+    Print {
+        name: String,
+        message: String,
+        #[serde(default)]
+        when: Option<String>,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default)]
+        workspace: bool,
+        #[serde(default)]
+        parallel_group: Option<String>,
+    },
+    /// 按条件只执行其中一个分支。
+    If {
+        name: String,
+        condition: String,
+        #[serde(default)]
+        then_steps: Vec<StepDef>,
+        #[serde(default)]
+        else_steps: Vec<StepDef>,
+        #[serde(default)]
+        common: StepCommon,
+    },
+    /// 条件为真时重复执行，条件变假后停止。超过 100 次视为失败。
+    While {
+        name: String,
+        condition: String,
+        #[serde(default)]
+        steps: Vec<StepDef>,
+        #[serde(default)]
+        common: StepCommon,
+    },
+    /// 把镜像作为容器启动。用于部署目标里的「容器」。
+    ContainerDeploy {
+        name: String,
+        image: String,
+        #[serde(default)]
+        container_name: Option<String>,
+        #[serde(default)]
+        when: Option<String>,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default)]
+        workspace: bool,
+        #[serde(default)]
+        parallel_group: Option<String>,
+    },
 }
 
 /// 公共字段，供未来虚拟步骤复用
@@ -486,6 +538,10 @@ impl StepDef {
             Self::SshDeploy { name, .. } => name,
             Self::RenderTemplate { name, .. } => name,
             Self::ForEach { name, .. } => name,
+            Self::Print { name, .. } => name,
+            Self::If { name, .. } => name,
+            Self::While { name, .. } => name,
+            Self::ContainerDeploy { name, .. } => name,
         }
     }
 
@@ -504,6 +560,10 @@ impl StepDef {
             Self::SshDeploy { .. } => "ssh_deploy",
             Self::RenderTemplate { .. } => "render_template",
             Self::ForEach { .. } => "for_each",
+            Self::Print { .. } => "print",
+            Self::If { .. } => "if",
+            Self::While { .. } => "while",
+            Self::ContainerDeploy { .. } => "container_deploy",
         }
     }
 
@@ -522,6 +582,10 @@ impl StepDef {
             Self::SshDeploy { parallel_group, .. } => parallel_group.as_deref(),
             Self::RenderTemplate { parallel_group, .. } => parallel_group.as_deref(),
             Self::ForEach { common, .. } => common.parallel_group.as_deref(),
+            Self::Print { parallel_group, .. } => parallel_group.as_deref(),
+            Self::If { common, .. } => common.parallel_group.as_deref(),
+            Self::While { common, .. } => common.parallel_group.as_deref(),
+            Self::ContainerDeploy { parallel_group, .. } => parallel_group.as_deref(),
         }
     }
 
@@ -540,6 +604,10 @@ impl StepDef {
             Self::SshDeploy { when, .. } => when.as_deref(),
             Self::RenderTemplate { when, .. } => when.as_deref(),
             Self::ForEach { common, .. } => common.when.as_deref(),
+            Self::Print { when, .. } => when.as_deref(),
+            Self::If { common, .. } => common.when.as_deref(),
+            Self::While { common, .. } => common.when.as_deref(),
+            Self::ContainerDeploy { when, .. } => when.as_deref(),
         }
     }
 
@@ -558,6 +626,10 @@ impl StepDef {
             Self::SshDeploy { continue_on_error, .. } => *continue_on_error,
             Self::RenderTemplate { continue_on_error, .. } => *continue_on_error,
             Self::ForEach { common, .. } => common.continue_on_error,
+            Self::Print { continue_on_error, .. } => *continue_on_error,
+            Self::If { common, .. } => common.continue_on_error,
+            Self::While { common, .. } => common.continue_on_error,
+            Self::ContainerDeploy { continue_on_error, .. } => *continue_on_error,
         }
     }
 
@@ -576,6 +648,10 @@ impl StepDef {
             Self::SshDeploy { workspace, .. } => *workspace,
             Self::RenderTemplate { workspace, .. } => *workspace,
             Self::ForEach { common, .. } => common.workspace,
+            Self::Print { workspace, .. } => *workspace,
+            Self::If { common, .. } => common.workspace,
+            Self::While { common, .. } => common.workspace,
+            Self::ContainerDeploy { workspace, .. } => *workspace,
         }
     }
 }
@@ -599,6 +675,27 @@ impl PipelineDef {
     /// 序列化为 JSON Value
     pub fn to_json(&self) -> Result<serde_json::Value, serde_json::Error> {
         serde_json::to_value(self)
+    }
+
+    /// 递归扁平化步骤列表为 `(step_name, step_type)`，供创建构建时持久化 `build_steps`。
+    /// `if`（`then_steps` 后接 `else_steps`）与 `while` 的子步骤紧跟在父步骤后；
+    /// `for_each` 不在此处预展开。
+    pub fn flatten_steps_for_persistence(steps: &[StepDef]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for step in steps {
+            out.push((step.name().to_string(), step.step_type().to_string()));
+            match step {
+                StepDef::If { then_steps, else_steps, .. } => {
+                    out.extend(Self::flatten_steps_for_persistence(then_steps));
+                    out.extend(Self::flatten_steps_for_persistence(else_steps));
+                }
+                StepDef::While { steps: inner, .. } => {
+                    out.extend(Self::flatten_steps_for_persistence(inner));
+                }
+                _ => {}
+            }
+        }
+        out
     }
 
     /// 校验 Pipeline 定义
@@ -884,5 +981,80 @@ steps:
 "#;
         let pipeline = PipelineDef::from_yaml(yaml).unwrap();
         assert!(pipeline.validate().is_err());
+    }
+
+    #[test]
+    fn test_branch_is_reserved_param_name() {
+        let yaml = r#"
+name: bad
+params:
+  - name: BRANCH
+    type: string
+steps:
+  - type: print
+    name: p
+    message: hi
+"#;
+        let pipeline = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(pipeline.validate().is_err());
+    }
+
+    #[test]
+    fn test_flatten_steps_for_persistence_order() {
+        let yaml = r#"
+name: flatten
+steps:
+  - type: print
+    name: s1
+    message: start
+  - type: while
+    name: loop1
+    condition: '${loop_index} != "2"'
+    steps:
+      - type: print
+        name: loop1-body
+        message: tick
+  - type: if
+    name: gate
+    condition: '${FLAG} == "yes"'
+    then_steps:
+      - type: shell
+        name: gate-build
+        script: echo build
+      - type: deploy
+        name: gate-deploy
+        namespace: sunmao
+        deployment: app
+        image_overrides:
+          - container: app
+            image: img:1
+    else_steps:
+      - type: print
+        name: gate-skip
+        message: skipped
+  - type: for_each
+    name: fe
+    items: "a,b"
+    steps:
+      - type: print
+        name: fe-inner
+        message: "${item}"
+"#;
+        let pipeline = PipelineDef::from_yaml(yaml).unwrap();
+        let flat = PipelineDef::flatten_steps_for_persistence(&pipeline.steps);
+        let names: Vec<(&str, &str)> = flat.iter().map(|(n, t)| (n.as_str(), t.as_str())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("s1", "print"),
+                ("loop1", "while"),
+                ("loop1-body", "print"),
+                ("gate", "if"),
+                ("gate-build", "shell"),
+                ("gate-deploy", "deploy"),
+                ("gate-skip", "print"),
+                ("fe", "for_each"),
+            ]
+        );
     }
 }

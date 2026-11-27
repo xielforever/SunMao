@@ -8,6 +8,15 @@ use crate::app_state::AppState;
 use sunmao_shared::dto::{RecentBuildItem, StatsResponse};
 use sunmao_shared::error::AppResult;
 
+const RECENT_BUILDS_SQL: &str = r#"SELECT b.id, b.pipeline_id, pl.project_id, b.number, b.status, b.branch, b.triggered_by,
+                  b.started_at, b.finished_at, b.created_at,
+                  pl.name AS pipeline_name, pr.name AS project_name
+           FROM builds b
+           JOIN pipelines pl ON pl.id = b.pipeline_id
+           JOIN projects pr ON pr.id = pl.project_id
+           ORDER BY b.created_at DESC
+           LIMIT 10"#;
+
 /// GET /api/stats
 ///
 /// 返回 Dashboard 聚合统计数据：项目/管道数量、今日构建数、运行中/待审批数、
@@ -66,16 +75,7 @@ pub async fn get_stats(State(state): State<AppState>) -> AppResult<Json<StatsRes
         Option<chrono::DateTime<chrono::Utc>>,
         chrono::DateTime<chrono::Utc>,
         String, String,
-    )>(
-        r#"SELECT b.id, b.pipeline_id, p.project_id, b.number, b.status, b.branch, b.triggered_by,
-                  b.started_at, b.finished_at, b.created_at,
-                  pl.name AS pipeline_name, pr.name AS project_name
-           FROM builds b
-           JOIN pipelines pl ON pl.id = b.pipeline_id
-           JOIN projects pr ON pr.id = pl.project_id
-           ORDER BY b.created_at DESC
-           LIMIT 10"#
-    )
+    )>(RECENT_BUILDS_SQL)
     .fetch_all(&state.db)
     .await?;
 
@@ -98,4 +98,16 @@ pub async fn get_stats(State(state): State<AppState>) -> AppResult<Json<StatsRes
         success_rate_30d,
         recent_builds,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RECENT_BUILDS_SQL;
+
+    #[test]
+    fn recent_builds_sql_uses_declared_pipeline_alias() {
+        assert!(RECENT_BUILDS_SQL.contains("JOIN pipelines pl"));
+        assert!(RECENT_BUILDS_SQL.contains("pl.project_id"));
+        assert!(!RECENT_BUILDS_SQL.contains(" p.project_id"));
+    }
 }

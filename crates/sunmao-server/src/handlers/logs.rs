@@ -44,8 +44,8 @@ pub async fn stream_logs(
     let is_terminal = matches!(build_status.as_str(), "success" | "failed" | "cancelled");
 
     let stream: BoxStream<'static, Result<Event, Infallible>> = if is_terminal {
-        let steps = sqlx::query_as::<_, (String, String)>(
-            "SELECT step_name, log_output FROM build_steps WHERE build_id = $1 ORDER BY step_order"
+        let steps = sqlx::query_as::<_, (String, String, String, i16, bool)>(
+            "SELECT step_name, status, log_output, step_order, started_at IS NOT NULL FROM build_steps WHERE build_id = $1 ORDER BY step_order"
         )
         .bind(build_id)
         .fetch_all(&state.db)
@@ -53,14 +53,41 @@ pub async fn stream_logs(
 
         let success = build_status == "success";
         Box::pin(async_stream::stream! {
-            for (step_name, log_output) in &steps {
-                if !log_output.is_empty() {
-                    let escaped = serde_json::to_string(log_output).unwrap_or_default();
+            for (step_name, status, log_output, step_order, has_started) in &steps {
+                let escaped_name = serde_json::to_string(step_name).unwrap_or_else(|_| "\"\"".to_string());
+                if status == "skipped" {
                     let data = format!(
-                        "{{\"build_id\":\"{}\",\"step_name\":\"{}\",\"content\":{}}}",
-                        build_id, step_name, escaped
+                        "{{\"build_id\":\"{}\",\"step_name\":{},\"step_order\":{}}}",
+                        build_id, escaped_name, step_order
                     );
-                    yield Ok(Event::default().event("log").data(data));
+                    yield Ok(Event::default().event("step_skipped").data(data));
+                } else {
+                    let should_emit_lifecycle = *has_started
+                        || matches!(status.as_str(), "success" | "failed" | "running" | "waiting")
+                        || !log_output.is_empty();
+                    if should_emit_lifecycle {
+                        let start_data = format!(
+                            "{{\"build_id\":\"{}\",\"step_name\":{},\"step_order\":{}}}",
+                            build_id, escaped_name, step_order
+                        );
+                        yield Ok(Event::default().event("step_started").data(start_data));
+                    }
+                    if !log_output.is_empty() {
+                        let escaped = serde_json::to_string(log_output).unwrap_or_default();
+                        let data = format!(
+                            "{{\"build_id\":\"{}\",\"step_name\":{},\"content\":{}}}",
+                            build_id, escaped_name, escaped
+                        );
+                        yield Ok(Event::default().event("log").data(data));
+                    }
+                    if status == "success" || status == "failed" || (*has_started && status == "cancelled") {
+                        let step_ok = status == "success";
+                        let finish_data = format!(
+                            "{{\"build_id\":\"{}\",\"step_name\":{},\"success\":{}}}",
+                            build_id, escaped_name, step_ok
+                        );
+                        yield Ok(Event::default().event("step_finished").data(finish_data));
+                    }
                 }
             }
             let data = format!("{{\"build_id\":\"{}\",\"success\":{}}}", build_id, success);

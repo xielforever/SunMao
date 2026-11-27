@@ -5,5 +5,6 @@
 pub mod app_state;
 pub mod handlers;
 pub mod middleware;
+pub mod nacos;
 pub mod router;
 pub mod worker;

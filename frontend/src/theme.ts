@@ -88,11 +88,29 @@ export const tintStyle = (tone: ToneName): CSSProperties => ({
  * 色值取自 Apple dark mode 系统色，仅供 LogViewer 引用，不参与浅色主题。
  */
 export const logTheme = {
-  bg: '#1c1c1e', // 终端面板背景（Apple 深色近黑）
+  bg: '#1c1c1e', // 终端面板主背景（Apple 深色近黑）
+  surface: '#23262e', // 步骤折叠块背景
+  surfaceError: '#2a1a1c', // 失败步骤折叠块背景
+  pillBg: 'rgba(255, 255, 255, 0.08)', // 终端微胶囊半透明底色
+  hoverBg: 'rgba(255, 255, 255, 0.05)', // 终端行 / 折叠头悬停态
+  backdropFullscreen: 'rgba(18, 19, 24, 0.96)', // 全屏遮罩背景
+  border: 'rgba(255, 255, 255, 0.08)', // 终端与步骤卡片描边
+  borderSubtle: 'rgba(255, 255, 255, 0.05)', // 步内操作条细分割线
+  borderError: 'rgba(255, 105, 97, 0.55)', // 失败步骤高亮描边
+  shadowInset: 'inset 0 1px 3px rgba(0, 0, 0, 0.4)', // 终端内凹阴影
   text: '#e5e5ea', // 终端正文文字
+  textStrong: '#f5f5f7', // 步骤标题高对比度白字
+  textSecondary: '#a1a1a6', // 次级说明（类型胶囊 / 行数耗时 / 全屏顶栏文字）
+  textMuted: '#8e8e93', // 弱化信息（已跳过 / 相对时间戳 / 空态）
+  lineNumber: '#6e6e73', // 行号列颜色
+  accent: '#64d2ff', // 终端强调蓝（复制操作 / 迭代徽标 / 选中行号）
+  accentBg: 'rgba(10, 132, 255, 0.2)', // 迭代徽标及锚点底色
+  accentBorder: '#0a84ff', // 锚点锁定左侧色条
   success: '#30d158', // 步骤 / 构建成功（dark mode green）
+  warning: '#ffd60a', // 警告日志文字（dark mode yellow）
   error: '#ff6961', // 步骤 / 构建失败（dark mode red）
   highlight: '#ffd60a', // 搜索关键词高亮底色（dark mode yellow）
+  highlightActive: '#ff9f0a', // 当前激活搜索命中底色（dark mode orange）
   highlightBg: 'rgba(255, 214, 10, 0.15)', // 当前搜索命中行底色（highlight 的淡色变体）
 } as const;
 
@@ -108,9 +126,17 @@ export const tokens = {
   // 标题/展示：Manrope（仅拉丁，中文回退 Noto）
   fontFamilyHeading:
     "'Manrope Variable', 'Inter Variable', 'Noto Sans SC', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif",
-  // 等宽：编号 / SHA / 时长 / 日志
+  // 等宽：编号 / SHA / 时长 / 日志（与 global.css --sm-font-mono 完全一致）
   fontFamilyMono:
-    "'JetBrains Mono Variable', 'SF Mono', 'Noto Sans SC', ui-monospace, Menlo, Consolas, monospace",
+    "'JetBrains Mono Variable', 'SF Mono', 'Roboto Mono', 'Noto Sans SC', ui-monospace, Menlo, Consolas, monospace",
+  fontSize: {
+    xs: 12,
+    sm: 13,
+    base: 14,
+    lg: 16,
+    xl: 22,
+  },
+  radiusXs: 6,
   radiusSm: 10,
   radius: 14,
   radiusLg: 20,

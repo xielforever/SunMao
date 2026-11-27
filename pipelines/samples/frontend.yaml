@@ -1,0 +1,57 @@
+name: frontend-sample
+params:
+  - name: IMAGE
+    type: string
+    required: true
+  - name: SERVER
+    type: string
+    required: true
+steps:
+  - type: print
+    name: start
+    message: "frontend sample ${IMAGE}"
+  - type: git_clone
+    name: clone
+    url: ""
+    workspace: true
+  - type: kaniko_build
+    name: build
+    dockerfile: examples/frontend/Dockerfile
+    context: examples/frontend
+    destination: ${IMAGE}
+    credential: registry
+    workspace: true
+  - type: shell
+    name: compile
+    image: node:22-alpine
+    workspace: true
+    script: |
+      cd examples/frontend && npm run build && cp dist/index.html ../../index.html
+  - type: ssh_deploy
+    name: deploy-server
+    credential: deploy-ssh
+    user: deploy
+    hosts: ["${SERVER}"]
+    workspace: true
+    artifact:
+      src: index.html
+      dest: /opt/frontend-sample/index.html
+    hooks:
+      deploy: "test -f /opt/frontend-sample/index.html"
+  - type: container_deploy
+    name: deploy-container
+    image: ${IMAGE}
+    container_name: frontend-sample
+  - type: deploy
+    name: deploy-k8s
+    namespace: sunmao-samples
+    deployment: frontend-sample
+    image_overrides:
+      - container: app
+        image: ${IMAGE}
+  - type: health_check
+    name: verify-k8s
+    namespace: sunmao-samples
+    deployment: frontend-sample
+    http_url: http://frontend-sample.sunmao-samples.svc/
+    timeout_secs: 180

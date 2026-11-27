@@ -10,16 +10,9 @@
 //!   `${A} == "x" && ${B} != "y"`、括号、函数调用（如 `from_json(...)`）。
 
 use minijinja::value::Value;
-use regex::Regex;
 use std::collections::HashMap;
-use std::sync::LazyLock;
 
 use super::engine;
-
-/// 环境变量替换正则：匹配 `${VAR_NAME}`
-static ENV_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap()
-});
 
 /// `when` 条件求值结果
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,12 +29,7 @@ pub enum WhenResult {
 ///
 /// 与原 `runner::substitute_env` 行为一致。
 pub fn substitute_env(s: &str, env: &HashMap<String, String>) -> String {
-    ENV_PATTERN
-        .replace_all(s, |caps: &regex::Captures| {
-            let key = &caps[1];
-            env.get(key).cloned().unwrap_or_else(|| caps[0].to_string())
-        })
-        .to_string()
+    sunmao_plan::substitute_env(s, env)
 }
 
 /// 求值 `when` 条件
@@ -80,57 +68,50 @@ pub fn eval_condition(expr: &str, env: &HashMap<String, String>) -> Result<bool,
 /// 将表达式中的 `${VAR}` 重写为 Jinja 可识别的 `VAR`（带反斜杠转义以外的简单变量名）。
 /// 字符串字面量内（双引号 / 单引号之间）的 `${VAR}` 保持原样，让 minijinja 当字面量处理。
 fn rewrite_dollar_to_var(expr: &str) -> String {
-    let bytes = expr.as_bytes();
     let mut out = String::with_capacity(expr.len());
-    let mut in_str: Option<u8> = None;
+    let mut in_str: Option<char> = None;
+    let mut escaped = false;
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
+    while i < expr.len() {
+        let ch = expr[i..].chars().next().expect("valid utf-8 boundary");
         if let Some(q) = in_str {
-            out.push(c as char);
-            if c == q {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
                 in_str = None;
             }
-            i += 1;
+            i += ch.len_utf8();
             continue;
         }
-        if c == b'"' || c == b'\'' {
-            in_str = Some(c);
-            out.push(c as char);
-            i += 1;
+        if ch == '"' || ch == '\'' {
+            in_str = Some(ch);
+            out.push(ch);
+            i += ch.len_utf8();
             continue;
         }
-        if c == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            // 找到匹配的 '}'
+        if expr[i..].starts_with("${") {
             let start = i + 2;
-            let mut j = start;
-            while j < bytes.len() && bytes[j] != b'}' {
-                j += 1;
-            }
-            if j < bytes.len() {
-                // 取变量名，去掉可能的默认值（minijinja 自身支持）
-                let var_expr = &expr[start..j];
-                // 简化：仅保留纯标识符部分；含 . / [ / | 的复杂表达式保持原样
-                let mut name_end = 0;
-                for (idx, ch) in var_expr.char_indices() {
-                    if ch.is_ascii_alphanumeric() || ch == '_' {
-                        name_end = idx + ch.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                if name_end > 0 && name_end == var_expr.len() {
-                    out.push_str(&var_expr[..name_end]);
+            if let Some(rel_end) = expr[start..].find('}') {
+                let end = start + rel_end;
+                let var_expr = &expr[start..end];
+                let is_ident = !var_expr.is_empty()
+                    && var_expr
+                        .chars()
+                        .all(|vch| vch.is_ascii_alphanumeric() || vch == '_');
+                if is_ident {
+                    out.push_str(var_expr);
                 } else {
-                    // 复杂表达式，保持原样 ${...}
-                    out.push_str(&expr[i..=j]);
+                    out.push_str(&expr[i..=end]);
                 }
-                i = j + 1;
+                i = end + 1;
                 continue;
             }
         }
-        out.push(c as char);
-        i += 1;
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -156,38 +137,7 @@ fn contains_advanced_syntax(expr: &str) -> bool {
 
 /// 旧版条件求值逻辑（保持与 runner.rs 迁移前完全一致）
 fn eval_legacy(e: &str, env: &HashMap<String, String>) -> Result<bool, String> {
-    // 先匹配 != 再匹配 ==
-    if let Some(pos) = e.find("!=") {
-        let l = substitute_env(&e[..pos], env);
-        let r = strip_quotes(e[pos + 2..].trim());
-        let r = substitute_env(&r, env);
-        return Ok(l.trim() != r.trim());
-    }
-    if let Some(pos) = e.find("==") {
-        let l = substitute_env(&e[..pos], env);
-        let r = strip_quotes(e[pos + 2..].trim());
-        let r = substitute_env(&r, env);
-        return Ok(l.trim() == r.trim());
-    }
-    // 无比较运算符：真值判断
-    let v = substitute_env(e, env);
-    if v.contains("${") {
-        return Err(format!("unresolved variable in condition: {}", e));
-    }
-    let t = v.trim();
-    Ok(!t.is_empty() && t != "false" && t != "0")
-}
-
-/// 去除字符串首尾的成对引号
-fn strip_quotes(s: &str) -> String {
-    let s = s.trim();
-    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
-        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
-    {
-        s[1..s.len() - 1].to_string()
-    } else {
-        s.to_string()
-    }
+    sunmao_plan::eval_legacy(e, env)
 }
 
 fn truthy(s: &str) -> bool {
@@ -226,6 +176,18 @@ mod tests {
         let e = env(&[("BRANCH", "feature/x")]);
         assert!(eval_condition(r#"${BRANCH} != "main""#, &e).unwrap());
         assert!(!eval_condition(r#"${BRANCH} != "feature/x""#, &e).unwrap());
+    }
+
+    #[test]
+    fn sample_if_and_while_conditions() {
+        let skipped = env(&[("SKIP", "true")]);
+        assert!(!eval_condition(r#"${SKIP} != "true""#, &skipped).unwrap());
+        let run = env(&[("SKIP", "false")]);
+        assert!(eval_condition(r#"${SKIP} != "true""#, &run).unwrap());
+        let first = env(&[("loop_index", "0")]);
+        assert!(eval_condition(r#"${loop_index} != "1""#, &first).unwrap());
+        let stop = env(&[("loop_index", "1")]);
+        assert!(!eval_condition(r#"${loop_index} != "1""#, &stop).unwrap());
     }
 
     #[test]
@@ -283,5 +245,15 @@ mod tests {
     fn substitute_env_unchanged() {
         let e = env(&[("A", "1")]);
         assert_eq!(substitute_env("${A}-${B}", &e), "1-${B}");
+    }
+
+    #[test]
+    fn eval_condition_preserves_utf8_literals() {
+        let e = env(&[("STAGE", "生产发布"), ("OK", "true")]);
+        assert!(eval_condition(r#"${STAGE} == "生产发布" and ${OK} == "true""#, &e).unwrap());
+        assert_eq!(
+            substitute_env("执行阶段：${STAGE}", &e),
+            "执行阶段：生产发布"
+        );
     }
 }

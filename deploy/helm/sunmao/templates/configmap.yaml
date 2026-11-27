@@ -1,0 +1,50 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "sunmao.fullname" . }}-config
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "sunmao.labels" . | nindent 4 }}
+data:
+  production.toml: |
+    [server]
+    host = "0.0.0.0"
+    port = {{ .Values.server.port }}
+
+    [database]
+    max_connections = {{ .Values.config.database.maxConnections }}
+    min_connections = {{ .Values.config.database.minConnections }}
+
+    [executor]
+    work_dir = {{ .Values.config.executor.workDir | quote }}
+    kaniko_image = {{ .Values.config.executor.kanikoImage | quote }}
+    git_image = {{ .Values.config.executor.gitImage | quote }}
+    build_namespace = {{ include "sunmao.buildNamespace" . | quote }}
+    max_concurrent = {{ .Values.config.executor.maxConcurrent }}
+    image_pull_secret = {{ .Values.config.executor.imagePullSecret | default "" | quote }}
+
+    [gitee]
+    api_base = {{ .Values.config.gitee.apiBase | quote }}
+
+    [swr]
+    region = {{ .Values.config.swr.region | quote }}
+    registry = {{ .Values.config.swr.registry | quote }}
+    organization = {{ .Values.config.swr.organization | quote }}
+
+    [auth]
+    enabled = {{ .Values.config.auth.enabled }}
+    token_expiry_secs = {{ .Values.config.auth.tokenExpirySecs }}
+
+    [nacos]
+    enabled = {{ .Values.config.nacos.enabled }}
+    server_addr = {{ .Values.config.nacos.serverAddr | quote }}
+    {{- if .Values.config.nacos.grpcPort }}
+    grpc_port = {{ int .Values.config.nacos.grpcPort }}
+    {{- end }}
+    namespace = {{ .Values.config.nacos.namespace | quote }}
+    group = {{ .Values.config.nacos.group | quote }}
+    data_id = {{ .Values.config.nacos.dataId | quote }}
+    service_name = {{ .Values.config.nacos.serviceName | quote }}
+    config_enabled = {{ .Values.config.nacos.configEnabled }}
+    register_enabled = {{ .Values.config.nacos.registerEnabled }}
+    fail_fast = {{ .Values.config.nacos.failFast }}

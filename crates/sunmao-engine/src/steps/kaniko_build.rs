@@ -43,6 +43,33 @@ pub struct KanikoBuildParams {
     pub git_repo: Option<String>,
     /// Git 镜像（用于 initContainer）
     pub git_image: Option<String>,
+    /// 共享工作区宿主机路径（无 git_repo 且启用 workspace 时挂载到 /workspace）
+    pub workspace_host_path: Option<String>,
+    /// 指定调度节点名（确保与共享工作区 Pod 同节点）
+    pub node_name: Option<String>,
+}
+
+/// 将相对工作区路径映射为容器内 `/workspace` 路径
+fn resolve_workspace_context(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("dir://") {
+        return trimmed.to_string();
+    }
+    let rel = trimmed.trim_start_matches("./").trim_matches('/');
+    if rel.is_empty() || rel == "." {
+        "dir:///workspace".to_string()
+    } else {
+        format!("dir:///workspace/{rel}")
+    }
+}
+
+fn resolve_workspace_dockerfile(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('/') {
+        return trimmed.to_string();
+    }
+    let rel = trimmed.trim_start_matches("./");
+    format!("/workspace/{rel}")
 }
 
 /// 执行 Kaniko 构建
@@ -58,24 +85,30 @@ pub async fn execute(
     params: &KanikoBuildParams,
     log: &mut LogCapture,
 ) -> anyhow::Result<Option<CommitInfo>> {
-    let pod_name = format!("kaniko-{}", &params.build_id.to_string()[..8]);
+    let rand_suffix = &Uuid::new_v4().simple().to_string()[..6];
+    let pod_name = format!("kaniko-{}-{}", &params.build_id.to_string()[..8], rand_suffix);
 
     log.append(&format!("[kaniko] Creating build pod: {}\n", pod_name));
     log.append(&format!("[kaniko] Destination: {}\n", params.destination));
-    log.append(&format!("[kaniko] Dockerfile: {}\n", params.dockerfile));
 
-    // Determine context: use dir:///workspace if git_repo is specified
-    let context = if params.git_repo.is_some() {
+    // Determine context & dockerfile
+    let (context, dockerfile) = if params.git_repo.is_some() {
         log.append(&format!("[kaniko] Git repo: {}\n", params.git_repo.as_ref().unwrap()));
-        "dir:///workspace".to_string()
+        ("dir:///workspace".to_string(), params.dockerfile.clone())
+    } else if params.workspace_host_path.is_some() {
+        let ctx = resolve_workspace_context(&params.context);
+        let df = resolve_workspace_dockerfile(&params.dockerfile);
+        log.append(&format!("[kaniko] Shared workspace context: {}\n", ctx));
+        (ctx, df)
     } else {
         log.append(&format!("[kaniko] Context: {}\n", params.context));
-        params.context.clone()
+        (params.context.clone(), params.dockerfile.clone())
     };
+    log.append(&format!("[kaniko] Dockerfile: {}\n", dockerfile));
 
     // 构建 Kaniko 参数
     let args = vec![
-        format!("--dockerfile={}", params.dockerfile),
+        format!("--dockerfile={}", dockerfile),
         format!("--destination={}", params.destination),
         format!("--context={}", context),
         "--cache=true".to_string(),
@@ -98,6 +131,8 @@ pub async fn execute(
         Some(&params.branch),
         params.git_image.as_deref(),
         params.swr_secret_name.as_deref(),
+        params.workspace_host_path.as_deref(),
+        params.node_name.as_deref(),
     );
 
     kube.create_pod(&params.namespace, &pod).await.map_err(|e| {

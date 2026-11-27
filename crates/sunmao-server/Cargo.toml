@@ -36,6 +36,8 @@ async-stream = { workspace = true }
 futures-util = { workspace = true }
 jsonwebtoken = { workspace = true }
 reqwest = { workspace = true }
+nacos-sdk = { workspace = true }
+async-trait = { workspace = true }
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

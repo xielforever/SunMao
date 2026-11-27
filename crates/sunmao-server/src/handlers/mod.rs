@@ -6,6 +6,7 @@ pub mod audit_logs;
 pub mod auth;
 pub mod builds;
 pub mod credentials;
+pub mod environments;
 pub mod gitee;
 pub mod health;
 pub mod logs;

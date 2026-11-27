@@ -21,7 +21,7 @@ pub async fn list(
         .fetch_one(&state.db)
         .await?;
 
-    let rows = sqlx::query_as::<_, Credential>(
+    let mut rows = sqlx::query_as::<_, Credential>(
         "SELECT id, name, cred_type, data, created_at FROM credentials ORDER BY created_at DESC LIMIT $1 OFFSET $2"
     )
     .bind(pagination.limit())
@@ -29,9 +29,109 @@ pub async fn list(
     .fetch_all(&state.db)
     .await?;
 
+    backfill_missing_account_urls(&state, &mut rows).await;
+
     let items = rows.into_iter().map(CredentialResponse::from).collect();
 
     Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
+}
+
+/// 为早期创建、尚未记录 `account_url` 的 GitHub/Gitee 凭证做一次懒回填（最多并发 5 条，单条超时 5s）。
+async fn backfill_missing_account_urls(state: &AppState, rows: &mut [Credential]) {
+    let enc_key = sunmao_shared::crypto::load_encryption_key();
+    let api_base = state.config.gitee.api_base.clone();
+
+    let mut targets: Vec<(usize, Uuid, String, String)> = Vec::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if targets.len() >= 5 {
+            break;
+        }
+        if !matches!(row.cred_type.as_str(), "github_token" | "gitee_token") {
+            continue;
+        }
+        let has_url = row
+            .data
+            .get("account_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_some();
+        if has_url {
+            continue;
+        }
+        let mut decrypted = row.data.clone();
+        if let Some(ref key) = enc_key {
+            if sunmao_shared::crypto::decrypt_sensitive_fields(&mut decrypted, key).is_err() {
+                continue;
+            }
+        }
+        if let Some(token) = decrypted
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+        {
+            targets.push((idx, row.id, row.cred_type.clone(), token.to_string()));
+        }
+    }
+
+    if targets.is_empty() {
+        return;
+    }
+
+    let results = futures_util::future::join_all(targets.into_iter().map(|(idx, id, orig_type, token)| {
+        let api_base = api_base.clone();
+        async move {
+            let effective_type = crate::handlers::gitee::effective_git_cred_type(&orig_type, &token).to_string();
+            let url = crate::handlers::gitee::lookup_account_url(&api_base, &effective_type, &token).await;
+            (idx, id, orig_type, effective_type, url)
+        }
+    }))
+    .await;
+
+    for (idx, id, orig_type, effective_type, url) in results {
+        let Some(url) = url else { continue };
+        let upgraded = effective_type != orig_type;
+        let persisted = if upgraded {
+            sqlx::query(
+                "UPDATE credentials
+                 SET cred_type = $2,
+                     data = jsonb_set(
+                         jsonb_set(data, '{account_url}', to_jsonb($3::text), true),
+                         '{username}',
+                         CASE
+                             WHEN NULLIF(BTRIM(COALESCE(data->>'username', '')), '') IS NULL
+                             THEN to_jsonb('x-access-token'::text)
+                             ELSE data->'username'
+                         END,
+                         true
+                     )
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&effective_type)
+            .bind(&url)
+            .execute(&state.db)
+            .await
+        } else {
+            sqlx::query(
+                "UPDATE credentials SET data = jsonb_set(data, '{account_url}', to_jsonb($2::text), true) WHERE id = $1",
+            )
+            .bind(id)
+            .bind(&url)
+            .execute(&state.db)
+            .await
+        };
+
+        if persisted.is_ok() {
+            if upgraded {
+                rows[idx].cred_type = effective_type;
+            }
+            if let Some(obj) = rows[idx].data.as_object_mut() {
+                obj.insert("account_url".to_string(), serde_json::Value::String(url));
+            }
+        }
+    }
 }
 
 /// POST /api/credentials
@@ -49,6 +149,35 @@ pub async fn create(
 
     // 加密敏感字段（如果配置了加密密钥）
     let mut data = req.data.clone();
+    let mut cred_type = req.cred_type.trim().to_string();
+    if matches!(cred_type.as_str(), "github_token" | "gitee_token") {
+        let token = data
+            .get("token")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(token) = token {
+            cred_type = crate::handlers::gitee::effective_git_cred_type(&cred_type, &token).to_string();
+            if let Some(url) = crate::handlers::gitee::lookup_account_url(
+                &state.config.gitee.api_base,
+                &cred_type,
+                &token,
+            )
+            .await
+            {
+                data["account_url"] = serde_json::Value::String(url);
+            }
+        }
+    }
+    if cred_type == "github_token" {
+        let username = data
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if username.is_none() {
+            data["username"] = serde_json::Value::String("x-access-token".into());
+        }
+    }
     if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
         sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
             .map_err(|e| sunmao_shared::AppError::Internal(format!("encryption error: {}", e)))?;
@@ -60,7 +189,7 @@ pub async fn create(
            RETURNING id, name, cred_type, data, created_at"#
     )
     .bind(&req.name)
-    .bind(&req.cred_type)
+    .bind(&cred_type)
     .bind(&data)
     .fetch_one(&state.db)
     .await

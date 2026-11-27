@@ -1,0 +1,11 @@
+SunMao 已通过 Helm 部署完成！
+
+1. 查看 Pod 状态：
+   kubectl get pods -n {{ .Release.Namespace }}
+
+2. 本机端口映射访问（前端 + /api 代理）：
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sunmao.fullname" . }} 3000:{{ .Values.service.webPort }} 8088:{{ .Values.service.apiPort }}
+
+   访问地址：
+   - 前端界面：http://localhost:3000
+   - 后端直连：http://localhost:8088/healthz

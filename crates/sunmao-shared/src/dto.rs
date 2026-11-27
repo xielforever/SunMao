@@ -363,15 +363,62 @@ pub struct CredentialResponse {
     pub id: Uuid,
     pub name: String,
     pub cred_type: String,
+    /// 代码托管账号地址，例如 `https://github.com/xielforever`。不含令牌。
+    pub account_url: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// 登记执行环境
+#[derive(Debug, Deserialize)]
+pub struct CreateExecutionEnvironmentRequest {
+    pub name: String,
+    pub kind: String,
+    pub docker_host: Option<String>,
+    #[serde(default)]
+    pub is_default: bool,
+}
+
+/// 执行环境响应
+#[derive(Debug, Serialize)]
+pub struct ExecutionEnvironmentResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub docker_host: Option<String>,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse {
+    fn from(row: crate::models::ExecutionEnvironment) -> Self {
+        Self {
+            id: row.id,
+            name: row.name,
+            kind: row.kind,
+            docker_host: row.docker_host,
+            is_default: row.is_default,
+            created_at: row.created_at,
+        }
+    }
 }
 
 impl From<crate::models::Credential> for CredentialResponse {
     fn from(c: crate::models::Credential) -> Self {
+        let account_url = ["account_url", "repo_url", "registry"]
+            .iter()
+            .find_map(|key| {
+                c.data
+                    .get(*key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|url| !url.is_empty())
+                    .map(str::to_string)
+            });
         Self {
             id: c.id,
             name: c.name,
             cred_type: c.cred_type,
+            account_url,
             created_at: c.created_at,
         }
     }

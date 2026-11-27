@@ -39,6 +39,7 @@ export const TOP_LEVEL_FIELDS: FieldDoc[] = [
   { name: 'description', type: 'string', required: false, desc: 'Pipeline 描述' },
   { name: 'params', type: 'ParamDef[]', required: false, desc: '构建参数声明，触发时校验并注入为环境变量' },
   { name: 'env', type: 'map<string,string>', required: false, desc: '全局环境变量，可在字段中用 ${KEY} 引用' },
+  { name: 'environment', type: 'string', required: false, desc: '点名执行环境。留空则跟随 SunMao 部署环境：有集群用当前集群，只有 Docker 用本机 Docker，都没有用主机。本地/远程 Docker 只在没有集群或点名时使用' },
   { name: 'steps', type: 'StepDef[]', required: true, desc: '步骤列表，按顺序执行；同 parallel_group 的相邻步骤并行' },
 ];
 
@@ -323,6 +324,75 @@ export const STEP_DOCS: StepDoc[] = [
       user: deploy
       hosts: \${host}
       artifact: { src: app, dest: /opt/app/app }`,
+  },
+  {
+    type: 'print',
+    title: '打印',
+    stage: '语法',
+    summary: '把消息写入构建日志。message 在执行前做 ${VAR} 参数替换。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'message', type: 'string', required: true, desc: '要打印的消息，可含 ${VAR}' },
+    ],
+    example: `- type: print
+  name: start
+  message: "build \${BUILD_NUMBER}"`,
+  },
+  {
+    type: 'if',
+    title: '条件分支',
+    stage: '语法',
+    summary: '条件为真只执行 then_steps，否则只执行 else_steps。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'condition', type: 'string', required: true, desc: '条件表达式，如 ${FLAG} == "yes"' },
+      { name: 'then_steps', type: 'StepDef[]', required: false, desc: '条件为真时执行的步骤' },
+      { name: 'else_steps', type: 'StepDef[]', required: false, desc: '条件为假时执行的步骤' },
+    ],
+    example: `- type: if
+  name: branch
+  condition: '\${SKIP} != "true"'
+  then_steps:
+    - type: print
+      name: taken
+      message: then
+  else_steps:
+    - type: print
+      name: skipped
+      message: else`,
+  },
+  {
+    type: 'while',
+    title: 'while 循环',
+    stage: '语法',
+    summary: '条件为真时重复执行，变假后停止。每次迭代提供 loop_index，超过 100 次失败。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'condition', type: 'string', required: true, desc: '循环条件，可用 ${loop_index}' },
+      { name: 'steps', type: 'StepDef[]', required: true, desc: '循环体' },
+    ],
+    example: `- type: while
+  name: loop
+  condition: '\${loop_index} != "1"'
+  steps:
+    - type: print
+      name: tick
+      message: "i=\${loop_index}"`,
+  },
+  {
+    type: 'container_deploy',
+    title: '容器部署',
+    stage: '部署',
+    summary: '在 Docker 档把镜像启动为容器。远程 Docker 需流水线点名对应环境。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名' },
+      { name: 'image', type: 'string', required: true, desc: '要启动的镜像' },
+      { name: 'container_name', type: 'string', required: false, desc: '容器名，默认 sunmao-<步骤名>' },
+    ],
+    example: `- type: container_deploy
+  name: deploy-container
+  image: \${IMAGE}
+  container_name: app`,
   },
 ];
 

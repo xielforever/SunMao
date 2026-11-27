@@ -40,6 +40,12 @@
     ui-monospace, Menlo, Consolas, monospace;
 
   /* 度量 */
+  --sm-font-size-xs: 12px;
+  --sm-font-size-sm: 13px;
+  --sm-font-size-base: 14px;
+  --sm-font-size-lg: 16px;
+  --sm-font-size-xl: 22px;
+  --sm-radius-xs: 6px;
   --sm-radius-sm: 10px;
   --sm-radius: 14px;
   --sm-radius-lg: 20px;
@@ -51,6 +57,14 @@
   --sm-space-md: 16px;
   --sm-space-lg: 24px;
   --sm-space-xl: 32px;
+
+  /* 深色终端日志层 token —— 与 theme.ts logTheme 对齐 */
+  --sm-log-bg: #1c1c1e;
+  --sm-log-hover-bg: rgba(255, 255, 255, 0.05);
+  --sm-log-highlight: #ffd60a;
+  --sm-log-highlight-active: #ff9f0a;
+  --sm-log-anchor-bg: rgba(10, 132, 255, 0.2);
+  --sm-log-anchor-border: #0a84ff;
 }
 
 *,
@@ -83,6 +97,13 @@ body {
     radial-gradient(at 78% 82%, rgba(52, 199, 89, 0.18) 0px, transparent 46%),
     radial-gradient(at 20% 88%, rgba(255, 159, 10, 0.16) 0px, transparent 44%);
   background-attachment: fixed;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 /* 标题层级：去掉浏览器默认外边距，交由布局控制 */
@@ -266,4 +287,105 @@ h6.ant-typography {
 /* Step card hover actions */
 .step-card:hover .step-actions {
   display: flex !important;
+}
+
+/* ------------------------------------------------------------------
+ * 构建日志查看器（原生 <details> 手风琴、离屏延迟渲染、无损高亮）
+ * ------------------------------------------------------------------ */
+.sm-build-grid {
+  display: grid;
+  grid-template-columns: 280px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .sm-build-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+summary.sm-log-summary {
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: var(--sm-space-sm);
+  padding: var(--sm-space-sm) 12px;
+  cursor: pointer;
+  user-select: none;
+  font-size: var(--sm-font-size-xs);
+  font-family: var(--sm-font-ui);
+  border-radius: var(--sm-radius-sm);
+}
+
+summary.sm-log-summary::-webkit-details-marker {
+  display: none;
+}
+
+summary.sm-log-summary:hover {
+  background: var(--sm-log-hover-bg);
+}
+
+summary.sm-log-summary::before {
+  content: '';
+  inline-size: 14px;
+  block-size: 14px;
+  flex-shrink: 0;
+  background-color: currentColor;
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4.22 5.47a.75.75 0 0 1 1.06 0L8 8.19l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 6.53a.75.75 0 0 1 0-1.06Z'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath fill='black' d='M4.22 5.47a.75.75 0 0 1 1.06 0L8 8.19l2.72-2.72a.75.75 0 1 1 1.06 1.06l-3.25 3.25a.75.75 0 0 1-1.06 0L4.22 6.53a.75.75 0 0 1 0-1.06Z'/%3E%3C/svg%3E")
+    no-repeat center / contain;
+  rotate: -90deg;
+}
+
+details.sm-log-details[open] > summary.sm-log-summary::before {
+  rotate: 0deg;
+}
+
+details.sm-log-details::details-content {
+  interpolate-size: allow-keywords;
+  overflow: clip;
+  contain: layout;
+}
+
+details.sm-log-details:not([open])::details-content {
+  block-size: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  summary.sm-log-summary::before {
+    transition: rotate 0.2s ease;
+  }
+  details.sm-log-details::details-content {
+    transition: block-size 0.25s ease-in-out, content-visibility 0.25s allow-discrete,
+      display 0.25s allow-discrete;
+  }
+}
+
+/* 仅对折线以下（idx >= 4）的重型步骤日志启用离屏延迟渲染 */
+.sm-log-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: auto none auto 160px;
+}
+
+/* CSS Custom Highlight API 搜索高亮（保留 ANSI span 颜色） */
+::highlight(sm-log-search) {
+  background-color: var(--sm-log-highlight);
+  color: var(--sm-log-bg);
+}
+
+::highlight(sm-log-search-active) {
+  background-color: var(--sm-log-highlight-active);
+  color: var(--sm-log-bg);
+  text-decoration: underline;
+}
+
+.sm-log-line:hover {
+  background: var(--sm-log-hover-bg);
+}
+
+.sm-log-line.is-anchored {
+  background: var(--sm-log-anchor-bg);
+  box-shadow: inset 2px 0 0 var(--sm-log-anchor-border);
 }

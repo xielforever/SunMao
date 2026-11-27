@@ -1,0 +1,99 @@
+name: go-full-ci-cd
+description: Go 测试项目全特性流水线（打印/Gitee检出/单测编译/共享工作区/分支检测/循环/if-else/Kaniko/K8s部署与健康检查）
+params:
+  - name: SKIP_IMAGE_BUILD
+    type: bool
+    default: "false"
+    description: 是否跳过镜像构建与 K8s 部署（走 else 分支）
+steps:
+  - type: print
+    name: go-print-context
+    message: "[sunmao-test-go] branch=${BRANCH} build=#${BUILD_NUMBER} skip=${SKIP_IMAGE_BUILD}"
+  - type: git_clone
+    name: go-git-clone
+    url: ""
+    workspace: true
+  - type: shell
+    name: go-test-compile
+    image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/golang:1.22-alpine
+    workspace: true
+    script: |
+      set -e
+      GOPROXY=https://goproxy.cn,direct go test -v ./...
+      CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o go-app .
+      cat <<'EOF' > Dockerfile.sunmao
+      FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:trixie-slim
+      WORKDIR /app
+      COPY go-app /app/app
+      EXPOSE 8080
+      ENV PORT=8080
+      ENTRYPOINT ["/app/app"]
+      EOF
+      cat <<'EOF' > build-meta.json.j2
+      {"project":"sunmao-test-go","branch":"{{ BRANCH }}","build":"{{ BUILD_NUMBER }}","commit":"{{ COMMIT_SHA_SHORT | default('none') }}"}
+      EOF
+  - type: render_template
+    name: go-render-meta
+    template: build-meta.json.j2
+    output: build-meta.json
+    workspace: true
+  - type: shell
+    name: go-verify-workspace
+    image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest
+    workspace: true
+    script: |
+      set -e
+      test -f go-app
+      test -f Dockerfile.sunmao
+      test -f build-meta.json
+      ls -lh go-app Dockerfile.sunmao build-meta.json
+      cat build-meta.json
+  - type: print
+    name: go-branch-is-master
+    when: '${BRANCH} == "master"'
+    message: "[branch-check] 当前是主干分支 master，已执行主干逻辑"
+  - type: print
+    name: go-branch-not-master
+    when: '${BRANCH} != "master"'
+    message: "[branch-check] 当前是非主干分支 ${BRANCH}"
+  - type: while
+    name: go-while-loop
+    condition: '${loop_index} != "2"'
+    steps:
+      - type: print
+        name: go-while-tick
+        message: "[while] sunmao-test-go iteration=${loop_index}"
+  - type: if
+    name: go-release-gate
+    condition: '${SKIP_IMAGE_BUILD} != "true"'
+    then_steps:
+      - type: kaniko_build
+        name: go-kaniko-build
+        dockerfile: Dockerfile.sunmao
+        context: .
+        destination: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-go:${BRANCH}-${BUILD_NUMBER}
+        credential: swr-pull-secret
+        workspace: true
+      - type: deploy
+        name: go-k8s-deploy
+        namespace: sunmao
+        deployment: sunmao-test-go
+        image_overrides:
+          - container: app
+            image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-go:${BRANCH}-${BUILD_NUMBER}
+      - type: health_check
+        name: go-health-check
+        namespace: sunmao
+        deployment: sunmao-test-go
+        http_url: http://sunmao-test-go.sunmao.svc:8080/healthz
+        timeout_secs: 180
+        poll_interval_secs: 5
+      - type: http_request
+        name: go-http-verify
+        url: http://sunmao-test-go.sunmao.svc:8080/healthz
+        method: GET
+        expect_status: 200
+    else_steps:
+      - type: print
+        name: go-release-skipped
+        message: "[else] SKIP_IMAGE_BUILD=true，跳过 Go 镜像构建与部署 (branch=${BRANCH})"

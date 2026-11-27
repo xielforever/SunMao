@@ -23,6 +23,7 @@ data:
     git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
     build_namespace = "sunmao-builds"
     max_concurrent = 3
+    image_pull_secret = "swr-pull-secret"
 
     [gitee]
     api_base = "https://gitee.com/api/v5"

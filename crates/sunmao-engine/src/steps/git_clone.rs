@@ -112,10 +112,14 @@ pub async fn execute(
     target_dir: &str,
     credential: Option<&GitCredential>,
     log: &mut LogCapture,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<crate::steps::kaniko_build::CommitInfo>> {
     let branch = branch.unwrap_or("master");
 
-    log.append(&format!("[git_clone] Cloning {} (branch: {})\n", url, branch));
+    log.append(&format!(
+        "[git_clone] Cloning {} (branch: {})\n",
+        redact_git_url(url),
+        branch
+    ));
     log.append(&format!("[git_clone] Target: {}\n", target_dir));
 
     // 创建目标目录
@@ -162,11 +166,11 @@ pub async fn execute(
                 cred.private_key.as_deref().unwrap_or(""),
             )
             .await?;
+            let key = key_path.to_string_lossy().replace('\\', "/");
             envs.insert(
                 "GIT_SSH_COMMAND".to_string(),
                 format!(
-                    "ssh -i {} -o StrictHostKeyChecking=no -o IdentitiesOnly=yes",
-                    key_path.to_string_lossy()
+                    "ssh -i \"{key}\" -o StrictHostKeyChecking=no -o IdentitiesOnly=yes"
                 ),
             );
             guard.push(key_path);
@@ -176,16 +180,7 @@ pub async fn execute(
 
     // 执行 git clone
     let mut cmd = Command::new("git");
-    cmd.args([
-        "clone",
-        "--depth",
-        "1",
-        "--branch",
-        branch,
-        "--single-branch",
-        &effective_url,
-        target_dir,
-    ]);
+    cmd.args(sunmao_plan::git_clone_args(&effective_url, branch, target_dir));
     for (k, v) in &envs {
         cmd.env(k, v);
     }
@@ -214,22 +209,52 @@ pub async fn execute(
         ));
     }
 
-    // 获取 commit SHA
+    // 获取 commit SHA 与提交信息
     let sha_output = Command::new("git")
         .args(["rev-parse", "HEAD"])
         .current_dir(target_dir)
         .output()
         .await;
 
+    let mut commit_sha = None;
     if let Ok(sha) = sha_output {
         if sha.status.success() {
-            let commit_sha = String::from_utf8_lossy(&sha.stdout).trim().to_string();
-            log.append(&format!("[git_clone] Commit: {}\n", commit_sha));
+            let s = String::from_utf8_lossy(&sha.stdout).trim().to_string();
+            if !s.is_empty() {
+                log.append(&format!("[git_clone] Commit: {}\n", s));
+                commit_sha = Some(s);
+            }
         }
     }
 
+    let commit_msg = if commit_sha.is_some() {
+        let msg_output = Command::new("git")
+            .args(["log", "-1", "--format=%s"])
+            .current_dir(target_dir)
+            .output()
+            .await;
+        match msg_output {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            }
+            _ => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
+    let commit_info = commit_sha.map(|sha| crate::steps::kaniko_build::CommitInfo {
+        sha,
+        message: commit_msg,
+    });
+
     log.append("[git_clone] Clone completed successfully.\n");
-    Ok(())
+    Ok(commit_info)
+}
+
+/// 去掉 `https://user:token@host/...` 里的用户信息，避免检出日志带出凭证。
+pub fn redact_git_url(url: &str) -> String {
+    sunmao_plan::redact_git_url(url)
 }
 
 /// 从日志文本中剥除可能出现的 token（防御性脱敏）
@@ -242,7 +267,11 @@ fn redact(text: &str, credential: Option<&GitCredential>) -> String {
             }
         }
     }
-    out
+    redact_userinfo_text(&out)
+}
+
+fn redact_userinfo_text(text: &str) -> String {
+    sunmao_plan::redact_git_text(text, None)
 }
 
 #[cfg(test)]
@@ -274,6 +303,18 @@ mod tests {
     }
 
     #[test]
+    fn test_redact_git_url_strips_userinfo() {
+        assert_eq!(
+            redact_git_url("https://oauth2:supersecret@github.com/x/y.git"),
+            "https://github.com/x/y.git"
+        );
+        assert_eq!(
+            redact_git_url("https://github.com/x/y.git"),
+            "https://github.com/x/y.git"
+        );
+    }
+
+    #[test]
     fn test_redact_token() {
         let cred = GitCredential {
             username: None,
@@ -283,5 +324,123 @@ mod tests {
         let red = redact("fatal: auth failed for supersecret\n", Some(&cred));
         assert!(!red.contains("supersecret"));
         assert!(red.contains("***"));
+    }
+
+    #[test]
+    fn test_redact_strips_userinfo_in_git_output() {
+        let red = redact(
+            "Cloning into 'y'...\nfatal: https://oauth2:supersecret@github.com/x/y.git\n",
+            None,
+        );
+        assert!(!red.contains("supersecret"));
+        assert!(red.contains("https://github.com/x/y.git"));
+    }
+
+    async fn run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .await
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn clones_requested_branch_without_leaking_token() {
+        let root = std::env::temp_dir().join(format!(
+            "sunmao-engine-clone-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let origin = root.join("origin");
+        let target = root.join("target");
+        let _ = tokio::fs::remove_dir_all(&root).await;
+        tokio::fs::create_dir_all(&origin).await.unwrap();
+
+        run_git(&origin, &["init", "-b", "main"]).await;
+        run_git(&origin, &["config", "user.name", "SunMao Test"]).await;
+        run_git(&origin, &["config", "user.email", "test@sunmao.local"]).await;
+        tokio::fs::write(origin.join("Cargo.toml"), "[package]\nname=\"demo\"\n")
+            .await
+            .unwrap();
+        run_git(&origin, &["add", "Cargo.toml"]).await;
+        run_git(&origin, &["commit", "-m", "init main"]).await;
+
+        run_git(&origin, &["checkout", "-b", "release"]).await;
+        tokio::fs::write(origin.join("release.txt"), "ok\n")
+            .await
+            .unwrap();
+        run_git(&origin, &["add", "release.txt"]).await;
+        run_git(&origin, &["commit", "-m", "release branch commit"]).await;
+
+        let origin_slash = origin.to_string_lossy().replace('\\', "/");
+        let origin_url = if origin_slash.starts_with('/') {
+            format!("file://{origin_slash}")
+        } else {
+            format!("file:///{origin_slash}")
+        };
+        let target_str = target.to_string_lossy().to_string();
+        let token = "sunmao-probe-token-not-real";
+        let cred = GitCredential {
+            username: Some("oauth2".into()),
+            token: Some(token.into()),
+            private_key: None,
+        };
+        let mut log = LogCapture::new(
+            uuid::Uuid::new_v4(),
+            "clone".into(),
+            crate::event::EventBus::new(8),
+        );
+        let commit = execute(
+            &origin_url,
+            Some("release"),
+            &target_str,
+            Some(&cred),
+            &mut log,
+        )
+        .await
+        .expect("git clone")
+        .expect("commit info");
+        let text = log.full_log();
+        assert!(!text.contains(token), "{text}");
+        assert!(text.contains("branch: release"), "{text}");
+        assert_eq!(commit.message, "release branch commit");
+        assert!(target.join("release.txt").is_file());
+        let head = tokio::process::Command::new("git")
+            .args(["-C", &target_str, "rev-parse", "--abbrev-ref", "HEAD"])
+            .output()
+            .await
+            .expect("rev-parse");
+        assert!(head.status.success());
+        assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), "release");
+
+        // 即使发生连接失败，错误与日志也不得泄露 URL 中的 token
+        let fail_target = root.join("fail-target");
+        let mut fail_log = LogCapture::new(
+            uuid::Uuid::new_v4(),
+            "clone-fail".into(),
+            crate::event::EventBus::new(8),
+        );
+        let err = execute(
+            &format!("https://oauth2:{token}@127.0.0.1:1/nonexistent.git"),
+            Some("main"),
+            &fail_target.to_string_lossy(),
+            Some(&cred),
+            &mut fail_log,
+        )
+        .await
+        .expect_err("closed local port should fail");
+        assert!(!err.to_string().contains(token), "token leaked in error: {err}");
+        assert!(
+            !fail_log.full_log().contains(token),
+            "token leaked in log: {}",
+            fail_log.full_log()
+        );
+        let _ = tokio::fs::remove_dir_all(&root).await;
     }
 }

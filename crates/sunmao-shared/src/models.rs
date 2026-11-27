@@ -117,6 +117,17 @@ impl std::fmt::Display for BuildStatus {
     }
 }
 
+/// 执行环境
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ExecutionEnvironment {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub docker_host: Option<String>,
+    pub is_default: bool,
+    pub created_at: DateTime<Utc>,
+}
+
 impl std::str::FromStr for BuildStatus {
     type Err = String;
 

@@ -158,24 +158,8 @@ pub async fn trigger(
     .fetch_one(&state.db)
     .await?;
 
-    // 根据 pipeline definition 创建构建步骤
-    let definition = &pipeline.definition;
-    if let Some(steps) = definition.get("steps").and_then(|s| s.as_array()) {
-        for (i, step) in steps.iter().enumerate() {
-            let step_name = step.get("name").and_then(|n| n.as_str()).unwrap_or("unnamed");
-            let step_type = step.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");
-
-            sqlx::query(
-                "INSERT INTO build_steps (build_id, step_name, step_type, step_order) VALUES ($1, $2, $3, $4)"
-            )
-            .bind(build.id)
-            .bind(step_name)
-            .bind(step_type)
-            .bind(i as i16)
-            .execute(&state.db)
-            .await?;
-        }
-    }
+    // 根据 pipeline definition 创建构建步骤（含 if/while 子步骤）
+    insert_initial_build_steps(&state.db, build.id, &pipeline_def).await?;
 
     // 查询步骤返回
     let steps = sqlx::query_as::<_, BuildStep>(
@@ -190,6 +174,27 @@ pub async fn trigger(
     log_audit(&state, "trigger_build", "build", Some(&build.id.to_string()), &username).await;
 
     Ok((StatusCode::CREATED, Json(BuildResponse::from_build_and_steps(build, steps))))
+}
+
+/// 将 PipelineDef 扁平化后的步骤写入 build_steps（trigger 与 retry 共用）
+async fn insert_initial_build_steps(
+    db: &sqlx::PgPool,
+    build_id: Uuid,
+    pipeline_def: &sunmao_shared::pipeline::PipelineDef,
+) -> Result<(), sunmao_shared::AppError> {
+    let flat = sunmao_shared::pipeline::PipelineDef::flatten_steps_for_persistence(&pipeline_def.steps);
+    for (i, (step_name, step_type)) in flat.into_iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO build_steps (build_id, step_name, step_type, step_order) VALUES ($1, $2, $3, $4)"
+        )
+        .bind(build_id)
+        .bind(step_name)
+        .bind(step_type)
+        .bind(i as i16)
+        .execute(db)
+        .await?;
+    }
+    Ok(())
 }
 
 /// 根据 ParamDef 校验与合并触发参数（必填缺失/枚举越界/未声明参数拒绝）
@@ -327,29 +332,17 @@ pub async fn retry(
     .fetch_one(&state.db)
     .await?;
 
-    // 复制构建步骤定义
-    let pipeline_def: (serde_json::Value,) = sqlx::query_as(
+    // 复制构建步骤定义（含 if/while 子步骤）
+    let pipeline_def_row: (serde_json::Value,) = sqlx::query_as(
         "SELECT definition FROM pipelines WHERE id = $1"
     )
     .bind(original.pipeline_id)
     .fetch_one(&state.db)
     .await?;
 
-    if let Some(steps_arr) = pipeline_def.0.get("steps").and_then(|s| s.as_array()) {
-        for (i, step) in steps_arr.iter().enumerate() {
-            let step_name = step.get("name").and_then(|n| n.as_str()).unwrap_or("unnamed");
-            let step_type = step.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");
-            sqlx::query(
-                "INSERT INTO build_steps (build_id, step_name, step_type, step_order) VALUES ($1, $2, $3, $4)"
-            )
-            .bind(build.id)
-            .bind(step_name)
-            .bind(step_type)
-            .bind(i as i16)
-            .execute(&state.db)
-            .await?;
-        }
-    }
+    let pipeline_def = sunmao_shared::pipeline::PipelineDef::from_json(&pipeline_def_row.0)
+        .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e)))?;
+    insert_initial_build_steps(&state.db, build.id, &pipeline_def).await?;
 
     let new_steps = sqlx::query_as::<_, BuildStep>(
         "SELECT id, build_id, step_name, step_type, step_order, status, log_output, metadata, started_at, finished_at FROM build_steps WHERE build_id = $1 ORDER BY step_order"

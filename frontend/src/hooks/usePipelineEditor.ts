@@ -2,33 +2,32 @@ import { useState, useCallback, useMemo } from 'react';
 import * as yaml from 'js-yaml';
 import type { PipelineDef, StepDef, ParamDef } from '../types';
 
+/** 纯函数：从 YAML 解析 PipelineDef（避免在 useState 初始化器中提前访问未初始化的 setter 触发 TDZ） */
+function tryParseYaml(text: string): { def: PipelineDef | null; error: string | null } {
+  try {
+    const obj = yaml.load(text) as unknown;
+    if (!obj || typeof obj !== 'object') {
+      return { def: null, error: 'YAML 内容为空或格式错误' };
+    }
+    return { def: obj as PipelineDef, error: null };
+  } catch (e: unknown) {
+    const msg = e instanceof Error ? e.message : String(e);
+    return { def: null, error: `YAML 解析错误: ${msg}` };
+  }
+}
+
 /** Pipeline 编辑器数据模型 Hook */
 export function usePipelineEditor(initialYaml?: string) {
-  const [pipelineDef, setPipelineDef] = useState<PipelineDef | null>(() => {
-    if (!initialYaml) return null;
-    return parseYaml(initialYaml);
-  });
-  const [parseError, setParseError] = useState<string | null>(null);
-
-  /** 从 YAML 解析 PipelineDef */
-  function parseYaml(text: string): PipelineDef | null {
-    try {
-      const obj = yaml.load(text) as any;
-      if (!obj || typeof obj !== 'object') {
-        setParseError('YAML 内容为空或格式错误');
-        return null;
-      }
-      setParseError(null);
-      return obj as PipelineDef;
-    } catch (e: any) {
-      setParseError(`YAML 解析错误: ${e.message}`);
-      return null;
-    }
-  }
+  const [initial] = useState(() =>
+    initialYaml ? tryParseYaml(initialYaml) : { def: null, error: null }
+  );
+  const [pipelineDef, setPipelineDef] = useState<PipelineDef | null>(initial.def);
+  const [parseError, setParseError] = useState<string | null>(initial.error);
 
   /** 从 YAML 字符串同步（用户编辑 YAML Tab 后调用） */
   const syncFromYaml = useCallback((text: string) => {
-    const def = parseYaml(text);
+    const { def, error } = tryParseYaml(text);
+    setParseError(error);
     if (def) {
       setPipelineDef(def);
     }

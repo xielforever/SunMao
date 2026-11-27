@@ -284,7 +284,7 @@ pub enum PodPhase {
     Failed { reason: String, message: String },
 }
 
-/// 构建 Kaniko Pod 定义（带 git clone initContainer）
+/// 构建 Kaniko Pod 定义（带 git clone initContainer 或共享工作区挂载）
 pub fn build_kaniko_pod(
     name: &str,
     namespace: &str,
@@ -297,6 +297,8 @@ pub fn build_kaniko_pod(
     git_branch: Option<&str>,
     git_image: Option<&str>,
     docker_config_secret: Option<&str>,
+    workspace_host_path: Option<&str>,
+    node_name: Option<&str>,
 ) -> Pod {
     let mut resources_map = BTreeMap::new();
     resources_map.insert("cpu".to_string(), Quantity(cpu.to_string()));
@@ -340,6 +342,21 @@ pub fn build_kaniko_pod(
             ..Default::default()
         }])
     } else {
+        if let Some(host_path) = workspace_host_path {
+            volume_mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+                name: "workspace".to_string(),
+                mount_path: "/workspace".to_string(),
+                ..Default::default()
+            });
+            volumes.push(k8s_openapi::api::core::v1::Volume {
+                name: "workspace".to_string(),
+                host_path: Some(k8s_openapi::api::core::v1::HostPathVolumeSource {
+                    path: host_path.to_string(),
+                    type_: Some("DirectoryOrCreate".to_string()),
+                }),
+                ..Default::default()
+            });
+        }
         None
     };
 
@@ -395,6 +412,7 @@ pub fn build_kaniko_pod(
             ..Default::default()
         },
         spec: Some(PodSpec {
+            node_name: node_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
             init_containers,
@@ -418,6 +436,8 @@ pub fn build_shell_pod(
     cpu: &str,
     memory: &str,
     workspace_host_path: Option<&str>,
+    image_pull_secret: Option<&str>,
+    node_name: Option<&str>,
 ) -> Pod {
     let mut requests = BTreeMap::new();
     requests.insert("cpu".to_string(), Quantity(cpu.to_string()));
@@ -473,9 +493,18 @@ pub fn build_shell_pod(
             ..Default::default()
         },
         spec: Some(PodSpec {
+            node_name: node_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
             volumes: if volumes.is_empty() { None } else { Some(volumes) },
+            image_pull_secrets: image_pull_secret
+                .map(str::trim)
+                .filter(|secret| !secret.is_empty())
+                .map(|secret| {
+                    vec![k8s_openapi::api::core::v1::LocalObjectReference {
+                        name: secret.to_string(),
+                    }]
+                }),
             ..Default::default()
         }),
         ..Default::default()

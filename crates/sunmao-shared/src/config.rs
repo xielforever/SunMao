@@ -36,6 +36,10 @@ pub struct AppConfig {
     /// 认证配置
     #[serde(default)]
     pub auth: AuthConfig,
+
+    /// Nacos 配置中心与服务注册配置
+    #[serde(default)]
+    pub nacos: NacosConfig,
 }
 
 /// HTTP 服务器配置
@@ -144,6 +148,10 @@ pub struct ExecutorConfig {
     /// 部署超时秒数
     #[serde(default = "default_deploy_timeout")]
     pub deploy_timeout_secs: u64,
+
+    /// 步骤 Pod 拉取私有镜像时使用的 Secret。留空表示不挂载。
+    #[serde(default)]
+    pub image_pull_secret: String,
 }
 
 impl Default for ExecutorConfig {
@@ -156,6 +164,7 @@ impl Default for ExecutorConfig {
             max_concurrent: default_max_concurrent(),
             event_bus_capacity: default_event_bus_capacity(),
             deploy_timeout_secs: default_deploy_timeout(),
+            image_pull_secret: String::new(),
         }
     }
 }
@@ -299,23 +308,104 @@ fn default_admin_password() -> String {
     "admin123".to_string()
 }
 
+/// Nacos 3 配置中心与服务注册配置
+#[derive(Debug, Clone, Deserialize)]
+pub struct NacosConfig {
+    /// 是否启用 Nacos 对接
+    #[serde(default)]
+    pub enabled: bool,
+
+    /// Nacos HTTP 地址（host:port，默认 8848；gRPC 自动使用 +1000 端口或由 grpc_port 覆盖）
+    #[serde(default = "default_nacos_server_addr")]
+    pub server_addr: String,
+
+    /// 可选 gRPC 端口覆盖（留空时由 SDK 默认按 server_addr 端口 + 1000 计算，即 9848）
+    #[serde(default)]
+    pub grpc_port: Option<u16>,
+
+    /// Nacos 命名空间 ID（"public" 对应空字符串 ""）
+    #[serde(default)]
+    pub namespace: String,
+
+    /// Nacos 用户名（推荐通过 NACOS_USERNAME 注入）
+    #[serde(default)]
+    pub username: String,
+
+    /// Nacos 密码（推荐通过 NACOS_PASSWORD 注入）
+    #[serde(default)]
+    pub password: String,
+
+    /// 配置中心 Data ID
+    #[serde(default = "default_nacos_data_id")]
+    pub data_id: String,
+
+    /// 配置/服务所属 Group
+    #[serde(default = "default_nacos_group")]
+    pub group: String,
+
+    /// 服务注册名
+    #[serde(default = "default_nacos_service_name")]
+    pub service_name: String,
+
+    /// 是否启用配置中心拉取/监听（nacos.enabled=true 时默认开启）
+    #[serde(default = "default_true")]
+    pub config_enabled: bool,
+
+    /// 是否启用服务注册（nacos.enabled=true 时默认开启）
+    #[serde(default = "default_true")]
+    pub register_enabled: bool,
+
+    /// 拉取远程配置失败时是否阻止启动（false 时记录警告并回退本地配置）
+    #[serde(default)]
+    pub fail_fast: bool,
+}
+
+impl Default for NacosConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            server_addr: default_nacos_server_addr(),
+            grpc_port: None,
+            namespace: String::new(),
+            username: String::new(),
+            password: String::new(),
+            data_id: default_nacos_data_id(),
+            group: default_nacos_group(),
+            service_name: default_nacos_service_name(),
+            config_enabled: true,
+            register_enabled: true,
+            fail_fast: false,
+        }
+    }
+}
+
+fn default_nacos_server_addr() -> String {
+    "127.0.0.1:8848".to_string()
+}
+
+fn default_nacos_data_id() -> String {
+    "sunmao.toml".to_string()
+}
+
+fn default_nacos_group() -> String {
+    "DEFAULT_GROUP".to_string()
+}
+
+fn default_nacos_service_name() -> String {
+    "sunmao-server".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
 impl AppConfig {
     /// 从配置文件和环境变量加载配置
     ///
     /// 优先级：环境变量 > 配置文件 > 默认值
     pub fn load() -> anyhow::Result<Self> {
-        // 确定配置文件路径
-        let config_path = std::env::var("SUNMAO_CONFIG")
-            .unwrap_or_else(|_| "config/default.toml".to_string());
-
-        let config = if Path::new(&config_path).exists() {
-            info!("Loading config from: {}", config_path);
-            let content = std::fs::read_to_string(&config_path)?;
-            toml::from_str(&content)?
-        } else {
-            info!("Config file not found at {}, using defaults", config_path);
-            AppConfig::default()
-        };
+        let base_table = Self::load_local_toml_table()?;
+        let config: AppConfig = toml::Value::Table(base_table).try_into()?;
 
         // 环境变量覆盖
         let config = Self::apply_env_overrides(config);
@@ -326,17 +416,79 @@ impl AppConfig {
             git_image = %config.executor.git_image,
             build_namespace = %config.executor.build_namespace,
             auth_enabled = config.auth.enabled,
+            nacos_enabled = config.nacos.enabled,
             "Effective config loaded"
         );
 
         Ok(config)
     }
 
+    /// 将 Nacos 远程配置内容按格式（TOML / YAML / JSON）合并到本地配置之上，并重新应用环境变量覆盖。
+    ///
+    /// 最终优先级：环境变量 > Nacos 远程配置 > 本地配置文件 > 默认值
+    pub fn load_with_remote_override(remote_content: &str, data_id: &str) -> anyhow::Result<Self> {
+        let mut base_table = Self::load_local_toml_table()?;
+        let remote_value = Self::parse_remote_config_value(remote_content, data_id)?;
+        if let Some(remote_table) = remote_value.as_table() {
+            Self::deep_merge_toml_tables(&mut base_table, remote_table);
+        } else {
+            anyhow::bail!("Nacos 远程配置根节点必须为对象/表结构");
+        }
+        let config: AppConfig = toml::Value::Table(base_table).try_into()?;
+        Ok(Self::apply_env_overrides(config))
+    }
+
+    fn load_local_toml_table() -> anyhow::Result<toml::map::Map<String, toml::Value>> {
+        let config_path = std::env::var("SUNMAO_CONFIG")
+            .unwrap_or_else(|_| "config/default.toml".to_string());
+
+        if Path::new(&config_path).exists() {
+            info!("Loading config from: {}", config_path);
+            let content = std::fs::read_to_string(&config_path)?;
+            let table: toml::map::Map<String, toml::Value> = toml::from_str(&content)?;
+            Ok(table)
+        } else {
+            info!("Config file not found at {}, using defaults", config_path);
+            Ok(toml::map::Map::new())
+        }
+    }
+
+    fn parse_remote_config_value(content: &str, data_id: &str) -> anyhow::Result<toml::Value> {
+        let lower = data_id.to_ascii_lowercase();
+        if lower.ends_with(".yaml") || lower.ends_with(".yml") {
+            let json_val: serde_json::Value = serde_yaml::from_str(content)?;
+            Ok(toml::Value::try_from(json_val)?)
+        } else if lower.ends_with(".json") {
+            let json_val: serde_json::Value = serde_json::from_str(content)?;
+            Ok(toml::Value::try_from(json_val)?)
+        } else {
+            Ok(toml::from_str(content)?)
+        }
+    }
+
+    fn deep_merge_toml_tables(
+        base: &mut toml::map::Map<String, toml::Value>,
+        overlay: &toml::map::Map<String, toml::Value>,
+    ) {
+        for (k, v) in overlay {
+            match (base.get_mut(k), v) {
+                (Some(toml::Value::Table(base_sub)), toml::Value::Table(overlay_sub)) => {
+                    Self::deep_merge_toml_tables(base_sub, overlay_sub);
+                }
+                _ => {
+                    base.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+
     /// 应用环境变量覆盖
-    fn apply_env_overrides(mut config: Self) -> Self {
+    pub fn apply_env_overrides(mut config: Self) -> Self {
         // 数据库 URL 覆盖
         if let Ok(url) = std::env::var("DATABASE_URL") {
-            config.database.url = url;
+            if !url.trim().is_empty() {
+                config.database.url = url;
+            }
         }
 
         // 服务器端口覆盖
@@ -348,12 +500,16 @@ impl AppConfig {
 
         // 服务器主机覆盖
         if let Ok(host) = std::env::var("HOST") {
-            config.server.host = host;
+            if !host.trim().is_empty() {
+                config.server.host = host;
+            }
         }
 
         // JWT 密钥覆盖
         if let Ok(secret) = std::env::var("SUNMAO_JWT_SECRET") {
-            config.auth.jwt_secret = secret;
+            if !secret.trim().is_empty() {
+                config.auth.jwt_secret = secret;
+            }
         }
 
         // 启用认证覆盖
@@ -363,17 +519,73 @@ impl AppConfig {
 
         // 管理员账号覆盖
         if let Ok(username) = std::env::var("SUNMAO_ADMIN_USERNAME") {
-            config.auth.admin_username = username;
+            if !username.trim().is_empty() {
+                config.auth.admin_username = username;
+            }
         }
 
         // 管理员密码覆盖
         if let Ok(password) = std::env::var("SUNMAO_ADMIN_PASSWORD") {
-            config.auth.admin_password = password;
+            if !password.trim().is_empty() {
+                config.auth.admin_password = password;
+            }
         }
 
         // Gitee Webhook 密钥覆盖
         if let Ok(secret) = std::env::var("SUNMAO_WEBHOOK_SECRET") {
             config.gitee.webhook_secret = secret;
+        }
+
+        // Nacos 覆盖
+        if let Ok(enabled) = std::env::var("NACOS_ENABLED") {
+            config.nacos.enabled = enabled == "true" || enabled == "1";
+        }
+        if let Ok(addr) = std::env::var("NACOS_SERVER_ADDR") {
+            if !addr.trim().is_empty() {
+                config.nacos.server_addr = addr;
+            }
+        }
+        if let Ok(grpc_port) = std::env::var("NACOS_GRPC_PORT") {
+            if let Ok(port) = grpc_port.parse() {
+                config.nacos.grpc_port = Some(port);
+            }
+        }
+        if let Ok(ns) = std::env::var("NACOS_NAMESPACE") {
+            config.nacos.namespace = ns;
+        }
+        if let Ok(group) = std::env::var("NACOS_GROUP") {
+            if !group.trim().is_empty() {
+                config.nacos.group = group;
+            }
+        }
+        if let Ok(data_id) = std::env::var("NACOS_DATA_ID") {
+            if !data_id.trim().is_empty() {
+                config.nacos.data_id = data_id;
+            }
+        }
+        if let Ok(svc) = std::env::var("NACOS_SERVICE_NAME") {
+            if !svc.trim().is_empty() {
+                config.nacos.service_name = svc;
+            }
+        }
+        if let Ok(user) = std::env::var("NACOS_USERNAME").or_else(|_| std::env::var("NACOS_CLIENT_USERNAME")) {
+            if !user.trim().is_empty() {
+                config.nacos.username = user;
+            }
+        }
+        if let Ok(pass) = std::env::var("NACOS_PASSWORD").or_else(|_| std::env::var("NACOS_CLIENT_PASSWORD")) {
+            if !pass.trim().is_empty() {
+                config.nacos.password = pass;
+            }
+        }
+        if let Ok(cfg_en) = std::env::var("NACOS_CONFIG_ENABLED") {
+            config.nacos.config_enabled = cfg_en == "true" || cfg_en == "1";
+        }
+        if let Ok(reg_en) = std::env::var("NACOS_REGISTER_ENABLED") {
+            config.nacos.register_enabled = reg_en == "true" || reg_en == "1";
+        }
+        if let Ok(ff) = std::env::var("NACOS_FAIL_FAST") {
+            config.nacos.fail_fast = ff == "true" || ff == "1";
         }
 
         config
@@ -438,6 +650,7 @@ impl Default for AppConfig {
             gitee: GiteeConfig::default(),
             swr: SwrConfig::default(),
             auth: AuthConfig::default(),
+            nacos: NacosConfig::default(),
         }
     }
 }
@@ -505,5 +718,33 @@ url = "postgres://user:pass@db:5432/mydb"
         let res = config.validate_production_security();
         std::env::remove_var("SUNMAO_ENCRYPTION_KEY");
         assert!(res.is_ok(), "expected ok, got {:?}", res);
+    }
+
+    #[test]
+    fn test_remote_nacos_toml_and_yaml_merge() {
+        let remote_toml = r#"
+[database]
+url = "postgres://sunmao:secret@infra-core-postgres-headless.infra.svc.cluster.local:5432/sunmao?sslmode=disable"
+max_connections = 20
+
+[nacos]
+enabled = true
+namespace = "sunmao"
+"#;
+        let cfg = AppConfig::load_with_remote_override(remote_toml, "sunmao.toml").unwrap();
+        assert_eq!(cfg.database.max_connections, 20);
+        assert!(cfg.database.url.contains("infra-core-postgres-headless.infra.svc.cluster.local"));
+        assert!(cfg.nacos.enabled);
+        assert_eq!(cfg.nacos.namespace, "sunmao");
+
+        let remote_yaml = r#"
+database:
+  max_connections: 30
+nacos:
+  service_name: sunmao-api
+"#;
+        let cfg_yaml = AppConfig::load_with_remote_override(remote_yaml, "sunmao.yaml").unwrap();
+        assert_eq!(cfg_yaml.database.max_connections, 30);
+        assert_eq!(cfg_yaml.nacos.service_name, "sunmao-api");
     }
 }

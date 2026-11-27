@@ -32,9 +32,9 @@ const PipelineDetail: React.FC = () => {
 
   // 远端分支列表
   const { data: branches } = useQuery({
-    queryKey: ['gitee-branches', project?.repo_url],
-    queryFn: () => getBranches(project!.repo_url),
-    enabled: !!project?.repo_url,
+    queryKey: ['gitee-branches', project?.repo_url, project?.credential_id],
+    queryFn: () => getBranches(project!.repo_url, project?.credential_id),
+    enabled: !!project?.repo_url && /github\.com|gitee\.com/i.test(project.repo_url),
   });
 
   const triggerMut = useMutation({

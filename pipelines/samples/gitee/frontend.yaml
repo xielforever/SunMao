@@ -1,0 +1,99 @@
+name: frontend-full-ci-cd
+description: Frontend 测试项目全特性流水线（打印/Gitee检出/构建单测/共享工作区/分支检测/循环/if-else/Kaniko/K8s部署与健康检查）
+params:
+  - name: SKIP_IMAGE_BUILD
+    type: bool
+    default: "false"
+    description: 是否跳过镜像构建与 K8s 部署（走 else 分支）
+steps:
+  - type: print
+    name: fe-print-context
+    message: "[sunmao-test-frontend] branch=${BRANCH} build=#${BUILD_NUMBER} skip=${SKIP_IMAGE_BUILD}"
+  - type: git_clone
+    name: fe-git-clone
+    url: ""
+    workspace: true
+  - type: shell
+    name: fe-test-compile
+    image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/node:22-alpine
+    workspace: true
+    script: |
+      set -e
+      npm config set registry https://registry.npmmirror.com
+      npm run test
+      npm run build
+      cat <<'EOF' > Dockerfile.sunmao
+      FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine
+      COPY nginx.conf /etc/nginx/conf.d/default.conf
+      COPY dist /usr/share/nginx/html
+      EXPOSE 80
+      EOF
+      cat <<'EOF' > build-meta.json.j2
+      {"project":"sunmao-test-frontend","branch":"{{ BRANCH }}","build":"{{ BUILD_NUMBER }}","commit":"{{ COMMIT_SHA_SHORT | default('none') }}"}
+      EOF
+  - type: render_template
+    name: fe-render-meta
+    template: build-meta.json.j2
+    output: build-meta.json
+    workspace: true
+  - type: shell
+    name: fe-verify-workspace
+    image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest
+    workspace: true
+    script: |
+      set -e
+      test -f dist/index.html
+      test -f dist/healthz
+      test -f Dockerfile.sunmao
+      test -f build-meta.json
+      ls -lh dist/index.html Dockerfile.sunmao build-meta.json
+      cat build-meta.json
+  - type: print
+    name: fe-branch-is-master
+    when: '${BRANCH} == "master"'
+    message: "[branch-check] 当前是主干分支 master，已执行主干逻辑"
+  - type: print
+    name: fe-branch-not-master
+    when: '${BRANCH} != "master"'
+    message: "[branch-check] 当前是非主干分支 ${BRANCH}"
+  - type: while
+    name: fe-while-loop
+    condition: '${loop_index} != "2"'
+    steps:
+      - type: print
+        name: fe-while-tick
+        message: "[while] sunmao-test-frontend iteration=${loop_index}"
+  - type: if
+    name: fe-release-gate
+    condition: '${SKIP_IMAGE_BUILD} != "true"'
+    then_steps:
+      - type: kaniko_build
+        name: fe-kaniko-build
+        dockerfile: Dockerfile.sunmao
+        context: .
+        destination: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-frontend:${BRANCH}-${BUILD_NUMBER}
+        credential: swr-pull-secret
+        workspace: true
+      - type: deploy
+        name: fe-k8s-deploy
+        namespace: sunmao
+        deployment: sunmao-test-frontend
+        image_overrides:
+          - container: app
+            image: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-frontend:${BRANCH}-${BUILD_NUMBER}
+      - type: health_check
+        name: fe-health-check
+        namespace: sunmao
+        deployment: sunmao-test-frontend
+        http_url: http://sunmao-test-frontend.sunmao.svc:80/healthz
+        timeout_secs: 180
+        poll_interval_secs: 5
+      - type: http_request
+        name: fe-http-verify
+        url: http://sunmao-test-frontend.sunmao.svc:80/healthz
+        method: GET
+        expect_status: 200
+    else_steps:
+      - type: print
+        name: fe-release-skipped
+        message: "[else] SKIP_IMAGE_BUILD=true，跳过 Frontend 镜像构建与部署 (branch=${BRANCH})"

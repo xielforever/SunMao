@@ -10,6 +10,11 @@
 .env
 .env.local
 *.local
+*.local.yaml
+*.local.yml
+*.local.toml
+*kubeconfig*.yaml
+*kubeconfig*.yml
 
 # IDE
 .idea/
@@ -34,3 +39,6 @@ frontend/.vite/
 tmp/
 .debug-sse/
 frontend/tsconfig.tsbuildinfo
+
+# Local release-test repositories
+test-projects/

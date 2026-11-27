@@ -134,14 +134,18 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
       )
     : types;
 
-  // 按阶段分组
-  const stageOrder = ['基础', '阶段一', '阶段二', '阶段三', '阶段四'];
+  // 按阶段分组（保留已知顺序并兜底展示新增阶段，如部署 / 语法 / DSL）
+  const stageOrder = ['基础', '阶段一', '阶段二', '阶段三', '阶段四', '部署', '语法', 'DSL'];
   const grouped = filtered.reduce<Record<string, StepTypeMeta[]>>((acc, t) => {
     const stage = t.stage;
     if (!acc[stage]) acc[stage] = [];
     acc[stage].push(t);
     return acc;
   }, {});
+  const orderedStages = [
+    ...stageOrder.filter(s => grouped[s]),
+    ...Object.keys(grouped).filter(s => !stageOrder.includes(s)),
+  ];
 
   const handleSelect = (type: string) => {
     onSelect(type);
@@ -183,7 +187,7 @@ const AddStepModal: React.FC<AddStepModalProps> = ({ open, onClose, onSelect }) 
         />
       ) : (
         <div style={{ maxHeight: 480, overflow: 'auto', marginRight: -4, paddingRight: 4 }}>
-          {stageOrder.filter(s => grouped[s]).map(stage => (
+          {orderedStages.map(stage => (
             <div key={stage} style={{ marginBottom: tokens.space.lg }}>
               <div
                 style={{

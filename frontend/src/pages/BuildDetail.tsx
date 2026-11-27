@@ -1,14 +1,63 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Descriptions, Space, message, Card, Steps, Popconfirm, Tabs, Modal, Input } from 'antd';
-import { ArrowLeftOutlined, StopOutlined, ReloadOutlined, CheckOutlined, CloseOutlined } from '@ant-design/icons';
+import { Button, Descriptions, Space, message, Card, Popconfirm, Modal, Input, Tag } from 'antd';
+import {
+  ArrowLeftOutlined,
+  StopOutlined,
+  ReloadOutlined,
+  CheckOutlined,
+  CloseOutlined,
+  MinusCircleOutlined,
+  CheckCircleFilled,
+  CloseCircleFilled,
+  SyncOutlined,
+  ClockCircleOutlined,
+} from '@ant-design/icons';
 import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl, approveBuild, rejectBuild } from '../api/builds';
 import { useSSE } from '../hooks/useSSE';
 import LogViewer from '../components/LogViewer';
 import StatusBadge from '../components/StatusBadge';
-import { tokens } from '../theme';
+import { palette, semantic, tintStyle, tokens } from '../theme';
 import dayjs from 'dayjs';
+
+const LIFECYCLE_EVENTS = new Set([
+  'step_started',
+  'step_finished',
+  'step_skipped',
+  'step_waiting',
+  'build_finished',
+]);
+
+function getStepDurationSecs(step: { started_at: string | null; finished_at: string | null }): number {
+  if (!step.started_at) return 0;
+  const start = dayjs(step.started_at);
+  const end = step.finished_at ? dayjs(step.finished_at) : dayjs();
+  return Math.max(0, end.diff(start, 'second'));
+}
+
+function formatStepDuration(step: { started_at: string | null; finished_at: string | null }): string {
+  if (!step.started_at) return '';
+  const secs = getStepDurationSecs(step);
+  if (secs >= 60) return `${Math.floor(secs / 60)}m${secs % 60}s`;
+  return `${secs}s`;
+}
+
+function renderSidebarIcon(status: string) {
+  switch (status) {
+    case 'success':
+      return <CheckCircleFilled style={{ color: semantic.green.dot, fontSize: tokens.fontSize.sm }} />;
+    case 'failed':
+      return <CloseCircleFilled style={{ color: semantic.red.dot, fontSize: tokens.fontSize.sm }} />;
+    case 'running':
+    case 'waiting':
+      return <SyncOutlined spin style={{ color: semantic.blue.dot, fontSize: tokens.fontSize.sm }} />;
+    case 'skipped':
+      return <MinusCircleOutlined style={{ color: palette.textTertiary, fontSize: tokens.fontSize.sm }} />;
+    default:
+      return <ClockCircleOutlined style={{ color: palette.textTertiary, fontSize: tokens.fontSize.sm }} />;
+  }
+}
 
 const BuildDetail: React.FC = () => {
   const { buildId } = useParams<{ buildId: string }>();
@@ -16,6 +65,7 @@ const BuildDetail: React.FC = () => {
   const queryClient = useQueryClient();
   const [approvalOpen, setApprovalOpen] = useState<false | 'approve' | 'reject'>(false);
   const [approvalComment, setApprovalComment] = useState('');
+  const [focusedStep, setFocusedStep] = useState<string | null>(null);
 
   const { data: build, isLoading } = useQuery({
     queryKey: ['build', buildId],
@@ -28,9 +78,34 @@ const BuildDetail: React.FC = () => {
   });
 
   const isRunning = build?.status === 'running' || build?.status === 'pending';
-  // 始终连接 SSE：运行中获取实时日志，已完成获取历史日志
-  const { lines } = useSSE(buildId ? getBuildLogsUrl(buildId) : null);
-  const [activeStep, setActiveStep] = useState<string>('all');
+
+  // 始终连接 SSE：运行中获取实时日志，已完成获取历史日志；生命周期事件即时刷新步骤列表
+  const { lines } = useSSE(buildId ? getBuildLogsUrl(buildId) : null, {
+    onEvent: (ev) => {
+      if (LIFECYCLE_EVENTS.has(ev.event)) {
+        queryClient.invalidateQueries({ queryKey: ['build', buildId] });
+      }
+    },
+  });
+
+  // 从实时/回放日志统计 while 迭代次数供左栏展示 ×N 徽标
+  const iterationsByStep = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const ev of lines) {
+      if (ev.event === 'log' && ev.data.step_name && ev.data.content) {
+        const matches = ev.data.content.match(/── 迭代 #/g);
+        if (matches && matches.length > 0) {
+          counts[ev.data.step_name] = (counts[ev.data.step_name] || 0) + matches.length;
+        }
+      }
+    }
+    return counts;
+  }, [lines]);
+
+  const maxDurationSecs = useMemo(() => {
+    if (!build?.steps || build.steps.length === 0) return 1;
+    return Math.max(1, ...build.steps.map((s) => getStepDurationSecs(s)));
+  }, [build?.steps]);
 
   const cancelMut = useMutation({
     mutationFn: () => cancelBuild(buildId!),
@@ -45,6 +120,7 @@ const BuildDetail: React.FC = () => {
     mutationFn: () => retryBuild(buildId!),
     onSuccess: (data) => {
       message.success(`重试构建 #${data.number} 已创建`);
+      setFocusedStep(null);
       navigate(`/builds/${data.id}`);
     },
     onError: (e: Error) => message.error(e.message),
@@ -63,25 +139,6 @@ const BuildDetail: React.FC = () => {
     },
     onError: (e: Error) => message.error(e.message),
   });
-
-  const stepStatusMap: Record<string, 'wait' | 'process' | 'finish' | 'error'> = {
-    pending: 'wait',
-    running: 'process',
-    success: 'finish',
-    failed: 'error',
-    cancelled: 'wait',
-    waiting: 'process',
-    skipped: 'wait',
-  };
-
-  const formatStepDuration = (step: { started_at: string | null; finished_at: string | null }): string => {
-    if (!step.started_at) return '';
-    const start = dayjs(step.started_at);
-    const end = step.finished_at ? dayjs(step.finished_at) : dayjs();
-    const secs = end.diff(start, 'second');
-    if (secs >= 60) return `${Math.floor(secs / 60)}m${secs % 60}s`;
-    return `${secs}s`;
-  };
 
   return (
     <div>
@@ -153,48 +210,156 @@ const BuildDetail: React.FC = () => {
         </Card>
       )}
 
-      {build?.steps && build.steps.length > 0 && (
-        <Card className="sm-glass" size="small" style={{ marginBottom: tokens.space.md }}>
-          <Steps
-            size="small"
-            items={build.steps.map((s) => ({
-              title: s.step_name,
-              description: (
-                <span>
-                  {s.step_type}
-                  {s.started_at && (
-                    <> · <span className="sm-mono">{dayjs(s.started_at).format('HH:mm:ss')}</span></>
-                  )}
-                  {formatStepDuration(s) && (
-                    <> · 耗时 <span className="sm-mono">{formatStepDuration(s)}</span></>
-                  )}
-                </span>
-              ),
-              status: stepStatusMap[s.status] || 'wait',
-            }))}
+      <div className="sm-build-grid">
+        {/* 左栏：紧凑纵向步骤树与耗时占比条 */}
+        <Card
+          className="sm-glass"
+          size="small"
+          title={<span className="sm-heading">步骤导航与耗时占比</span>}
+          extra={
+            focusedStep && (
+              <Button size="small" type="link" onClick={() => setFocusedStep(null)} style={{ padding: 0 }}>
+                全部
+              </Button>
+            )
+          }
+        >
+          {(!build?.steps || build.steps.length === 0) ? (
+            <div style={{ fontSize: tokens.fontSize.xs, color: palette.textSecondary, padding: '8px 0' }}>
+              暂无步骤记录
+            </div>
+          ) : (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.space.xs, maxHeight: 620, overflowY: 'auto' }}>
+              {build.steps.map((s) => {
+                const isSkipped = s.status === 'skipped';
+                const isFailed = s.status === 'failed';
+                const isSelected = focusedStep === s.step_name;
+                const durSecs = getStepDurationSecs(s);
+                const durText = formatStepDuration(s);
+                const iterCount = iterationsByStep[s.step_name] || 0;
+                const widthPct = durSecs > 0 ? Math.max(8, Math.round((durSecs / maxDurationSecs) * 100)) : 0;
+
+                return (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={() => setFocusedStep((cur) => (cur === s.step_name ? null : s.step_name))}
+                    style={{
+                      width: '100%',
+                      textAlign: 'left',
+                      padding: '8px 10px',
+                      borderRadius: tokens.radiusSm,
+                      border: isSelected
+                        ? `1px solid ${palette.primary}`
+                        : '1px solid transparent',
+                      background: isSelected ? semantic.blue.bg : palette.glassBg,
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: tokens.space.xs,
+                    }}
+                  >
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: tokens.space.sm }}>
+                      <span
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6,
+                          minWidth: 0,
+                          fontWeight: 600,
+                          fontSize: tokens.fontSize.sm,
+                          color: isSkipped ? palette.textTertiary : palette.textBase,
+                        }}
+                      >
+                        <span style={{ flexShrink: 0, display: 'inline-flex' }}>
+                          {renderSidebarIcon(s.status)}
+                        </span>
+                        <span
+                          className="sm-mono"
+                          style={{
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                          title={s.step_name}
+                        >
+                          {s.step_name}
+                        </span>
+                      </span>
+
+                      <span className="sm-mono" style={{ flexShrink: 0, fontSize: tokens.fontSize.xs, color: palette.textSecondary }}>
+                        {isSkipped ? (
+                          <Tag bordered={false} style={{ ...tintStyle('gray'), fontSize: tokens.fontSize.xs, padding: '0 6px' }}>
+                            已跳过
+                          </Tag>
+                        ) : (
+                          durText || (s.status === 'pending' ? '等待' : '')
+                        )}
+                      </span>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: tokens.space.sm, fontSize: tokens.fontSize.xs, color: palette.textSecondary }}>
+                      <Space size={tokens.space.xs}>
+                        <span>{s.step_type}</span>
+                        {iterCount > 1 && (
+                          <span
+                            className="sm-mono"
+                            style={{
+                              padding: '0 6px',
+                              borderRadius: tokens.radiusXs,
+                              background: semantic.blue.bg,
+                              color: semantic.blue.color,
+                              fontSize: tokens.fontSize.xs,
+                            }}
+                          >
+                            ×{iterCount}
+                          </span>
+                        )}
+                      </Space>
+                      {widthPct > 0 && (
+                        <span
+                          style={{
+                            width: 64,
+                            height: 5,
+                            borderRadius: 999,
+                            background: palette.border,
+                            overflow: 'hidden',
+                            flexShrink: 0,
+                          }}
+                        >
+                          <span
+                            style={{
+                              display: 'block',
+                              height: '100%',
+                              width: `${widthPct}%`,
+                              borderRadius: 999,
+                              background: isFailed ? palette.error : palette.primary,
+                            }}
+                          />
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+
+        {/* 右栏：结构化分步折叠终端 */}
+        <Card className="sm-glass" title={<span className="sm-heading">构建日志</span>} size="small">
+          <LogViewer
+            lines={lines}
+            steps={build?.steps}
+            focusedStep={focusedStep}
+            onClearFocusStep={() => setFocusedStep(null)}
+            buildStartedAt={build?.started_at}
+            isRunning={isRunning}
+            buildNumber={build?.number}
+            loading={isLoading}
           />
         </Card>
-      )}
-
-      <Card className="sm-glass" title={<span className="sm-heading">构建日志</span>} size="small">
-        {build?.steps && build.steps.length > 0 && (
-          <Tabs
-            activeKey={activeStep}
-            onChange={setActiveStep}
-            size="small"
-            style={{ marginBottom: 8 }}
-            items={[
-              { key: 'all', label: '全部' },
-              ...build.steps.map((s) => ({ key: s.step_name, label: s.step_name })),
-            ]}
-          />
-        )}
-        <LogViewer
-          lines={activeStep === 'all' ? lines : lines.filter((l) => l.data.step_name === activeStep)}
-          buildNumber={build?.number}
-          loading={isLoading}
-        />
-      </Card>
+      </div>
 
       <Modal
         title={approvalOpen === 'reject' ? '拒绝审批' : '批准审批'}

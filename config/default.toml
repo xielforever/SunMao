@@ -30,3 +30,12 @@ organization = "dx_x2era"
 enabled = false
 # jwt_secret 通过环境变量 SUNMAO_JWT_SECRET 设置
 token_expiry_secs = 86400
+
+[nacos]
+enabled = false
+server_addr = "127.0.0.1:8848"
+namespace = ""
+group = "DEFAULT_GROUP"
+data_id = "sunmao.toml"
+service_name = "sunmao-server"
+# username / password 通过 NACOS_USERNAME / NACOS_PASSWORD 注入

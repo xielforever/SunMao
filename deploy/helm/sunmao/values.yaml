@@ -1,0 +1,145 @@
+# SunMao Helm Chart 默认配置
+# 敏感凭据（SWR 密码、数据库口令、JWT/加密密钥、管理员密码等）请通过 --set 或独立的加密 values 文件传入，勿提交到 Git。
+
+nameOverride: ""
+fullnameOverride: ""
+
+imagePullSecrets:
+  - name: swr-pull-secret
+
+# SWR 镜像拉取 Secret 配置
+swrPullSecret:
+  # 若集群中已预先创建对应 Secret，可设为 false
+  create: true
+  name: swr-pull-secret
+  registry: swr.cn-east-2.myhuaweicloud.com
+  username: ""
+  password: ""
+
+server:
+  replicaCount: 1
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-server
+    tag: latest
+    pullPolicy: IfNotPresent
+  port: 8080
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+frontend:
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend
+    tag: latest
+    pullPolicy: IfNotPresent
+  port: 80
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+config:
+  database:
+    maxConnections: 10
+    minConnections: 2
+  executor:
+    workDir: /tmp/sunmao-builds
+    # 若多节点生产部署需要共享工作区 PVC（RWX），填写已有 PVC 名称；留空则使用 hostPath + SUNMAO_NODE_NAME 单节点亲和
+    workspacePvcClaim: ""
+    kanikoImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2
+    gitImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest
+    # 留空时默认使用当前 Helm Release 所在的命名空间 (.Release.Namespace)
+    buildNamespace: ""
+    maxConcurrent: 3
+    imagePullSecret: swr-pull-secret
+  gitee:
+    apiBase: https://gitee.com/api/v5
+  swr:
+    region: cn-east-2
+    registry: swr.cn-east-2.myhuaweicloud.com
+    organization: dx_x2era
+  auth:
+    enabled: true
+    tokenExpirySecs: 86400
+    # 若使用已有 Secret，填写名称后不再由 Chart 创建 sunmao-auth-secret
+    existingSecret: ""
+    secretName: sunmao-auth-secret
+    # auth.enabled=true 且未指定 existingSecret 时必须通过 --set 提供以下值
+    jwtSecret: ""
+    adminPassword: ""
+    # 64 字符 hex（32 字节 AES-256-GCM 密钥）
+    encryptionKey: ""
+    webhookSecret: ""
+  nacos:
+    enabled: false
+    serverAddr: infra-core-nacos-headless.infra.svc.cluster.local:8848
+    # 留空默认按 serverAddr 端口 + 1000（即 9848）
+    grpcPort: ""
+    namespace: sunmao
+    group: DEFAULT_GROUP
+    dataId: sunmao.toml
+    serviceName: sunmao-server
+    configEnabled: true
+    registerEnabled: true
+    failFast: false
+    # 若使用已有 Secret，填写名称后不再由 Chart 创建 sunmao-nacos-secret
+    existingSecret: ""
+    secretName: sunmao-nacos-secret
+    username: ""
+    password: ""
+
+postgres:
+  enabled: true
+  # 当 postgres.enabled=false 时，若未使用 existingSecret，则使用以下外部 PG 连接配置生成 sunmao-db-secret
+  external:
+    # 可直接填写完整 url；若留空则由 host/port/database/username/password/sslMode 拼接
+    url: ""
+    host: infra-core-postgres-headless.infra.svc.cluster.local
+    port: 5432
+    database: sunmao
+    username: sunmao
+    password: ""
+    sslMode: disable
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/postgres
+    tag: 16-alpine
+    pullPolicy: IfNotPresent
+  port: 5432
+  database: sunmao
+  username: sunmao
+  # 未指定 existingSecret 时通过 --set postgres.password=<强口令> 传入
+  password: ""
+  existingSecret: ""
+  secretName: sunmao-db-secret
+  # 持久化开关：false 使用 emptyDir 临时存储（开发演示）；true 使用 StatefulSet + PVC
+  persistence:
+    enabled: false
+    storageClassName: csi-disk
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+rbac:
+  create: true
+  serviceAccountName: sunmao-server
+
+service:
+  type: ClusterIP
+  webPort: 80
+  apiPort: 8080
+  external:
+    enabled: false
+    type: NodePort
+    nodePort: 30080

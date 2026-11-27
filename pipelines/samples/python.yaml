@@ -1,0 +1,57 @@
+name: python-sample
+params:
+  - name: IMAGE
+    type: string
+    required: true
+  - name: SERVER
+    type: string
+    required: true
+steps:
+  - type: print
+    name: start
+    message: "python sample ${IMAGE}"
+  - type: git_clone
+    name: clone
+    url: ""
+    workspace: true
+  - type: kaniko_build
+    name: build
+    dockerfile: examples/python/Dockerfile
+    context: examples/python
+    destination: ${IMAGE}
+    credential: registry
+    workspace: true
+  - type: shell
+    name: compile
+    image: python:3.12-alpine
+    workspace: true
+    script: |
+      pip install --disable-pip-version-check -r examples/python/requirements.txt && cp examples/python/app.py ./app.py
+  - type: ssh_deploy
+    name: deploy-server
+    credential: deploy-ssh
+    user: deploy
+    hosts: ["${SERVER}"]
+    workspace: true
+    artifact:
+      src: app.py
+      dest: /opt/python-sample/app.py
+    hooks:
+      deploy: "test -f /opt/python-sample/app.py"
+  - type: container_deploy
+    name: deploy-container
+    image: ${IMAGE}
+    container_name: python-sample
+  - type: deploy
+    name: deploy-k8s
+    namespace: sunmao-samples
+    deployment: python-sample
+    image_overrides:
+      - container: app
+        image: ${IMAGE}
+  - type: health_check
+    name: verify-k8s
+    namespace: sunmao-samples
+    deployment: python-sample
+    http_url: http://python-sample.sunmao-samples.svc:8080/healthz
+    timeout_secs: 180

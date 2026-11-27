@@ -1,0 +1,553 @@
+//! 不依赖数据库、Docker 或 Kubernetes 的流水线判断。
+//!
+//! 执行环境选择、检出日志脱敏、打印用的参数替换，以及 if/while 的比较条件。
+
+use std::collections::HashMap;
+
+/// 执行环境种类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvKind {
+    LocalDocker,
+    RemoteDocker,
+}
+
+/// 已登记的执行环境。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecutionEnvironment {
+    pub name: String,
+    pub kind: EnvKind,
+    pub docker_host: Option<String>,
+    pub is_default: bool,
+}
+
+/// 一次 `docker run` 的参数。`docker_host` 为 None 时使用本机 Docker。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerRunPlan {
+    pub docker_host: Option<String>,
+    pub args: Vec<String>,
+}
+
+/// 解析数据库里的 kind 文本。
+pub fn parse_kind(kind: &str) -> Result<EnvKind, String> {
+    match kind {
+        "local_docker" => Ok(EnvKind::LocalDocker),
+        "remote_docker" => Ok(EnvKind::RemoteDocker),
+        other => Err(format!("unknown execution environment kind: {other}")),
+    }
+}
+
+/// SunMao 进程当前能用的运行位置。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeploymentCapabilities {
+    pub kubernetes: bool,
+    pub local_docker: bool,
+}
+
+/// 一步实际使用的执行位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeChoice {
+    Kubernetes,
+    LocalDocker,
+    RemoteDocker { name: String, docker_host: String },
+    Host,
+}
+
+/// 按流水线点名和 SunMao 自身部署环境选出执行位置。
+pub fn select_runtime(
+    requested: Option<&str>,
+    environments: &[ExecutionEnvironment],
+    capabilities: DeploymentCapabilities,
+) -> Result<RuntimeChoice, String> {
+    let requested = requested.map(str::trim).filter(|name| !name.is_empty());
+    if let Some(name) = requested {
+        if let Some(env) = environments.iter().find(|env| env.name == name) {
+            return runtime_from_registered(env);
+        }
+        return match name {
+            "kubernetes" | "cluster" if capabilities.kubernetes => Ok(RuntimeChoice::Kubernetes),
+            "host" => Ok(RuntimeChoice::Host),
+            "local" | "local_docker" if capabilities.local_docker => Ok(RuntimeChoice::LocalDocker),
+            _ => Err(format!("execution environment '{name}' not found")),
+        };
+    }
+
+    if capabilities.kubernetes {
+        return Ok(RuntimeChoice::Kubernetes);
+    }
+    if capabilities.local_docker {
+        return Ok(RuntimeChoice::LocalDocker);
+    }
+    Ok(RuntimeChoice::Host)
+}
+
+fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, String> {
+    match env.kind {
+        EnvKind::LocalDocker => Ok(RuntimeChoice::LocalDocker),
+        EnvKind::RemoteDocker => {
+            let docker_host = env
+                .docker_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|host| !host.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "remote execution environment '{}' has no docker_host",
+                        env.name
+                    )
+                })?
+                .to_string();
+            Ok(RuntimeChoice::RemoteDocker {
+                name: env.name.clone(),
+                docker_host,
+            })
+        }
+    }
+}
+
+/// 为 shell 步骤生成 docker run 计划。远程环境必须带 docker_host。
+pub fn plan_shell_run(
+    choice: &RuntimeChoice,
+    image: &str,
+    script: &str,
+    workspace_host_path: Option<&str>,
+) -> Result<DockerRunPlan, String> {
+    let docker_host = match choice {
+        RuntimeChoice::LocalDocker => None,
+        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
+        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+            return Err("docker plan requested for a non-docker runtime".to_string());
+        }
+    };
+
+    let mut args = vec!["run".to_string(), "--rm".to_string()];
+    if matches!(choice, RuntimeChoice::LocalDocker) {
+        if let Some(path) = workspace_host_path {
+            args.push("-v".to_string());
+            args.push(format!("{path}:/workspace"));
+            args.push("-w".to_string());
+            args.push("/workspace".to_string());
+        }
+    }
+    args.push(image.to_string());
+    args.push("sh".to_string());
+    args.push("-c".to_string());
+    args.push(script.to_string());
+
+    Ok(DockerRunPlan { docker_host, args })
+}
+
+/// 把镜像作为长期容器启动。只适用于 Docker 档。
+pub fn plan_container_run(
+    choice: &RuntimeChoice,
+    image: &str,
+    container_name: &str,
+) -> Result<DockerRunPlan, String> {
+    let docker_host = match choice {
+        RuntimeChoice::LocalDocker => None,
+        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
+        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+            return Err("container deploy requires the docker tier".to_string());
+        }
+    };
+    Ok(DockerRunPlan {
+        docker_host,
+        args: vec![
+            "run".to_string(),
+            "-d".to_string(),
+            "--name".to_string(),
+            container_name.to_string(),
+            image.to_string(),
+        ],
+    })
+}
+
+/// 在 Docker 档里构建并推送镜像。返回 build 与 push 两条命令。
+pub fn plan_image_build(
+    choice: &RuntimeChoice,
+    dockerfile: &str,
+    context: &str,
+    destination: &str,
+) -> Result<(DockerRunPlan, DockerRunPlan), String> {
+    let docker_host = match choice {
+        RuntimeChoice::LocalDocker => None,
+        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
+        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+            return Err("image build requires the docker tier or kubernetes".to_string());
+        }
+    };
+    let build = DockerRunPlan {
+        docker_host: docker_host.clone(),
+        args: vec![
+            "build".to_string(),
+            "-f".to_string(),
+            dockerfile.to_string(),
+            "-t".to_string(),
+            destination.to_string(),
+            context.to_string(),
+        ],
+    };
+    let push = DockerRunPlan {
+        docker_host,
+        args: vec!["push".to_string(), destination.to_string()],
+    };
+    Ok((build, push))
+}
+
+/// 登录命令从标准输入读口令，参数里不放口令。
+pub fn plan_docker_login(
+    choice: &RuntimeChoice,
+    registry: &str,
+    username: &str,
+) -> Result<DockerRunPlan, String> {
+    let docker_host = match choice {
+        RuntimeChoice::LocalDocker => None,
+        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
+        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+            return Err("docker login requires the docker tier".to_string());
+        }
+    };
+    Ok(DockerRunPlan {
+        docker_host,
+        args: vec![
+            "login".to_string(),
+            registry.to_string(),
+            "-u".to_string(),
+            username.to_string(),
+            "--password-stdin".to_string(),
+        ],
+    })
+}
+
+/// 从 `registry/org/app:tag` 取出仓库主机。Docker Hub 的短名返回 None。
+pub fn registry_of_image(destination: &str) -> Option<&str> {
+    let host = destination.split('/').next()?;
+    if host.contains('.') || host.contains(':') || host == "localhost" {
+        Some(host)
+    } else {
+        None
+    }
+}
+
+pub fn redact_docker_host(host: &str) -> String {
+    if let Some(scheme_end) = host.find("://") {
+        let rest = &host[scheme_end + 3..];
+        if let Some(at) = rest.find('@') {
+            return format!("{}://{}", &host[..scheme_end], &rest[at + 1..]);
+        }
+    }
+    host.to_string()
+}
+
+/// 去掉 `https://user:token@host/...` 里的用户信息，避免检出日志带出凭证。
+/// `git clone` 检出指定分支的参数。调用方负责凭证注入和日志脱敏。
+pub fn git_clone_args(url: &str, branch: &str, target_dir: &str) -> Vec<String> {
+    vec![
+        "clone".to_string(),
+        "--depth".to_string(),
+        "1".to_string(),
+        "--branch".to_string(),
+        branch.to_string(),
+        "--single-branch".to_string(),
+        url.to_string(),
+        target_dir.to_string(),
+    ]
+}
+
+/// while 在每次判断前写入 `loop_index`。返回实际执行的序号；条件变假后停止。
+pub fn while_run_indices(
+    condition: &str,
+    base: &HashMap<String, String>,
+    max: usize,
+) -> Result<Vec<usize>, String> {
+    let mut index = 0usize;
+    let mut ran = Vec::new();
+    loop {
+        let mut env = base.clone();
+        env.insert("loop_index".to_string(), index.to_string());
+        if !eval_legacy(condition, &env)? {
+            break;
+        }
+        if index >= max {
+            return Err(format!("while exceeded {max} iterations"));
+        }
+        ran.push(index);
+        index += 1;
+    }
+    Ok(ran)
+}
+
+pub fn redact_git_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let Some(at) = rest.find('@') else {
+        return url.to_string();
+    };
+    format!("{}://{}", &url[..scheme_end], &rest[at + 1..])
+}
+
+/// 去掉文本里所有 `scheme://userinfo@host` 的 userinfo，并替换明确给出的 token。
+pub fn redact_git_text(text: &str, token: Option<&str>) -> String {
+    let mut out = text.to_string();
+    if let Some(token) = token {
+        if !token.is_empty() {
+            out = out.replace(token, "***");
+        }
+    }
+    redact_userinfo_text(&out)
+}
+
+fn redact_userinfo_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(rel) = text[i..].find("://") {
+            let scheme_at = i + rel;
+            out.push_str(&text[i..scheme_at + 3]);
+            let rest = &text[scheme_at + 3..];
+            if let Some(at) = rest.find('@') {
+                let host = &rest[at + 1..];
+                let end = host.find(char::is_whitespace).unwrap_or(host.len());
+                out.push_str(&host[..end]);
+                i = scheme_at + 3 + at + 1 + end;
+            } else {
+                i = scheme_at + 3;
+            }
+        } else {
+            out.push_str(&text[i..]);
+            break;
+        }
+    }
+    out
+}
+
+/// 替换 `${VAR}`。未定义的变量保留原样。
+pub fn substitute_env(input: &str, env: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i..].starts_with("${") {
+            if let Some(end) = input[i + 2..].find('}') {
+                let name = &input[i + 2..i + 2 + end];
+                if is_env_name(name) {
+                    if let Some(value) = env.get(name) {
+                        out.push_str(value);
+                    } else {
+                        out.push_str(&input[i..i + 2 + end + 1]);
+                    }
+                    i += 2 + end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
+/// if/while 使用的比较和真值判断。不含 `and` / `or` / 函数调用。
+pub fn eval_legacy(expr: &str, env: &HashMap<String, String>) -> Result<bool, String> {
+    let e = expr.trim();
+    if e.is_empty() {
+        return Ok(true);
+    }
+    if let Some(pos) = e.find("!=") {
+        let left = substitute_env(&e[..pos], env);
+        let right = strip_quotes(e[pos + 2..].trim());
+        let right = substitute_env(&right, env);
+        return Ok(left.trim() != right.trim());
+    }
+    if let Some(pos) = e.find("==") {
+        let left = substitute_env(&e[..pos], env);
+        let right = strip_quotes(e[pos + 2..].trim());
+        let right = substitute_env(&right, env);
+        return Ok(left.trim() == right.trim());
+    }
+    let value = substitute_env(e, env);
+    if value.contains("${") {
+        return Err(format!("unresolved variable in condition: {e}"));
+    }
+    let text = value.trim();
+    Ok(!text.is_empty() && text != "false" && text != "0")
+}
+
+fn strip_quotes(value: &str) -> String {
+    let value = value.trim();
+    if (value.starts_with('"') && value.ends_with('"') && value.len() >= 2)
+        || (value.starts_with('\'') && value.ends_with('\'') && value.len() >= 2)
+    {
+        value[1..value.len() - 1].to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn local(name: &str, default: bool) -> ExecutionEnvironment {
+        ExecutionEnvironment {
+            name: name.to_string(),
+            kind: EnvKind::LocalDocker,
+            docker_host: None,
+            is_default: default,
+        }
+    }
+
+    fn remote(name: &str) -> ExecutionEnvironment {
+        ExecutionEnvironment {
+            name: name.to_string(),
+            kind: EnvKind::RemoteDocker,
+            docker_host: Some("tcp://10.0.0.8:2376".to_string()),
+            is_default: false,
+        }
+    }
+
+    fn caps(kubernetes: bool, local_docker: bool) -> DeploymentCapabilities {
+        DeploymentCapabilities {
+            kubernetes,
+            local_docker,
+        }
+    }
+
+    fn env(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn cluster_wins_when_both_exist_and_unnamed() {
+        let envs = vec![local("lab", true), remote("edge")];
+        let choice = select_runtime(None, &envs, caps(true, true)).unwrap();
+        assert_eq!(choice, RuntimeChoice::Kubernetes);
+    }
+
+    #[test]
+    fn only_docker_uses_local_docker() {
+        let choice = select_runtime(None, &[], caps(false, true)).unwrap();
+        assert_eq!(choice, RuntimeChoice::LocalDocker);
+    }
+
+    #[test]
+    fn host_install_uses_host() {
+        let choice = select_runtime(None, &[], caps(false, false)).unwrap();
+        assert_eq!(choice, RuntimeChoice::Host);
+    }
+
+    #[test]
+    fn named_remote_is_used_even_when_cluster_exists() {
+        let envs = vec![remote("edge")];
+        let choice = select_runtime(Some("edge"), &envs, caps(true, true)).unwrap();
+        let plan = plan_shell_run(&choice, "alpine:3.19", "echo hi", Some("/tmp/sunmao-builds/one")).unwrap();
+        assert_eq!(plan.docker_host.as_deref(), Some("tcp://10.0.0.8:2376"));
+        assert!(!plan.args.iter().any(|arg| arg.contains("/tmp/sunmao-builds")));
+    }
+
+    #[test]
+    fn missing_name_fails() {
+        assert!(select_runtime(Some("missing"), &[], caps(true, true)).is_err());
+    }
+
+    #[test]
+    fn docker_image_build_plans_build_then_push() {
+        let choice = RuntimeChoice::LocalDocker;
+        let (build, push) = plan_image_build(&choice, "Dockerfile", ".", "example/app:1").unwrap();
+        assert!(build.docker_host.is_none());
+        assert_eq!(build.args[0], "build");
+        assert!(build.args.iter().any(|arg| arg == "example/app:1"));
+        assert_eq!(push.args, vec!["push".to_string(), "example/app:1".to_string()]);
+    }
+
+    #[test]
+    fn login_plan_keeps_password_out_of_args() {
+        let plan = plan_docker_login(&RuntimeChoice::LocalDocker, "registry.example", "builder").unwrap();
+        assert!(plan.args.iter().any(|arg| arg == "--password-stdin"));
+        assert!(!plan.args.iter().any(|arg| arg.contains("s3cret")));
+        assert_eq!(registry_of_image("registry.example/app:1"), Some("registry.example"));
+        assert_eq!(registry_of_image("library/app:1"), None);
+    }
+
+    #[test]
+    fn git_url_and_log_drop_credentials() {
+        assert_eq!(
+            redact_git_url("https://oauth2:supersecret@github.com/x/y.git"),
+            "https://github.com/x/y.git"
+        );
+        let red = redact_git_text("fatal: auth failed for supersecret\n", Some("supersecret"));
+        assert!(!red.contains("supersecret"));
+        assert!(red.contains("***"));
+        let echoed = redact_git_text(
+            "fatal: https://oauth2:supersecret@github.com/x/y.git\n",
+            None,
+        );
+        assert!(!echoed.contains("supersecret"));
+        assert!(echoed.contains("https://github.com/x/y.git"));
+    }
+
+    #[test]
+    fn clone_args_pin_the_requested_branch() {
+        let args = git_clone_args("https://github.com/xielforever/SunMao.git", "main", "/tmp/ws");
+        assert_eq!(
+            args,
+            vec![
+                "clone",
+                "--depth",
+                "1",
+                "--branch",
+                "main",
+                "--single-branch",
+                "https://github.com/xielforever/SunMao.git",
+                "/tmp/ws",
+            ]
+        );
+    }
+
+    #[test]
+    fn print_substitutes_parameters() {
+        let values = env(&[("IMAGE", "registry.example/go:1")]);
+        assert_eq!(
+            substitute_env("go sample ${IMAGE}", &values),
+            "go sample registry.example/go:1"
+        );
+        assert_eq!(substitute_env("keep ${MISSING}", &values), "keep ${MISSING}");
+    }
+
+    #[test]
+    fn while_runs_once_then_stops() {
+        let ran = while_run_indices(r#"${loop_index} != "1""#, &HashMap::new(), 100).unwrap();
+        assert_eq!(ran, vec![0]);
+    }
+
+    #[test]
+    fn if_and_while_conditions_stop() {
+        assert!(!eval_legacy(r#"${SKIP} != "true""#, &env(&[("SKIP", "true")])).unwrap());
+        assert!(eval_legacy(r#"${SKIP} != "true""#, &env(&[("SKIP", "false")])).unwrap());
+        assert!(eval_legacy(r#"${loop_index} != "1""#, &env(&[("loop_index", "0")])).unwrap());
+        assert!(!eval_legacy(r#"${loop_index} != "1""#, &env(&[("loop_index", "1")])).unwrap());
+        assert!(eval_legacy(r#"${BRANCH} == "main""#, &env(&[("BRANCH", "main")])).unwrap());
+        assert!(!eval_legacy(r#"${BRANCH} == "dev""#, &env(&[("BRANCH", "main")])).unwrap());
+    }
+
+    #[test]
+    fn substitute_env_preserves_utf8_chinese() {
+        let values = env(&[("BRANCH", "master"), ("MSG", "发布成功")]);
+        assert_eq!(
+            substitute_env("[branch-check] 当前是主干分支 ${BRANCH}，结果：${MSG}，保留 ${MISSING}", &values),
+            "[branch-check] 当前是主干分支 master，结果：发布成功，保留 ${MISSING}"
+        );
+        assert!(eval_legacy(r#"${MSG} == "发布成功""#, &values).unwrap());
+    }
+}

@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "repository": {
+    "url": "https://github.com/xielforever/SunMao",
+    "default_branch": "main",
+    "project_url": null
+  },
+  "authority": {
+    "kind": "github",
+    "ledger_path": null
+  },
+  "references": {
+    "scope": ["docs/current-plan.md"],
+    "dependencies": [],
+    "summaries": []
+  },
+  "tasks": {
+    "id_rule": "GitHub Issue 使用仓库自动编号。计划工作项保持 M1–M4，验收编号保持 A1–A21。正式 Issue 只包含已确认计划中的 Must。",
+    "work_package_label": "must",
+    "phase_label": "phase",
+    "milestone_rule": "阶段 Milestone 1 的标题是「阶段：SunMao CI/CD 与 12 次部署」，说明沿用 docs/current-plan.md 的「这次要留下的结果」，只挂阶段父项 #5。四个 Must 工作包各自一条 Milestone：2 为 M1 代码仓检出，3 为 M2 执行环境，4 为 M3 流水线语法，5 为 M4 十二次样品部署。子任务跟所属工作包。不按周拆分，不设截止日期。"
+  },
+  "status_mapping": {
+    "open": "open",
+    "closed": "closed"
+  },
+  "completion": {
+    "requirements": [
+      "A1：带凭证检出指定分支，日志无凭证。",
+      "A2–A4：执行环境跟随 SunMao 部署环境；无集群或点名时才用本地或远程 Docker。",
+      "A5：SunMao 语法可打印、替换参数、if/else 与 while，缺必填参数被拒绝。",
+      "A6–A17：Go、Java、Python、前端各自部署到服务器、容器和 Kubernetes，共 12 次成功。"
+    ],
+    "local_acceptance": "not_sufficient",
+    "ci_policy": "当前仓库没有被定为完成条件的云端 CI。不把尚未存在的工作流写成合并门禁。治理文件变更不要求跑全量构建。"
+  },
+  "validation": {
+    "commands": []
+  },
+  "evidence": {
+    "implementation": ["docs/current-plan.md"],
+    "gates": [],
+    "remote": "GitHub Issue 与 Pull Request 正文"
+  },
+  "templates": {
+    "task_form": {
+      "path": ".github/ISSUE_TEMPLATE/task.yml",
+      "fields": {
+        "background": "background",
+        "task": "task",
+        "scope": "scope",
+        "acceptance": "acceptance",
+        "verification": "verification",
+        "dependencies": "dependencies"
+      }
+    },
+    "bug_form": {
+      "path": ".github/ISSUE_TEMPLATE/bug.yml",
+      "fields": {
+        "task": "task",
+        "expected_actual": "expected_actual",
+        "reproduction": "reproduction",
+        "environment": "environment",
+        "impact": "impact",
+        "acceptance": "acceptance",
+        "evidence": "evidence"
+      }
+    },
+    "pull_request": {
+      "path": ".github/PULL_REQUEST_TEMPLATE.md",
+      "sections": {
+        "change": "变更与原因",
+        "task": "关联任务",
+        "validation": "验证与证据",
+        "limits": "未完成项与影响",
+        "progress": "进度核对"
+      }
+    }
+  }
+}

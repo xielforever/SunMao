@@ -31,6 +31,8 @@ export interface PipelineDef {
   description?: string;
   params?: ParamDef[];
   env?: Record<string, string>;
+  /** 点名执行环境。留空则跟随 SunMao 自己的部署环境。 */
+  environment?: string;
   steps: StepDef[];
 }
 
@@ -103,7 +105,11 @@ export type StepDef =
     // DSL: 模板渲染（取代 sed -i 变量替换）
     | ({ type: 'render_template'; name: string; template: string; output: string; vars?: Record<string, string> } & StepCommon)
     // DSL: 循环展开（for_each）
-    | ({ type: 'for_each'; name: string; items: string; var?: string; steps: StepDef[] } & StepCommon);
+    | ({ type: 'for_each'; name: string; items: string; var?: string; steps: StepDef[] } & StepCommon)
+    | ({ type: 'print'; name: string; message: string } & StepCommon)
+    | ({ type: 'if'; name: string; condition: string; then_steps?: StepDef[]; else_steps?: StepDef[] } & StepCommon)
+    | ({ type: 'while'; name: string; condition: string; steps?: StepDef[] } & StepCommon)
+    | ({ type: 'container_deploy'; name: string; image: string; container_name?: string } & StepCommon);
 
 export type BuildStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'waiting';
 
@@ -139,6 +145,16 @@ export interface Credential {
   id: string;
   name: string;
   cred_type: string;
+  account_url?: string | null;
+  created_at: string;
+}
+
+export interface ExecutionEnvironment {
+  id: string;
+  name: string;
+  kind: 'local_docker' | 'remote_docker';
+  docker_host?: string | null;
+  is_default: boolean;
   created_at: string;
 }
 
@@ -208,6 +224,7 @@ export interface BranchInfo {
 
 export interface LogEvent {
   event: string;
+  receivedAt?: number;
   data: {
     build_id: string;
     step_name?: string;

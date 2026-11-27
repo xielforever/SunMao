@@ -18,6 +18,10 @@ pub struct ShellParams {
     pub timeout_secs: u64,
     /// 若为 Some，则挂载该宿主目录到 /workspace（产物流转）
     pub workspace_host_path: Option<String>,
+    /// 私有镜像仓库的拉取 Secret。空则不挂载。
+    pub image_pull_secret: Option<String>,
+    /// 指定调度节点名（确保与共享工作区 Pod 同节点）
+    pub node_name: Option<String>,
 }
 
 /// 执行 shell 脚本步骤
@@ -38,6 +42,8 @@ pub async fn execute(
         &params.cpu,
         &params.memory,
         params.workspace_host_path.as_deref(),
+        params.image_pull_secret.as_deref(),
+        params.node_name.as_deref(),
     );
 
     kube.create_pod(&params.namespace, &pod)

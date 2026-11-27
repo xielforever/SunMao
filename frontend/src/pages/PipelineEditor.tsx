@@ -16,7 +16,7 @@ import StepPalette from '../components/StepPalette';
 import StepConfigPanel from '../components/StepConfigPanel';
 import AddStepModal from '../components/AddStepModal';
 import PipelineHelpContent from '../components/PipelineHelpContent';
-import { STEP_TYPE_CONFIG } from '../utils/stepConfig';
+import { STEP_TYPE_CONFIG, createDefaultStep } from '../utils/stepConfig';
 import type { StepDef } from '../types';
 import { palette, tokens } from '../theme';
 
@@ -309,6 +309,13 @@ const PipelineEditor: React.FC = () => {
             value={editor.pipelineDef.name}
             onChange={(e) => editor.updateMeta('name', e.target.value)}
           />
+          <Input
+            placeholder="执行环境：留空跟随 SunMao 部署环境，或填写本地/远程 Docker 名称"
+            size="small"
+            style={{ maxWidth: 520, marginLeft: 8 }}
+            value={editor.pipelineDef.environment || ''}
+            onChange={(e) => editor.updateMeta('environment', e.target.value.trim() ? e.target.value : undefined)}
+          />
         </div>
       )}
 
@@ -384,7 +391,13 @@ const PipelineEditor: React.FC = () => {
       {/* Step Config Drawer */}
       <StepConfigPanel
         open={configPanelOpen}
-        step={selectedStepIdx !== null && editor.pipelineDef ? editor.pipelineDef.steps[selectedStepIdx] : null}
+        step={
+          pendingAddType
+            ? (createDefaultStep(pendingAddType) as StepDef)
+            : selectedStepIdx !== null && editor.pipelineDef
+              ? editor.pipelineDef.steps[selectedStepIdx]
+              : null
+        }
         index={selectedStepIdx}
         onSave={handleStepSave}
         onClose={() => { setConfigPanelOpen(false); setPendingAddType(null); }}

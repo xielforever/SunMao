@@ -1,0 +1,7 @@
+{
+  "name": "sunmao-sample-frontend",
+  "private": true,
+  "scripts": {
+    "build": "node build.js"
+  }
+}

@@ -6,6 +6,7 @@ import {
   BellOutlined, GlobalOutlined, HourglassOutlined,
   CheckCircleOutlined, LockOutlined,
   FileTextOutlined, RetweetOutlined,
+  MessageOutlined, BranchesOutlined, ReloadOutlined, ContainerOutlined,
 } from '@ant-design/icons';
 
 /** 步骤类型元数据 */
@@ -307,6 +308,59 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       },
     ],
   },
+  print: {
+    type: 'print',
+    title: '打印',
+    stage: '语法',
+    summary: '把消息写入构建日志，支持 ${VAR} 参数替换。',
+    icon: <MessageOutlined />,
+    color: STEP_COLORS.gray,
+    default: { name: 'print', message: 'hello ${BUILD_NUMBER}' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'print' },
+      { name: 'message', label: '消息', control: 'input', required: true, placeholder: 'hello ${NAME}' },
+    ],
+  },
+  if: {
+    type: 'if',
+    title: '条件分支',
+    stage: '语法',
+    summary: '条件为真执行 then，否则执行 else。',
+    icon: <BranchesOutlined />,
+    color: STEP_COLORS.purple,
+    default: { name: 'branch', condition: '${FLAG} == "yes"', then_steps: [], else_steps: [] },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'branch' },
+      { name: 'condition', label: '条件', control: 'input', required: true, placeholder: '${FLAG} == "yes"' },
+    ],
+  },
+  while: {
+    type: 'while',
+    title: 'while 循环',
+    stage: '语法',
+    summary: '条件为真时重复执行，变假后停止。可用 ${loop_index}。',
+    icon: <ReloadOutlined />,
+    color: STEP_COLORS.teal,
+    default: { name: 'loop', condition: '${loop_index} != "1"', steps: [] },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'loop' },
+      { name: 'condition', label: '条件', control: 'input', required: true, placeholder: '${loop_index} != "1"' },
+    ],
+  },
+  container_deploy: {
+    type: 'container_deploy',
+    title: '容器部署',
+    stage: '部署',
+    summary: '在 Docker 档把镜像启动为容器。',
+    icon: <ContainerOutlined />,
+    color: STEP_COLORS.green,
+    default: { name: 'deploy-container', image: '', container_name: '' },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'deploy-container' },
+      { name: 'image', label: '镜像', control: 'input', required: true, placeholder: 'registry/org/app:tag' },
+      { name: 'container_name', label: '容器名', control: 'input', placeholder: 'app' },
+    ],
+  },
 };
 
 /** 获取步骤的概要摘要文本（用于卡片显示） */
@@ -336,6 +390,14 @@ export function getStepSummary(step: StepDef): string {
       return `${step.template} → ${step.output}`;
     case 'for_each':
       return `items=${step.items}${step.var ? ` (var=${step.var})` : ''}`;
+    case 'print':
+      return step.message || '?';
+    case 'if':
+      return step.condition || '?';
+    case 'while':
+      return step.condition || '?';
+    case 'container_deploy':
+      return step.image || '?';
     default:
       return '?';
   }

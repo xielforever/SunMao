@@ -27,7 +27,7 @@
 | 字段 | 记录 |
 | --- | --- |
 | 计划状态 | 已确认 |
-| 确认记录 | 2026-11-27 用户回复「Q1,我希望临时拉起helm,同时支持多个helm版本,确保兼容性 / Q2,支持跨命名空间 / Q3,都需要支持,helm模板可通过代码仓,也可以在sunmao平台配置 / Q4,纳入必须,做一次真实验收」。 |
+| 确认记录 | 2026-11-27 用户回复「Q1,我希望临时拉起helm,同时支持多个helm版本,确保兼容性 / Q2,支持跨命名空间 / Q3,都需要支持,helm模板可通过代码仓,也可以在sunmao平台配置 / Q4,纳入必须,做一次真实验收」。独立阶段 Milestone #7，阶段父项 `#26`，Must 工作包为 `#27`（HM1）、`#28`（HM2）、`#29`（HM3）、`#30`（HM4）、`#31`（HM5）。 |
 | 已确认范围与约束 | 1. 执行模式：临时拉起隔离 Helm 容器（K8s Pod / Docker），支持 `helm_version`（按 Nacos/配置表 `executor.helm_images` 映射）与 `helm_image` 覆盖，实现多版本兼容。<br>2. 跨命名空间：支持 `kubeconfig_credential`（AES-256-GCM 加密存库 + 临时 Secret 只读挂载 + 必清理）及同集群 `rbac.helmDeployNamespaces` / `rbac.clusterWideHelm`。<br>3. 模板来源与动作：支持代码仓工作区 Chart、SunMao 平台托管模板（`helm_charts` 表 + CRUD API + UI，`chart_template` 或 `platform://` 引用）、HTTP Repo、OCI Registry；动作支持 `upgrade`（`upgrade --install`）、`rollback`、`uninstall`、`template`。<br>4. 前端与验收：编排器表单、模板管理页、帮助页全部纳入，并在 CCE 做真实端到端验收。 |
 | 待决事项及影响 | 无。 |
 | 这次排除或延期 | Helm v2 支持与第三方 Helm 插件生态（建议 W）。 |
@@ -58,9 +58,9 @@
 
 | 对应验收 | 工作项或 Issue | PR／提交与验证环境 | 实际验证与结果 | 证据与待补项 |
 | --- | --- | --- | --- | --- |
-| H1 | HM2 | 待记录。 | 待执行。 | 待绑定 Issue 编号与单测输出。 |
-| H2 | HM1 / HM2 / HM5 | 待记录。 | 待执行。 | 待绑定 Issue 编号与单测/CCE 实测证据。 |
-| H3 | HM2 / HM3 / HM5 | 待记录。 | 待执行。 | 待绑定 Issue 编号与多版本实测证据。 |
-| H4 | HM1 / HM2 / HM3 / HM5 | 待记录。 | 待执行。 | 待绑定 Issue 编号与跨命名空间/脱敏证据。 |
-| H5 | HM2 / HM5 | 待记录。 | 待执行。 | 待绑定 Issue 编号与安装/升级/回滚/卸载实测证据。 |
-| H6 | HM4 / HM5 | 待记录。 | 待执行。 | 待绑定 Issue 编号与 `npm run build` 及线上页面验证。 |
+| H1 | HM2 #28 | 提交 `4ee3ac2`（Windows 本地单测 + CCE 线上 `/api/projects/{id}/pipelines`） | `cargo test --workspace` 退出码 0（83 passed / 0 failed），覆盖 `test_helm_deploy_parse_and_validate`、`test_resolve_helm_image_multi_version`、`steps::helm_deploy::tests` 4 项及 `for_each` 展开。 | 已通过（见 #28）。 |
+| H2 | HM1 #27 / HM2 #28 / HM5 #31 | 提交 `4ee3ac2`；CCE Release rev 9（Pod `sunmao-58bd6b9cbf-6fqfw`，PG `17.12`，`_sqlx_migrations = 10`） | 实测 `POST /api/helm-charts` 创建 `cce-accept-chart`（含 `Chart.yaml`/`values.yaml`/`templates/*`），分别以 `chart_template: cce-accept-chart`（Test A）和 `chart: platform://cce-accept-chart`（Test B）自动物化到工作区并成功发布/升级。 | 已通过（见 #27、#28、#31）。 |
+| H3 | HM2 #28 / HM3 #29 / HM5 #31 | 同上；SWR 多版本镜像 `alpine-helm:3.14.4` 与 `alpine-helm:3.17.3`，Nacos `sunmao.toml`（MD5 `899a9ea80600a0b4fcf5b9ff2ff2df71`） | Test A 日志确认 `v3.14.4`，Test B/C 日志确认 `v3.17.3`；执行完毕后确认 CCE `sunmao` 命名空间零残留 `sunmao.dev/component=helm-deploy` 临时 Pod 与临时 Secret。 | 已通过（见 #28、#29、#31）。 |
+| H4 | HM1 #27 / HM2 #28 / HM3 #29 / HM5 #31 | 提交 `4ee3ac2`；CCE Release rev 9 + `helm template` 跨命名空间 RBAC 校验 | PG 17 核验 `kubeconfig` 凭证 `content` 字段以 `enc:` 密文落库；Test A 通过 `kubeconfig_credential` + `set_secrets` 渲染成功（ConfigMap `secret_len=23`）且构建日志零明文泄露（`secret_leaked=False`）；Test C 验证代码仓 Chart（`git_clone` + `values_files` + `helm template`）；`helm template` 验证 `rbac.helmDeployNamespaces` 与 `rbac.clusterWideHelm` 渲染正确；单测覆盖 OCI `helm registry login --password-stdin` 与 HTTP Repo 认证。 | 已通过（见 #27、#28、#29、#31）。 |
+| H5 | HM2 #28 / HM5 #31 | 提交 `4ee3ac2`；CCE Release rev 9 | 完整闭环实测：Test A 首次安装（rev 1 `install-v1-helm314`）→ Test B 升级（rev 2 `upgraded-v2-helm317`）→ Test D 错误镜像 `atomic: true` 构建失败并自动回滚（rev 3 failed → rev 4 `Rollback to 2`，ConfigMap 保持 `upgraded-v2-helm317`）→ Test E 显式 `rollback` 到 rev 1（ConfigMap 恢复 `install-v1-helm314`）→ Test F `uninstall` 卸载清理完成。 | 已通过（见 #28、#31）。 |
+| H6 | HM4 #30 / HM5 #31 | 提交 `4ee3ac2`；前端镜像 `swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend:20261127-4ee3ac2` | `npm --prefix frontend run build`（`tsc -b && vite build`）退出码 0；CCE 前端容器 `GET /` 返回 `200 OK`；`STEP_TYPE_CONFIG`、`Templates.tsx`（含「Helm Chart 模板」多文件管理 Tab）与 `pipelineHelpData.ts` 均已上线。 | 已通过（见 #30、#31）。 |

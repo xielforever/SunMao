@@ -1,0 +1,2 @@
+# 确保 SQL 迁移文件在 Windows 与 Linux 下始终保持 LF 换行，避免 sqlx 校验和漂移
+migrations/*.sql text eol=lf

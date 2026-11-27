@@ -25,6 +25,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 COPY config/ config/
 COPY migrations/ migrations/
+# 统一 migrations/*.sql 为 LF，避免 Windows/Linux 宿主机换行符差异导致 sqlx checksum 漂移
+RUN sed -i 's/\r$//' migrations/*.sql
 
 # 编译 release
 RUN cargo build --release --package sunmao-server

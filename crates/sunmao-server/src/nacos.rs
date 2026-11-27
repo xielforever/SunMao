@@ -178,16 +178,26 @@ impl AuthPlugin for NacosAuthPlugin {
     }
 }
 
-struct LoggingConfigListener;
+/// 配置变更回调类型：(content, data_id, md5)
+pub type ConfigChangeCallback = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 
-impl ConfigChangeListener for LoggingConfigListener {
+struct HotReloadConfigListener {
+    on_change: ConfigChangeCallback,
+}
+
+impl ConfigChangeListener for HotReloadConfigListener {
     fn notify(&self, config_resp: ConfigResponse) {
         info!(
             namespace = %config_resp.namespace(),
             group = %config_resp.group(),
             data_id = %config_resp.data_id(),
             md5 = %config_resp.md5(),
-            "Nacos configuration updated (restart pod to apply static bootstrap changes)"
+            "Received Nacos configuration change notification"
+        );
+        (self.on_change)(
+            config_resp.content(),
+            config_resp.data_id(),
+            config_resp.md5(),
         );
     }
 }
@@ -283,10 +293,10 @@ fn normalize_namespace(ns: &str) -> String {
     }
 }
 
-/// 从 Nacos 配置中心拉取初始配置（若配置存在则监听变更）
+/// 从 Nacos 配置中心拉取初始配置（返回 ConfigService、配置原文与 md5）
 pub async fn init_config_center(
     cfg: &NacosConfig,
-) -> anyhow::Result<Option<(ConfigService, String)>> {
+) -> anyhow::Result<Option<(ConfigService, String, String)>> {
     if !cfg.enabled || !cfg.config_enabled {
         return Ok(None);
     }
@@ -303,26 +313,49 @@ pub async fn init_config_center(
         .await?;
 
     let content = resp.content().to_string();
+    let md5 = resp.md5().to_string();
     info!(
         namespace = %cfg.namespace,
         group = %cfg.group,
         data_id = %cfg.data_id,
-        md5 = %resp.md5(),
+        md5 = %md5,
         "Fetched configuration from Nacos"
     );
 
-    if let Err(e) = config_service
+    Ok(Some((config_service, content, md5)))
+}
+
+/// 绑定运行期配置热更新监听器
+pub async fn attach_config_listener(
+    config_service: &ConfigService,
+    cfg: &NacosConfig,
+    on_change: ConfigChangeCallback,
+) -> anyhow::Result<()> {
+    config_service
         .add_listener(
             cfg.data_id.clone(),
             cfg.group.clone(),
-            Arc::new(LoggingConfigListener),
+            Arc::new(HotReloadConfigListener { on_change }),
         )
-        .await
-    {
-        warn!(error = %e, "Failed to attach Nacos config change listener");
-    }
+        .await?;
+    info!(
+        namespace = %cfg.namespace,
+        group = %cfg.group,
+        data_id = %cfg.data_id,
+        "Attached Nacos hot-reload config listener"
+    );
+    Ok(())
+}
 
-    Ok(Some((config_service, content)))
+/// 仅保持 ConfigService 存活（用于启用配置中心但关闭服务注册的场景）
+pub fn runtime_config_only(cfg: &NacosConfig, config_service: ConfigService) -> NacosRuntime {
+    NacosRuntime {
+        _config_service: Some(config_service),
+        naming_service: None,
+        service_name: cfg.service_name.clone(),
+        group: cfg.group.clone(),
+        instance: None,
+    }
 }
 
 /// 注册 `sunmao-server` 实例到 Nacos 服务发现

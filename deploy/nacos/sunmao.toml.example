@@ -1,0 +1,62 @@
+# SunMao Nacos 配置中心标准模板（CCE infra Nacos 3 + PostgreSQL 17）
+#
+# Nacos 位置建议：
+#   Namespace: sunmao
+#   Group:     DEFAULT_GROUP
+#   Data ID:   sunmao.toml
+#   格式:      TOML
+#
+# 热更新说明：
+#   [热更新] 标记的字段在 Nacos 发布后无需重启 Pod 即自动生效（含安全校验与失败回滚保护）。
+#   [需重启] 标记的字段变更后服务会保留现连接并在日志及 /readyz 的 pending_restart_fields 中提示滚动重启。
+#
+# 安全提醒：
+#   本文件仅包含占位符，切勿将真实密码/密钥提交至 Git；请在 Nacos 中为 `sunmao` 命名空间配置独立最小权限账号。
+
+[server]
+# [需重启] 监听地址与端口
+host = "0.0.0.0"
+port = 8080
+# [热更新] 允许跨域访问的前端 Origin 白名单
+cors_origins = ["http://localhost:5173"]
+
+[database]
+# [需重启] CCE infra 命名空间 PostgreSQL 17 连接串（全新空库，启动自动执行 migrations/0001-0009）
+# 若 PG 17 强制启用 TLS，请将 sslmode 改为 require
+url = "postgres://sunmao:<PG17_PASSWORD>@infra-core-postgres-headless.infra.svc.cluster.local:5432/sunmao?sslmode=disable"
+# [需重启] 连接池大小
+max_connections = 20
+min_connections = 2
+
+[executor]
+# [热更新] 构建工作目录、构建镜像、命名空间、并发上限、部署超时与私有镜像拉取 Secret
+work_dir = "/tmp/sunmao-builds"
+kaniko_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2"
+git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
+build_namespace = "sunmao"
+max_concurrent = 3
+deploy_timeout_secs = 180
+image_pull_secret = "swr-pull-secret"
+# [需重启] SSE 事件总线容量
+event_bus_capacity = 2048
+
+[gitee]
+# [热更新] Gitee OpenAPI 基址与 Webhook 校验密钥
+api_base = "https://gitee.com/api/v5"
+webhook_secret = "<WEBHOOK_SECRET>"
+
+[swr]
+# [热更新] 华为云 SWR 默认区域、仓库地址与组织
+region = "cn-east-2"
+registry = "swr.cn-east-2.myhuaweicloud.com"
+organization = "dx_x2era"
+
+[auth]
+# [热更新] 登录认证开关、JWT 签名密钥、过期时间、管理员账号口令与凭证 AES-256-GCM 加密密钥
+enabled = true
+jwt_secret = "<JWT_SECRET_AT_LEAST_32_CHARS>"
+token_expiry_secs = 86400
+admin_username = "admin"
+admin_password = "<STRONG_ADMIN_PASSWORD>"
+# 64 字符 hex（32 字节），上线后请保持固定，变更前需评估存量加密凭证解密兼容性
+encryption_key = "<64_HEX_ENCRYPTION_KEY>"

@@ -57,17 +57,23 @@ pub fn create_router(state: AppState) -> Router {
             middleware::auth::auth_middleware,
         ));
 
-    // CORS 配置（白名单模式）
-    let cors_origins: Vec<_> = state
-        .config
-        .server
-        .cors_origins
-        .iter()
-        .filter_map(|o| o.parse().ok())
-        .collect();
-
+    // CORS 配置（白名单模式，支持 Nacos 热更新 server.cors_origins）
+    let cors_config = state.shared_config();
     let cors = CorsLayer::new()
-        .allow_origin(cors_origins)
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(move |origin, _| {
+            let Ok(origin_str) = origin.to_str() else {
+                return false;
+            };
+            cors_config
+                .read()
+                .map(|cfg| {
+                    cfg.server
+                        .cors_origins
+                        .iter()
+                        .any(|allowed| allowed == "*" || allowed == origin_str)
+                })
+                .unwrap_or(false)
+        }))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE, Method::OPTIONS])
         .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
         .max_age(Duration::from_secs(3600));

@@ -263,7 +263,7 @@ pub struct AuthConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// JWT 签名密钥（从环境变量 SUNMAO_JWT_SECRET 读取）
+    /// JWT 签名密钥（可在 Nacos 中配置，或由环境变量 SUNMAO_JWT_SECRET 覆盖）
     #[serde(default = "default_jwt_secret")]
     pub jwt_secret: String,
 
@@ -278,6 +278,22 @@ pub struct AuthConfig {
     /// 管理员密码
     #[serde(default = "default_admin_password")]
     pub admin_password: String,
+
+    /// 凭证 AES-256-GCM 加密密钥（64 字符 hex；支持在 Nacos 中配置，或由 SUNMAO_ENCRYPTION_KEY 覆盖）
+    #[serde(default)]
+    pub encryption_key: String,
+}
+
+impl AuthConfig {
+    /// 解析当前配置中的凭证加密密钥；若配置字段为空则回退读取环境变量 `SUNMAO_ENCRYPTION_KEY`。
+    pub fn resolved_encryption_key(&self) -> Option<[u8; 32]> {
+        if !self.encryption_key.trim().is_empty() {
+            return crate::crypto::parse_encryption_key(&self.encryption_key);
+        }
+        std::env::var("SUNMAO_ENCRYPTION_KEY")
+            .ok()
+            .and_then(|v| crate::crypto::parse_encryption_key(&v))
+    }
 }
 
 impl Default for AuthConfig {
@@ -288,6 +304,7 @@ impl Default for AuthConfig {
             token_expiry_secs: default_token_expiry(),
             admin_username: default_admin_username(),
             admin_password: default_admin_password(),
+            encryption_key: String::new(),
         }
     }
 }
@@ -425,11 +442,18 @@ impl AppConfig {
 
     /// 将 Nacos 远程配置内容按格式（TOML / YAML / JSON）合并到本地配置之上，并重新应用环境变量覆盖。
     ///
-    /// 最终优先级：环境变量 > Nacos 远程配置 > 本地配置文件 > 默认值
+    /// `[nacos]` 属于本地 bootstrap 配置，远端配置中的 `[nacos]` 段会被显式忽略，避免反向覆盖连接配置。
+    /// 最终优先级：环境变量 > Nacos 远程配置（不含 `[nacos]`） > 本地配置文件 > 默认值
     pub fn load_with_remote_override(remote_content: &str, data_id: &str) -> anyhow::Result<Self> {
         let mut base_table = Self::load_local_toml_table()?;
-        let remote_value = Self::parse_remote_config_value(remote_content, data_id)?;
-        if let Some(remote_table) = remote_value.as_table() {
+        let mut remote_value = Self::parse_remote_config_value(remote_content, data_id)?;
+        if let Some(remote_table) = remote_value.as_table_mut() {
+            if remote_table.remove("nacos").is_some() {
+                tracing::debug!(
+                    data_id = %data_id,
+                    "Ignoring [nacos] section in remote Nacos config (bootstrap-only)"
+                );
+            }
             Self::deep_merge_toml_tables(&mut base_table, remote_table);
         } else {
             anyhow::bail!("Nacos 远程配置根节点必须为对象/表结构");
@@ -454,6 +478,9 @@ impl AppConfig {
     }
 
     fn parse_remote_config_value(content: &str, data_id: &str) -> anyhow::Result<toml::Value> {
+        if content.trim().is_empty() {
+            anyhow::bail!("Nacos 远程配置内容为空");
+        }
         let lower = data_id.to_ascii_lowercase();
         if lower.ends_with(".yaml") || lower.ends_with(".yml") {
             let json_val: serde_json::Value = serde_yaml::from_str(content)?;
@@ -528,6 +555,13 @@ impl AppConfig {
         if let Ok(password) = std::env::var("SUNMAO_ADMIN_PASSWORD") {
             if !password.trim().is_empty() {
                 config.auth.admin_password = password;
+            }
+        }
+
+        // 凭证加密密钥覆盖
+        if let Ok(key) = std::env::var("SUNMAO_ENCRYPTION_KEY") {
+            if !key.trim().is_empty() {
+                config.auth.encryption_key = key.trim().to_string();
             }
         }
 
@@ -627,9 +661,9 @@ impl AppConfig {
             );
         }
         // P0-2：生产模式必须启用凭证加密，否则凭证明文入库
-        if crate::crypto::load_encryption_key().is_none() {
+        if self.auth.resolved_encryption_key().is_none() {
             errors.push(
-                "未配置有效的 SUNMAO_ENCRYPTION_KEY（64 位 hex），凭证将明文入库；生产模式下拒绝启动".to_string(),
+                "未配置有效的凭证加密密钥（64 位 hex，请通过 Nacos auth.encryption_key 或环境变量 SUNMAO_ENCRYPTION_KEY 配置），生产模式下拒绝启动".to_string(),
             );
         }
 
@@ -638,6 +672,48 @@ impl AppConfig {
         } else {
             Err(errors)
         }
+    }
+
+    /// 对比两份配置中需要重启进程才能生效的静态基础设施字段
+    pub fn diff_static_fields(&self, other: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.server.host != other.server.host {
+            changed.push("server.host");
+        }
+        if self.server.port != other.server.port {
+            changed.push("server.port");
+        }
+        if self.database.url != other.database.url {
+            changed.push("database.url");
+        }
+        if self.database.max_connections != other.database.max_connections {
+            changed.push("database.max_connections");
+        }
+        if self.database.min_connections != other.database.min_connections {
+            changed.push("database.min_connections");
+        }
+        if self.executor.event_bus_capacity != other.executor.event_bus_capacity {
+            changed.push("executor.event_bus_capacity");
+        }
+        if self.nacos.server_addr != other.nacos.server_addr {
+            changed.push("nacos.server_addr");
+        }
+        if self.nacos.grpc_port != other.nacos.grpc_port {
+            changed.push("nacos.grpc_port");
+        }
+        if self.nacos.namespace != other.nacos.namespace {
+            changed.push("nacos.namespace");
+        }
+        if self.nacos.group != other.nacos.group {
+            changed.push("nacos.group");
+        }
+        if self.nacos.data_id != other.nacos.data_id {
+            changed.push("nacos.data_id");
+        }
+        if self.nacos.service_name != other.nacos.service_name {
+            changed.push("nacos.service_name");
+        }
+        changed
     }
 }
 
@@ -721,7 +797,8 @@ url = "postgres://user:pass@db:5432/mydb"
     }
 
     #[test]
-    fn test_remote_nacos_toml_and_yaml_merge() {
+    fn test_remote_nacos_toml_and_yaml_merge_ignores_remote_nacos_section() {
+        let local_baseline = AppConfig::load().unwrap();
         let remote_toml = r#"
 [database]
 url = "postgres://sunmao:secret@infra-core-postgres-headless.infra.svc.cluster.local:5432/sunmao?sslmode=disable"
@@ -729,22 +806,72 @@ max_connections = 20
 
 [nacos]
 enabled = true
-namespace = "sunmao"
+server_addr = "evil.invalid:8848"
+namespace = "other-ns"
 "#;
         let cfg = AppConfig::load_with_remote_override(remote_toml, "sunmao.toml").unwrap();
         assert_eq!(cfg.database.max_connections, 20);
         assert!(cfg.database.url.contains("infra-core-postgres-headless.infra.svc.cluster.local"));
-        assert!(cfg.nacos.enabled);
-        assert_eq!(cfg.nacos.namespace, "sunmao");
+        // 远端 [nacos] 段被忽略，保持本地 bootstrap 值
+        assert_eq!(cfg.nacos.enabled, local_baseline.nacos.enabled);
+        assert_eq!(cfg.nacos.server_addr, local_baseline.nacos.server_addr);
+        assert_eq!(cfg.nacos.namespace, local_baseline.nacos.namespace);
 
         let remote_yaml = r#"
 database:
   max_connections: 30
+swr:
+  organization: custom_org
 nacos:
-  service_name: sunmao-api
+  service_name: overridden-should-be-ignored
 "#;
         let cfg_yaml = AppConfig::load_with_remote_override(remote_yaml, "sunmao.yaml").unwrap();
         assert_eq!(cfg_yaml.database.max_connections, 30);
-        assert_eq!(cfg_yaml.nacos.service_name, "sunmao-api");
+        assert_eq!(cfg_yaml.swr.organization, "custom_org");
+        assert_eq!(cfg_yaml.nacos.service_name, local_baseline.nacos.service_name);
+    }
+
+    #[test]
+    fn test_nacos_full_managed_production_security_without_env() {
+        let remote_toml = r#"
+[database]
+url = "postgres://sunmao:strongpass@infra-core-postgres-headless.infra.svc.cluster.local:5432/sunmao?sslmode=disable"
+
+[auth]
+enabled = true
+jwt_secret = "nacos-managed-jwt-secret-with-more-than-32-chars"
+admin_username = "admin"
+admin_password = "Nacos#StrongPassword2026"
+encryption_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+"#;
+        let cfg = AppConfig::load_with_remote_override(remote_toml, "sunmao.toml").unwrap();
+        assert!(cfg.validate_production_security().is_ok());
+        assert!(cfg.auth.resolved_encryption_key().is_some());
+    }
+
+    #[test]
+    fn test_remote_nacos_empty_content_rejected() {
+        assert!(AppConfig::load_with_remote_override("   \n ", "sunmao.toml").is_err());
+    }
+
+    #[test]
+    fn test_diff_static_fields() {
+        let base = AppConfig::default();
+        let mut hot = base.clone();
+        hot.executor.max_concurrent = 8;
+        hot.executor.kaniko_image = "swr.example/kaniko:v2".to_string();
+        hot.auth.jwt_secret = "new-jwt-secret-that-is-very-strong-123456".to_string();
+        hot.auth.encryption_key =
+            "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_string();
+        hot.server.cors_origins = vec!["https://sunmao.example.com".to_string()];
+        assert!(base.diff_static_fields(&hot).is_empty());
+
+        let mut static_changed = base.clone();
+        static_changed.server.port = 9090;
+        static_changed.database.url = "postgres://u:p@pg17:5432/sunmao".to_string();
+        assert_eq!(
+            base.diff_static_fields(&static_changed),
+            vec!["server.port", "database.url"]
+        );
     }
 }

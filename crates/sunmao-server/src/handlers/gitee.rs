@@ -112,7 +112,7 @@ pub async fn list_branches(
         }
         GitHost::Gitee => format!(
             "{}/repos/{owner}/{repo}/branches?per_page=100",
-            state.config.gitee.api_base.trim_end_matches('/')
+            state.current_config().gitee.api_base.trim_end_matches('/')
         ),
     };
     let client = git_http();
@@ -195,7 +195,7 @@ pub async fn test_connection(
         GitHost::Github => "https://api.github.com/user".to_string(),
         GitHost::Gitee => format!(
             "{}/user",
-            state.config.gitee.api_base.trim_end_matches('/')
+            state.current_config().gitee.api_base.trim_end_matches('/')
         ),
     };
     let user_resp = authorized_get(&client, host, &user_url, Some(&token))
@@ -235,7 +235,7 @@ pub async fn test_connection(
             GitHost::Github => format!("https://api.github.com/repos/{owner}/{repo}"),
             GitHost::Gitee => format!(
                 "{}/repos/{owner}/{repo}",
-                state.config.gitee.api_base.trim_end_matches('/')
+                state.current_config().gitee.api_base.trim_end_matches('/')
             ),
         };
         let repo_resp = authorized_get(&client, host, &repo_api, Some(&token))
@@ -453,7 +453,7 @@ async fn load_credential_token(state: &AppState, id: Uuid) -> AppResult<(String,
             "只能测试 GitHub 或 Gitee 令牌".into(),
         ));
     }
-    if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+    if let Some(key) = state.current_config().auth.resolved_encryption_key() {
         sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key).map_err(|err| {
             sunmao_shared::AppError::Internal(format!("无法解密凭证: {err}"))
         })?;
@@ -478,7 +478,8 @@ pub async fn update_commit_status(
     success: bool,
     build_url: &str,
 ) {
-    let api_base = &state.config.gitee.api_base;
+    let cfg = state.current_config();
+    let api_base = &cfg.gitee.api_base;
 
     let (owner, repo) = match parse_gitee_repo(repo_url) {
         Some(parsed) => parsed,

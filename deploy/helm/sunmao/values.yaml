@@ -79,6 +79,9 @@ config:
     webhookSecret: ""
   nacos:
     enabled: false
+    # true 时进入 Nacos 全量配置托管模式：ConfigMap 仅保留 Nacos bootstrap，
+    # 不再通过 K8s Secret/Env 注入 DATABASE_URL、SUNMAO_AUTH_* 等会覆盖 Nacos 的变量
+    manageAllConfig: false
     serverAddr: infra-core-nacos-headless.infra.svc.cluster.local:8848
     # 留空默认按 serverAddr 端口 + 1000（即 9848）
     grpcPort: ""
@@ -109,7 +112,7 @@ postgres:
     sslMode: disable
   image:
     repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/postgres
-    tag: 16-alpine
+    tag: 17-alpine
     pullPolicy: IfNotPresent
   port: 5432
   database: sunmao

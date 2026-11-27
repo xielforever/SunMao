@@ -72,3 +72,13 @@ app: sunmao
 {{- default "sunmao-nacos-secret" .Values.config.nacos.secretName }}
 {{- end }}
 {{- end }}
+
+{{/*
+是否开启 Nacos 全量配置托管模式：开启后所有 SunMao 平台元数据（含数据库连接与认证/加密密钥）
+均从 Nacos sunmao.toml 读取并支持运行期热更新，K8s 侧仅保留 Nacos bootstrap 与连接凭据。
+*/}}
+{{- define "sunmao.nacosManagedConfig" -}}
+{{- if and .Values.config.nacos.enabled .Values.config.nacos.configEnabled .Values.config.nacos.manageAllConfig -}}
+true
+{{- end -}}
+{{- end -}}

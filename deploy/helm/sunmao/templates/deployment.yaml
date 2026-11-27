@@ -54,11 +54,13 @@ spec:
             {{- end }}
             - name: SUNMAO_CONFIG
               value: /etc/sunmao/production.toml
+            {{- if or .Values.postgres.enabled (ne (include "sunmao.nacosManagedConfig" .) "true") }}
             - name: DATABASE_URL
               valueFrom:
                 secretKeyRef:
                   name: {{ include "sunmao.dbSecretName" . }}
                   key: url
+            {{- end }}
             {{- if .Values.config.nacos.enabled }}
             - name: NACOS_ENABLED
               value: "true"
@@ -93,6 +95,7 @@ spec:
                   name: {{ include "sunmao.nacosSecretName" . }}
                   key: password
             {{- end }}
+            {{- if ne (include "sunmao.nacosManagedConfig" .) "true" }}
             - name: SUNMAO_AUTH_ENABLED
               value: {{ .Values.config.auth.enabled | quote }}
             - name: SUNMAO_JWT_SECRET
@@ -115,6 +118,7 @@ spec:
                 secretKeyRef:
                   name: {{ include "sunmao.authSecretName" . }}
                   key: webhook-secret
+            {{- end }}
           volumeMounts:
             - name: config
               mountPath: /etc/sunmao

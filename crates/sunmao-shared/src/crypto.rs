@@ -1,12 +1,20 @@
 //! 凭证加密模块
 //!
 //! 使用 AES-256-GCM 对敏感凭证数据进行加密/解密。
-//! 加密密钥从环境变量 `SUNMAO_ENCRYPTION_KEY` 读取（64 字符 hex = 32 字节）。
+//! 支持从运行期配置（如 Nacos `auth.encryption_key`）或环境变量 `SUNMAO_ENCRYPTION_KEY`
+//! 加载 64 字符 hex（32 字节）密钥。
 
 use aes_gcm::aead::{Aead, AeadCore, KeyInit, OsRng};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use std::sync::{OnceLock, RwLock};
+
+static RUNTIME_ENCRYPTION_KEY: OnceLock<RwLock<Option<[u8; 32]>>> = OnceLock::new();
+
+fn runtime_key_slot() -> &'static RwLock<Option<[u8; 32]>> {
+    RUNTIME_ENCRYPTION_KEY.get_or_init(|| RwLock::new(None))
+}
 
 /// 加密错误
 #[derive(Debug, thiserror::Error)]
@@ -21,12 +29,30 @@ pub enum CryptoError {
     InvalidBase64,
 }
 
-/// 从环境变量加载加密密钥
+/// 解析 64 字符 hex 加密密钥（自动忽略首尾空白）
+pub fn parse_encryption_key(key_hex: &str) -> Option<[u8; 32]> {
+    hex_to_bytes_32(key_hex.trim())
+}
+
+/// 更新进程内运行时加密密钥（由配置加载与 Nacos 热更新调用）
+pub fn set_runtime_encryption_key(key: Option<[u8; 32]>) {
+    if let Ok(mut guard) = runtime_key_slot().write() {
+        *guard = key;
+    }
+}
+
+/// 加载当前生效的加密密钥
 ///
-/// 返回 32 字节密钥，如果环境变量未设置则返回 None（表示不启用加密）。
+/// 优先使用运行期配置写入的密钥（如 Nacos 配置 / 热更新后密钥），
+/// 未设置时回退读取环境变量 `SUNMAO_ENCRYPTION_KEY`。
 pub fn load_encryption_key() -> Option<[u8; 32]> {
+    if let Ok(guard) = runtime_key_slot().read() {
+        if let Some(key) = *guard {
+            return Some(key);
+        }
+    }
     let key_hex = std::env::var("SUNMAO_ENCRYPTION_KEY").ok()?;
-    hex_to_bytes_32(&key_hex)
+    parse_encryption_key(&key_hex)
 }
 
 /// 将 64 字符 hex 字符串转换为 32 字节数组
@@ -182,10 +208,25 @@ mod tests {
 
     #[test]
     fn test_hex_to_bytes() {
-        let hex = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+        let hex = "000102030405060708090a0b0c0d0e0f10112233445566778899aabbccddeeff";
         let bytes = hex_to_bytes_32(hex).unwrap();
         assert_eq!(bytes[0], 0);
-        assert_eq!(bytes[31], 31);
+        assert_eq!(bytes[31], 0xff);
         assert!(hex_to_bytes_32("short").is_none());
+    }
+
+    #[test]
+    fn test_runtime_encryption_key_hot_reload() {
+        let key1 =
+            parse_encryption_key("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff")
+                .unwrap();
+        let key2 =
+            parse_encryption_key("ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100")
+                .unwrap();
+        set_runtime_encryption_key(Some(key1));
+        assert_eq!(load_encryption_key(), Some(key1));
+        set_runtime_encryption_key(Some(key2));
+        assert_eq!(load_encryption_key(), Some(key2));
+        set_runtime_encryption_key(None);
     }
 }

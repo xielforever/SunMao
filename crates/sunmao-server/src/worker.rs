@@ -1,10 +1,12 @@
 //! 后台构建 Worker
 //!
-//! 轮询数据库中 pending 状态的构建，使用 Semaphore 控制并发，
+//! 轮询数据库中 pending 状态的构建，使用支持运行期热更新的动态并发限流器，
 //! 为每个构建启动 PipelineRunner 执行。
 
+use crate::app_state::SharedConfig;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use sunmao_engine::clients::kubernetes::KubeClient;
 use sunmao_engine::event::EventBus;
@@ -12,20 +14,53 @@ use sunmao_engine::runner::PipelineRunner;
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::Build;
 use sunmao_shared::pipeline::PipelineDef;
-use tokio::sync::{watch, RwLock, Semaphore};
+use tokio::sync::{watch, RwLock};
 use tokio::time::{interval, Duration};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
+/// 动态并发名额守卫（离开作用域自动归还名额，支持热更新 max_concurrent）
+#[derive(Debug)]
+struct ConcurrencyGuard {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Drop for ConcurrencyGuard {
+    fn drop(&mut self) {
+        self.in_flight.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_slot(in_flight: &Arc<AtomicUsize>, max_concurrent: usize) -> Option<ConcurrencyGuard> {
+    let limit = max_concurrent.max(1);
+    let mut current = in_flight.load(Ordering::Acquire);
+    while current < limit {
+        match in_flight.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                return Some(ConcurrencyGuard {
+                    in_flight: in_flight.clone(),
+                });
+            }
+            Err(observed) => current = observed,
+        }
+    }
+    None
+}
+
 /// 构建 Worker
 ///
-/// 后台轮询 pending builds，并发执行（受 Semaphore 限制）。
+/// 后台轮询 pending builds，按最新配置中的 `executor.max_concurrent` 动态控制并发。
 pub struct BuildWorker {
     db: PgPool,
     event_bus: EventBus,
-    semaphore: Arc<Semaphore>,
+    in_flight: Arc<AtomicUsize>,
     poll_interval: Duration,
-    executor_config: ExecutorConfig,
+    config: SharedConfig,
     kube: Option<KubeClient>,
     cancel_tokens: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
 }
@@ -35,19 +70,26 @@ impl BuildWorker {
     pub fn new(
         db: PgPool,
         event_bus: EventBus,
-        executor_config: ExecutorConfig,
+        config: SharedConfig,
         cancel_tokens: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
     ) -> Self {
-        let max_concurrent = executor_config.max_concurrent;
         Self {
             db,
             event_bus,
-            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            in_flight: Arc::new(AtomicUsize::new(0)),
             poll_interval: Duration::from_secs(2),
-            executor_config,
+            config,
             kube: None,
             cancel_tokens,
         }
+    }
+
+    fn current_executor_config(&self) -> ExecutorConfig {
+        self.config
+            .read()
+            .expect("worker config read lock poisoned")
+            .executor
+            .clone()
     }
 
     /// 设置 K8s 客户端
@@ -66,8 +108,8 @@ impl BuildWorker {
 
             // 启动时清理残留 Pod（超过 2 小时的）
             if let Some(kube) = &self.kube {
-                let ns = &self.executor_config.build_namespace;
-                if let Err(e) = kube.cleanup_stale_pods(ns, 7200).await {
+                let ns = self.current_executor_config().build_namespace;
+                if let Err(e) = kube.cleanup_stale_pods(&ns, 7200).await {
                     warn!("Failed to cleanup stale pods: {}", e);
                 }
             }
@@ -105,10 +147,11 @@ impl BuildWorker {
         .await?;
 
         for build in pending_builds {
-            // 尝试获取信号量（非阻塞）
-            let permit = match self.semaphore.clone().try_acquire_owned() {
-                Ok(permit) => permit,
-                Err(_) => {
+            let executor_config = self.current_executor_config();
+            // 按当前热更新后的 max_concurrent 动态申请并发名额
+            let permit = match try_acquire_slot(&self.in_flight, executor_config.max_concurrent) {
+                Some(permit) => permit,
+                None => {
                     // 并发已满，跳过本轮
                     break;
                 }
@@ -146,7 +189,6 @@ impl BuildWorker {
             let event_bus = self.event_bus.clone();
             let build_id = build.id;
             let build_branch = build.branch.clone();
-            let executor_config = self.executor_config.clone();
             let kube = self.kube.clone();
             let cancel_tokens = self.cancel_tokens.clone();
             // 恢复派发：有 resume_state 则从挂起点续跑
@@ -176,7 +218,7 @@ impl BuildWorker {
                 // 检查连续失败告警
                 check_consecutive_failures(&db, build_id).await;
 
-                drop(permit); // 释放信号量
+                drop(permit); // 释放并发名额
             });
         }
 
@@ -265,5 +307,34 @@ async fn check_consecutive_failures(db: &PgPool, build_id: Uuid) {
             let client = reqwest::Client::new();
             let _ = client.post(&url).json(&payload).send().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dynamic_concurrency_slot_scale_up_and_down() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+
+        // 初始并发上限为 2
+        let g1 = try_acquire_slot(&in_flight, 2).unwrap();
+        let g2 = try_acquire_slot(&in_flight, 2).unwrap();
+        assert!(try_acquire_slot(&in_flight, 2).is_none());
+
+        // 热更新扩容到 3：可立即拿到第 3 个名额
+        let g3 = try_acquire_slot(&in_flight, 3).unwrap();
+        assert!(try_acquire_slot(&in_flight, 3).is_none());
+
+        // 热更新缩容到 1：现有 3 个任务运行中不中断，新任务暂停准入直到降至 0
+        assert!(try_acquire_slot(&in_flight, 1).is_none());
+        drop(g3);
+        drop(g2);
+        assert_eq!(in_flight.load(Ordering::Acquire), 1);
+        assert!(try_acquire_slot(&in_flight, 1).is_none());
+        drop(g1);
+        assert_eq!(in_flight.load(Ordering::Acquire), 0);
+        let _g4 = try_acquire_slot(&in_flight, 1).unwrap();
     }
 }

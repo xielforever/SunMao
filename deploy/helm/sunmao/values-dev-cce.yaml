@@ -1,23 +1,17 @@
-# 华为云 CCE 开发/演示环境配置（部署到 sunmao 命名空间，使用 infra 命名空间 PG 17 + Nacos 3）
-# 用法示例（结合 gitignored 的 values-dev-cce.local.yaml 传入凭据）：
+# 华为云 CCE 开发/演示环境配置（部署到 sunmao 命名空间，接入 infra 命名空间 PG 17 + Nacos 3）
+# 所有 SunMao 平台元数据（含 PG 17 连接串与认证/加密凭据）均由 Nacos sunmao.toml 托管并支持运行期热更新。
+# 用法示例（先在 Nacos 发布 deploy/nacos/sunmao.toml.example，再传入 Nacos 与 SWR 凭据）：
 #   helm upgrade --install sunmao deploy/helm/sunmao -n sunmao \
 #     -f deploy/helm/sunmao/values-dev-cce.yaml \
 #     -f deploy/helm/sunmao/values-dev-cce.local.yaml
 
 postgres:
   enabled: false
-  external:
-    host: infra-core-postgres-headless.infra.svc.cluster.local
-    port: 5432
-    database: sunmao
-    username: sunmao
-    sslMode: disable
 
 config:
-  auth:
-    enabled: true
   nacos:
     enabled: true
+    manageAllConfig: true
     serverAddr: infra-core-nacos-headless.infra.svc.cluster.local:8848
     namespace: sunmao
     group: DEFAULT_GROUP
@@ -25,7 +19,7 @@ config:
     serviceName: sunmao-server
     configEnabled: true
     registerEnabled: true
-    failFast: false
+    failFast: true
 
 service:
   type: ClusterIP

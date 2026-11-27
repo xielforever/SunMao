@@ -1,0 +1,52 @@
+# 华为云 CCE 生产环境配置（部署到 sunmao 命名空间，接入 infra 命名空间 Nacos 3 + PG 17 空库）
+#
+# 前置步骤：
+#   1. 在 infra Nacos 中创建命名空间 `sunmao` 与最小权限账号；
+#   2. 参考 deploy/nacos/sunmao.toml.example 在该命名空间下发布 Data ID=`sunmao.toml`（Group=`DEFAULT_GROUP`）；
+#   3. 在 CCE sunmao 命名空间预先创建 `swr-pull-secret` 与 `sunmao-nacos-secret`（或通过 --set / gitignored local values 传入）。
+#
+# 部署示例：
+#   helm upgrade --install sunmao deploy/helm/sunmao -n sunmao \
+#     -f deploy/helm/sunmao/values-prod-cce.yaml \
+#     --set swrPullSecret.create=false \
+#     --set config.nacos.existingSecret=sunmao-nacos-secret
+
+postgres:
+  # 使用 CCE infra 命名空间统一运维的 PostgreSQL 17（连接串由 Nacos sunmao.toml 托管）
+  enabled: false
+
+server:
+  replicaCount: 1
+  image:
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+frontend:
+  image:
+    pullPolicy: IfNotPresent
+
+config:
+  nacos:
+    enabled: true
+    # Nacos 全托管模式：K8s 仅下发 Nacos bootstrap 与连接凭据，避免环境变量反向覆盖 Nacos 配置
+    manageAllConfig: true
+    serverAddr: infra-core-nacos-headless.infra.svc.cluster.local:8848
+    namespace: sunmao
+    group: DEFAULT_GROUP
+    dataId: sunmao.toml
+    serviceName: sunmao-server
+    configEnabled: true
+    registerEnabled: true
+    # 生产环境强制开启 fail-fast：Nacos 不可达或配置非法时拒绝启动，避免静默回退
+    failFast: true
+
+service:
+  type: ClusterIP
+  external:
+    enabled: false

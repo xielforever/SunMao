@@ -48,7 +48,8 @@ pub async fn gitee_push(
     Json(payload): Json<GiteePushEvent>,
 ) -> AppResult<StatusCode> {
     // 1. 验证 Webhook Token（常量时间比较，防时序侧信道探测）
-    let webhook_secret = &state.config.gitee.webhook_secret;
+    let cfg = state.current_config();
+    let webhook_secret = &cfg.gitee.webhook_secret;
     if !webhook_secret.is_empty() {
         let token = headers
             .get("X-Gitee-Token")

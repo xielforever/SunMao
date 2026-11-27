@@ -38,8 +38,9 @@ pub async fn list(
 
 /// 为早期创建、尚未记录 `account_url` 的 GitHub/Gitee 凭证做一次懒回填（最多并发 5 条，单条超时 5s）。
 async fn backfill_missing_account_urls(state: &AppState, rows: &mut [Credential]) {
-    let enc_key = sunmao_shared::crypto::load_encryption_key();
-    let api_base = state.config.gitee.api_base.clone();
+    let cfg = state.current_config();
+    let enc_key = cfg.auth.resolved_encryption_key();
+    let api_base = cfg.gitee.api_base.clone();
 
     let mut targets: Vec<(usize, Uuid, String, String)> = Vec::new();
     for (idx, row) in rows.iter().enumerate() {
@@ -150,6 +151,7 @@ pub async fn create(
     // 加密敏感字段（如果配置了加密密钥）
     let mut data = req.data.clone();
     let mut cred_type = req.cred_type.trim().to_string();
+    let cfg = state.current_config();
     if matches!(cred_type.as_str(), "github_token" | "gitee_token") {
         let token = data
             .get("token")
@@ -158,7 +160,7 @@ pub async fn create(
         if let Some(token) = token {
             cred_type = crate::handlers::gitee::effective_git_cred_type(&cred_type, &token).to_string();
             if let Some(url) = crate::handlers::gitee::lookup_account_url(
-                &state.config.gitee.api_base,
+                &cfg.gitee.api_base,
                 &cred_type,
                 &token,
             )
@@ -178,7 +180,7 @@ pub async fn create(
             data["username"] = serde_json::Value::String("x-access-token".into());
         }
     }
-    if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+    if let Some(key) = cfg.auth.resolved_encryption_key() {
         sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
             .map_err(|e| sunmao_shared::AppError::Internal(format!("encryption error: {}", e)))?;
     }

@@ -7,6 +7,23 @@ metadata:
     {{- include "sunmao.labels" . | nindent 4 }}
 data:
   production.toml: |
+    {{- if eq (include "sunmao.nacosManagedConfig" .) "true" }}
+    # Nacos 全量配置托管模式（Bootstrap-Only）：
+    # SunMao 平台元数据（server/database/executor/gitee/swr/auth 及加密密钥）统一由 Nacos {{ .Values.config.nacos.dataId }} 托管并支持运行期热更新。
+    [nacos]
+    enabled = true
+    server_addr = {{ .Values.config.nacos.serverAddr | quote }}
+    {{- if .Values.config.nacos.grpcPort }}
+    grpc_port = {{ int .Values.config.nacos.grpcPort }}
+    {{- end }}
+    namespace = {{ .Values.config.nacos.namespace | quote }}
+    group = {{ .Values.config.nacos.group | quote }}
+    data_id = {{ .Values.config.nacos.dataId | quote }}
+    service_name = {{ .Values.config.nacos.serviceName | quote }}
+    config_enabled = {{ .Values.config.nacos.configEnabled }}
+    register_enabled = {{ .Values.config.nacos.registerEnabled }}
+    fail_fast = {{ .Values.config.nacos.failFast }}
+    {{- else }}
     [server]
     host = "0.0.0.0"
     port = {{ .Values.server.port }}
@@ -48,3 +65,4 @@ data:
     config_enabled = {{ .Values.config.nacos.configEnabled }}
     register_enabled = {{ .Values.config.nacos.registerEnabled }}
     fail_fast = {{ .Values.config.nacos.failFast }}
+    {{- end }}

@@ -21,7 +21,7 @@ pub async fn check() -> Json<Value> {
 
 /// GET /readyz
 ///
-/// Readiness 探针：检查数据库连接是否可用。
+/// Readiness 探针：检查数据库连接是否可用，并回传 PG 版本与脱敏后的配置状态。
 pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
     let db_ok = sqlx::query("SELECT 1")
         .execute(&state.db)
@@ -30,11 +30,14 @@ pub async fn ready(State(state): State<AppState>) -> impl IntoResponse {
 
     let status = if db_ok { "ok" } else { "degraded" };
     let code = if db_ok { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
+    let config_status = state.current_config_status();
 
     (code, Json(json!({
         "status": status,
         "service": "sunmao-server",
         "version": env!("CARGO_PKG_VERSION"),
         "database": if db_ok { "connected" } else { "disconnected" },
+        "database_version": state.db_version,
+        "config": config_status,
     })))
 }

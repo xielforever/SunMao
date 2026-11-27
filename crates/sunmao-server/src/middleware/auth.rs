@@ -35,12 +35,13 @@ pub async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, Response> {
+    let cfg = state.current_config();
     // 认证未启用时直接放行
-    if !state.config.auth.enabled {
+    if !cfg.auth.enabled {
         return Ok(next.run(req).await);
     }
 
-    let jwt_secret = &state.config.auth.jwt_secret;
+    let jwt_secret = &cfg.auth.jwt_secret;
 
     // 提取 Authorization header，缺失时回退到 query 参数 token（EventSource 无法设置请求头）
     let auth_header = req

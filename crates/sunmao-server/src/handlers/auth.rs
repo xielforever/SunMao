@@ -33,7 +33,8 @@ pub async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<(StatusCode, Json<LoginResponse>)> {
-    let auth_config = &state.config.auth;
+    let cfg = state.current_config();
+    let auth_config = &cfg.auth;
 
     // 验证用户名密码（恒定时间比较，防时序侧信道探测）
     let username_ok = constant_time_eq(req.username.as_bytes(), auth_config.admin_username.as_bytes());

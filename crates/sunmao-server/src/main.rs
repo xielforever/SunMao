@@ -22,13 +22,15 @@ async fn main() -> anyhow::Result<()> {
 
     // 若启用 Nacos 配置中心，则拉取远程配置并合并（优先级：环境变量 > Nacos > 本地文件 > 默认值）
     let mut nacos_config_service = None;
+    let mut initial_nacos_md5: Option<String> = None;
     if config.nacos.enabled && config.nacos.config_enabled {
         match sunmao_server::nacos::init_config_center(&config.nacos).await {
-            Ok(Some((cfg_svc, remote_content))) => {
+            Ok(Some((cfg_svc, remote_content, md5))) => {
                 nacos_config_service = Some(cfg_svc);
                 match AppConfig::load_with_remote_override(&remote_content, &config.nacos.data_id) {
                     Ok(merged) => {
                         config = merged;
+                        initial_nacos_md5 = Some(md5);
                         info!("Merged remote Nacos configuration successfully");
                     }
                     Err(e) if config.nacos.fail_fast => {
@@ -50,7 +52,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // 生产安全 fail-fast 校验（P0-2 / P0-3）：
-    // auth.enabled=true 时，拒绝默认密钥/口令，且必须配置凭证加密密钥。
+    // auth.enabled=true 时，拒绝默认密钥/口令，且必须配置凭证加密密钥（支持 Nacos 或环境变量）。
     if let Err(errors) = config.validate_production_security() {
         for e in &errors {
             tracing::error!("[security] {}", e);
@@ -66,16 +68,34 @@ async fn main() -> anyhow::Result<()> {
 
     // 创建应用状态
     let state = AppState::new(config).await?;
-    let nacos_cfg = state.config.nacos.clone();
-    let server_port = state.config.server.port;
+    if let Some(md5) = initial_nacos_md5 {
+        state.config_manager.mark_initial_nacos_loaded(md5);
+    }
 
-    // 启动后台构建 Worker
-    let executor_config = state.config.executor.clone();
+    let current_cfg = state.current_config();
+    let nacos_cfg = current_cfg.nacos.clone();
+    let server_port = current_cfg.server.port;
+
+    // 绑定 Nacos 运行期热更新监听（若配置中心已连接）
+    if let Some(cfg_svc) = &nacos_config_service {
+        let cfg_mgr = state.config_manager.clone();
+        let on_change = std::sync::Arc::new(move |content: &str, data_id: &str, md5: &str| {
+            let _ = cfg_mgr.apply_remote_update(content, data_id, Some(md5.to_string()));
+        });
+        if let Err(e) = sunmao_server::nacos::attach_config_listener(cfg_svc, &nacos_cfg, on_change).await {
+            if nacos_cfg.fail_fast {
+                anyhow::bail!("绑定 Nacos 配置热更新监听失败: {}", e);
+            }
+            warn!("Failed to attach Nacos hot-reload listener ({}), continuing", e);
+        }
+    }
+
+    // 启动后台构建 Worker（共享运行期热更新配置）
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let mut build_worker = BuildWorker::new(
         state.db.clone(),
         state.event_bus.clone(),
-        executor_config,
+        state.shared_config(),
         state.cancel_tokens.clone(),
     );
 
@@ -91,7 +111,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let _worker_handle = build_worker.spawn(shutdown_rx);
-    info!("Build worker spawned (max_concurrent={})", state.config.executor.max_concurrent);
+    info!("Build worker spawned (max_concurrent={})", current_cfg.executor.max_concurrent);
 
     // 创建路由
     let app = router::create_router(state);
@@ -100,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
     info!("Server started successfully");
 
-    // 注册服务实例到 Nacos（若启用）
+    // 注册服务实例到 Nacos（若仅开启配置中心则同样保留 NacosRuntime 维持热更新长连接）
     let nacos_runtime = if nacos_cfg.enabled && nacos_cfg.register_enabled {
         match sunmao_server::nacos::init_service_registration(
             &nacos_cfg,
@@ -119,7 +139,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     } else {
-        None
+        nacos_config_service.map(|svc| sunmao_server::nacos::runtime_config_only(&nacos_cfg, svc))
     };
 
     // 优雅关闭

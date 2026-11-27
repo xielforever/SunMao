@@ -394,6 +394,51 @@ export const STEP_DOCS: StepDoc[] = [
   image: \${IMAGE}
   container_name: app`,
   },
+  {
+    type: 'helm_deploy',
+    title: 'Helm 部署',
+    stage: '部署',
+    summary: '临时拉起指定版本 Helm 容器，支持跨命名空间、代码仓 Chart、平台托管 Helm 模板、HTTP Repo 与 OCI Registry，支持升级/回滚/卸载/模板渲染与敏感值脱敏。',
+    fields: [
+      { name: 'name', type: 'string', required: true, desc: '步骤名（唯一）' },
+      { name: 'action', type: 'upgrade | rollback | uninstall | template', required: false, desc: '执行动作（upgrade 为 helm upgrade --install）', default: 'upgrade' },
+      { name: 'release', type: 'string', required: true, desc: 'Helm Release 名称' },
+      { name: 'namespace', type: 'string', required: true, desc: '目标命名空间（支持跨命名空间）' },
+      { name: 'chart_template', type: 'string', required: false, desc: 'SunMao 平台托管的 Helm Chart 模板名（与 chart 二选一）' },
+      { name: 'chart', type: 'string', required: false, desc: '工作区 Chart 路径、HTTP Repo chart 名、oci://... 或 platform://<模板名>' },
+      { name: 'repo_url', type: 'string', required: false, desc: '远程 HTTP Helm 仓库地址' },
+      { name: 'version', type: 'string', required: false, desc: '远程/OCI Chart 版本号' },
+      { name: 'helm_version', type: 'string', required: false, desc: 'Helm CLI 版本（如 3.14 / 3.17，按 Nacos executor.helm_images 映射）' },
+      { name: 'helm_image', type: 'string', required: false, desc: '直接指定 Helm 容器镜像（优先级高于 helm_version）' },
+      { name: 'values_files', type: 'string[]', required: false, desc: '工作区 values 文件列表（按序 -f 传入）' },
+      { name: 'values_inline', type: 'string', required: false, desc: '内联 YAML values 内容' },
+      { name: 'set', type: 'map<string,string>', required: false, desc: '普通键值覆盖（--set-string，支持 ${VAR}）' },
+      { name: 'set_secrets', type: 'map<string,string>', required: false, desc: '敏感键值覆盖（支持 ${VAR} 或 cred:<凭证名>.<字段>，挂载临时 Secret 并脱敏日志）' },
+      { name: 'kubeconfig_credential', type: 'string', required: false, desc: '加密存储的 kubeconfig 凭证名（跨集群/跨命名空间；留空走当前集群 SA）' },
+      { name: 'registry_credential', type: 'string', required: false, desc: '私有 OCI / HTTP Helm 仓库凭证名（如 swr_auth）' },
+      { name: 'create_namespace', type: 'bool', required: false, desc: '目标命名空间不存在时自动创建', default: 'false' },
+      { name: 'atomic', type: 'bool', required: false, desc: 'upgrade 失败自动回滚', default: 'true' },
+      { name: 'wait', type: 'bool', required: false, desc: '等待资源就绪', default: 'true' },
+      { name: 'dry_run', type: 'bool', required: false, desc: '试跑不真正变更集群', default: 'false' },
+      { name: 'revision', type: 'number', required: false, desc: '仅 rollback 使用，目标版本（留空回滚上一版）' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数', default: '300' },
+    ],
+    example: `- type: helm_deploy
+  name: release-web
+  action: upgrade
+  release: demo-web
+  namespace: prod-ns
+  chart_template: web-service
+  helm_version: "3.17"
+  create_namespace: true
+  atomic: true
+  wait: true
+  set:
+    image.tag: "\${BRANCH}-\${BUILD_NUMBER}"
+  set_secrets:
+    db.password: "cred:pg-secret.password"
+  kubeconfig_credential: prod-cluster-kc`,
+  },
 ];
 
 /** DSL 内置函数 / 过滤器（render_template / 增强 when / for_each.items 共用） */
@@ -545,5 +590,32 @@ steps:
     health_check: { url: 'http://\${HOST}:8080/healthz', expect_status: 200, interval_secs: 3, timeout_secs: 90 }
     on_failure: rollback
     rollback: { scope: all, script: 'ln -sfn /opt/app/releases/\${PREV_BUILD_NUMBER} /opt/app/current && sudo systemctl restart app' }`,
+  },
+  {
+    title: '多版本原生 Helm 发布（平台模板 + 跨命名空间）',
+    yaml: `name: helm-multi-version-release
+params:
+  - name: TARGET_NS
+    type: string
+    default: sunmao
+    required: true
+  - name: HELM_VER
+    type: choice
+    options: ["3.14", "3.17"]
+    default: "3.17"
+steps:
+  - type: helm_deploy
+    name: release-app
+    action: upgrade
+    release: demo-web
+    namespace: \${TARGET_NS}
+    chart_template: demo-service
+    helm_version: \${HELM_VER}
+    atomic: true
+    wait: true
+    set:
+      image.tag: "latest"
+    set_secrets:
+      app.token: "cred:demo-secret.token"`,
   },
 ];

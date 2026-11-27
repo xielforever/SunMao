@@ -1007,6 +1007,218 @@ impl PipelineRunner {
                 // 审批步骤的挂起/恢复在 run_from 控制流中处理，此处无操作
                 Ok(None)
             }
+            StepDef::HelmDeploy {
+                name: _,
+                action,
+                release,
+                namespace,
+                chart,
+                chart_template,
+                repo_url,
+                version,
+                helm_version,
+                helm_image,
+                values_files,
+                values_inline,
+                set,
+                set_secrets,
+                kubeconfig_credential,
+                registry_credential,
+                service_account,
+                create_namespace,
+                atomic,
+                wait,
+                dry_run,
+                keep_history,
+                revision,
+                timeout_secs,
+                extra_args,
+                resources,
+                workspace,
+                ..
+            } => {
+                let release = substitute_env(release, env);
+                let namespace = substitute_env(namespace, env);
+                let repo_url = repo_url.as_deref().map(|s| substitute_env(s, env));
+                let version = version.as_deref().map(|s| substitute_env(s, env));
+                let helm_version = helm_version.as_deref().map(|s| substitute_env(s, env));
+                let helm_image_override = helm_image.as_deref().map(|s| substitute_env(s, env));
+                let resolved_helm_image = self.executor_config.resolve_helm_image(
+                    helm_image_override.as_deref(),
+                    helm_version.as_deref(),
+                );
+                let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+
+                // 解析 Chart 来源：平台托管模板（chart_template 或 chart="platform://<name>"）或代码仓/Repo/OCI
+                let raw_chart = chart.as_deref().map(|s| substitute_env(s, env));
+                let raw_tpl = chart_template.as_deref().map(|s| substitute_env(s, env));
+                let platform_chart_name = raw_tpl
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        raw_chart
+                            .as_deref()
+                            .and_then(|c| c.trim().strip_prefix("platform://"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    });
+
+                let mut needs_workspace = *workspace;
+                let effective_chart = if let Some(tpl_name) = platform_chart_name {
+                    let files = self.load_helm_chart_files(&tpl_name).await?;
+                    let rel_dir = materialize_helm_chart(&work_dir, &tpl_name, &files)?;
+                    log.append(&format!(
+                        "[helm_deploy] Materialized platform chart '{}' ({} files) to workspace/{}\n",
+                        tpl_name,
+                        files.len(),
+                        rel_dir
+                    ));
+                    needs_workspace = true;
+                    Some(rel_dir)
+                } else {
+                    raw_chart
+                };
+
+                let sub_values_files: Vec<String> = values_files
+                    .iter()
+                    .map(|vf| substitute_env(vf, env))
+                    .collect();
+                if !sub_values_files.is_empty() {
+                    needs_workspace = true;
+                }
+                let sub_values_inline = values_inline.as_deref().map(|s| substitute_env(s, env));
+
+                let mut sub_set = std::collections::BTreeMap::new();
+                for (k, v) in set {
+                    sub_set.insert(substitute_env(k, env), substitute_env(v, env));
+                }
+
+                let mut sub_set_secrets = std::collections::BTreeMap::new();
+                for (k, v) in set_secrets {
+                    let key = substitute_env(k, env);
+                    let raw_val = substitute_env(v, env);
+                    let resolved_val = self.resolve_secret_value(&raw_val).await?;
+                    sub_set_secrets.insert(key, resolved_val);
+                }
+
+                let kubeconfig = match kubeconfig_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(cred_name) => Some(self.load_kubeconfig_credential(&cred_name).await?),
+                    None => None,
+                };
+
+                let registry_auth = match registry_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(cred_name) => self.load_registry_login_with_host(&cred_name).await?,
+                    None => None,
+                };
+
+                let service_account = service_account
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+
+                let sub_extra_args: Vec<String> = extra_args
+                    .iter()
+                    .map(|a| substitute_env(a, env))
+                    .collect();
+
+                let workspace_host_path = if needs_workspace {
+                    Some(work_dir.clone())
+                } else {
+                    None
+                };
+
+                let params = steps::helm_deploy::HelmDeployParams {
+                    build_id,
+                    action: *action,
+                    release,
+                    namespace,
+                    chart: effective_chart,
+                    repo_url,
+                    version,
+                    helm_image: resolved_helm_image,
+                    values_files: sub_values_files,
+                    values_inline: sub_values_inline,
+                    set: sub_set,
+                    set_secrets: sub_set_secrets,
+                    kubeconfig,
+                    registry_auth,
+                    service_account,
+                    create_namespace: *create_namespace,
+                    atomic: *atomic,
+                    wait: *wait,
+                    dry_run: *dry_run,
+                    keep_history: *keep_history,
+                    revision: *revision,
+                    timeout_secs: timeout_secs.unwrap_or(300),
+                    extra_args: sub_extra_args,
+                    cpu: resources
+                        .as_ref()
+                        .map(|r| r.cpu.clone())
+                        .unwrap_or_else(|| "500m".to_string()),
+                    memory: resources
+                        .as_ref()
+                        .map(|r| r.memory.clone())
+                        .unwrap_or_else(|| "512Mi".to_string()),
+                    build_namespace: self.executor_config.build_namespace.clone(),
+                    workspace_host_path: workspace_host_path.clone(),
+                    image_pull_secret: {
+                        let name = self.executor_config.image_pull_secret.trim();
+                        if name.is_empty() {
+                            None
+                        } else {
+                            Some(name.to_string())
+                        }
+                    },
+                    node_name: if workspace_host_path.is_some() {
+                        pod_node_name()
+                    } else {
+                        None
+                    },
+                };
+
+                let registered = self.load_execution_environments().await?;
+                let requested = pipeline_environment
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let capabilities = crate::clients::docker::DeploymentCapabilities {
+                    kubernetes: self.kube.is_some(),
+                    local_docker: crate::clients::docker::local_docker_available().await,
+                };
+                let choice =
+                    crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                        .map_err(|err| anyhow::anyhow!(err))?;
+
+                match &choice {
+                    crate::clients::docker::RuntimeChoice::Kubernetes => {
+                        let kube = self.kube.as_ref().ok_or_else(|| {
+                            anyhow::anyhow!("Kubernetes client not available for helm_deploy")
+                        })?;
+                        log.append("[helm_deploy] execution environment: temporary kubernetes pod\n");
+                        steps::helm_deploy::execute_in_kubernetes(kube, &params, log).await?;
+                    }
+                    crate::clients::docker::RuntimeChoice::LocalDocker
+                    | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => {
+                        log.append("[helm_deploy] execution environment: temporary docker container\n");
+                        steps::helm_deploy::execute_in_docker(&choice, &params, log).await?;
+                    }
+                    crate::clients::docker::RuntimeChoice::Host => {
+                        log.append("[helm_deploy] execution environment: host helm cli\n");
+                        steps::helm_deploy::execute_on_host(&params, log).await?;
+                    }
+                }
+                Ok(None)
+            }
         }
     }
 
@@ -1402,6 +1614,164 @@ impl PipelineRunner {
         }
         Ok(steps::git_clone::GitCredential { username, token, private_key })
     }
+
+    /// 从 DB 加载平台托管的 Helm Chart 模板文件集
+    async fn load_helm_chart_files(
+        &self,
+        chart_name: &str,
+    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+        let row: Option<(serde_json::Value,)> =
+            sqlx::query_as("SELECT files FROM helm_charts WHERE name = $1")
+                .bind(chart_name)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to load platform helm chart '{}': {}", chart_name, e))?;
+        let Some((files_json,)) = row else {
+            return Err(anyhow::anyhow!(
+                "Platform Helm chart template '{}' not found",
+                chart_name
+            ));
+        };
+        let files: std::collections::BTreeMap<String, String> = serde_json::from_value(files_json)
+            .map_err(|e| anyhow::anyhow!("Invalid files JSON in helm chart '{}': {}", chart_name, e))?;
+        Ok(files)
+    }
+
+    /// 从 DB 加载并解密 kubeconfig 凭证
+    async fn load_kubeconfig_credential(&self, cred_name: &str) -> anyhow::Result<String> {
+        let row: (serde_json::Value,) =
+            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
+                .bind(cred_name)
+                .fetch_one(&self.db)
+                .await
+                .map_err(|e| anyhow::anyhow!("Kubeconfig credential '{}' not found: {}", cred_name, e))?;
+        let mut data = row.0;
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key).map_err(|e| {
+                anyhow::anyhow!("Failed to decrypt kubeconfig credential '{}': {}", cred_name, e)
+            })?;
+        }
+        let content = data["content"]
+            .as_str()
+            .or_else(|| data["kubeconfig"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Kubeconfig credential '{}' missing 'content' field", cred_name)
+            })?;
+        Ok(content.to_string())
+    }
+
+    /// 加载 OCI / HTTP Helm 仓库认证（含可选 registry host）
+    async fn load_registry_login_with_host(
+        &self,
+        cred_name: &str,
+    ) -> anyhow::Result<Option<(Option<String>, String, String)>> {
+        if cred_name.trim().is_empty() {
+            return Ok(None);
+        }
+        let row: Option<(serde_json::Value,)> =
+            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
+                .bind(cred_name)
+                .fetch_optional(&self.db)
+                .await
+                .map_err(|err| anyhow::anyhow!("registry credential '{cred_name}' lookup failed: {err}"))?;
+        let Some((mut data,)) = row else {
+            return Err(anyhow::anyhow!("Registry credential '{}' not found", cred_name));
+        };
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|err| anyhow::anyhow!("failed to decrypt registry credential: {err}"))?;
+        }
+        let host = data["registry"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let username = data["username"].as_str().unwrap_or("").to_string();
+        let password = data["password"]
+            .as_str()
+            .or_else(|| data["token"].as_str())
+            .unwrap_or("")
+            .to_string();
+        if username.is_empty() || password.is_empty() {
+            return Err(anyhow::anyhow!(
+                "Registry credential '{}' missing username or password/token",
+                cred_name
+            ));
+        }
+        Ok(Some((host, username, password)))
+    }
+
+    /// 解析 `set_secrets` 中的值：支持 `cred:<凭证名>.<字段名>` 引用 DB 加密凭证，否则原样返回
+    async fn resolve_secret_value(&self, raw: &str) -> anyhow::Result<String> {
+        let Some(rest) = raw.trim().strip_prefix("cred:") else {
+            return Ok(raw.to_string());
+        };
+        let (cred_name, field) = rest.split_once('.').ok_or_else(|| {
+            anyhow::anyhow!(
+                "Invalid cred reference '{}', expected format 'cred:<credential_name>.<field>'",
+                raw
+            )
+        })?;
+        let row: (serde_json::Value,) =
+            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
+                .bind(cred_name.trim())
+                .fetch_one(&self.db)
+                .await
+                .map_err(|e| anyhow::anyhow!("Credential '{}' not found: {}", cred_name, e))?;
+        let mut data = row.0;
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", cred_name, e))?;
+        }
+        let val = data
+            .get(field.trim())
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!("Field '{}' not found in credential '{}'", field, cred_name)
+            })?;
+        Ok(val.to_string())
+    }
+}
+
+/// 将平台托管的 Helm Chart 模板安全物化到工作区 `.sunmao-charts/<name>`
+fn materialize_helm_chart(
+    work_dir: &str,
+    chart_name: &str,
+    files: &std::collections::BTreeMap<String, String>,
+) -> anyhow::Result<String> {
+    let safe_name: String = chart_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
+        .collect();
+    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+        anyhow::bail!("Invalid platform chart name '{}'", chart_name);
+    }
+    let rel_root = format!(".sunmao-charts/{safe_name}");
+    let abs_root = std::path::Path::new(work_dir).join(&rel_root);
+    if abs_root.exists() {
+        let _ = std::fs::remove_dir_all(&abs_root);
+    }
+    std::fs::create_dir_all(&abs_root)?;
+
+    for (rel_path, content) in files {
+        let p = rel_path.trim();
+        if p.is_empty()
+            || p.starts_with('/')
+            || p.starts_with('\\')
+            || p.contains('\\')
+            || p.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        {
+            anyhow::bail!("Unsafe file path '{}' in platform helm chart '{}'", p, chart_name);
+        }
+        let target = abs_root.join(p);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&target, content)?;
+    }
+    Ok(rel_root)
 }
 
 fn pod_node_name() -> Option<String> {

@@ -1,36 +1,103 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Space, Modal, Form, Input, message, Popconfirm, Tag, AutoComplete, Card } from 'antd';
-import { PlusOutlined, DeleteOutlined, EyeOutlined } from '@ant-design/icons';
+import {
+  Table, Button, Space, Modal, Form, Input, message, Popconfirm, Tag, AutoComplete, Card, Tabs, Typography,
+} from 'antd';
+import { PlusOutlined, DeleteOutlined, EyeOutlined, EditOutlined, FileAddOutlined } from '@ant-design/icons';
 import { getTemplates, createTemplate, deleteTemplate } from '../api/templates';
-import type { Template } from '../types';
+import { getHelmCharts, createHelmChart, updateHelmChart, deleteHelmChart } from '../api/helmCharts';
+import type { Template, HelmChartTemplate } from '../types';
 import dayjs from 'dayjs';
 import Editor from '@monaco-editor/react';
 import * as yaml from 'js-yaml';
 import { tintStyle, palette, tokens, type ToneName } from '../theme';
 
-const CATEGORY_OPTIONS = ['general', 'build', 'deploy', 'notification', 'ssh-deploy', 'wait'];
+const CATEGORY_OPTIONS = ['general', 'build', 'deploy', 'helm', 'notification', 'ssh-deploy', 'wait'];
 
-// 分类 → 语义色调（稳定映射，未知分类回退 gray）
 const categoryTones: Record<string, ToneName> = {
   general: 'gray',
   build: 'orange',
   deploy: 'green',
+  helm: 'teal',
   notification: 'purple',
   'ssh-deploy': 'red',
   wait: 'yellow',
 };
 
+const STARTER_HELM_FILES: Record<string, string> = {
+  'Chart.yaml': `apiVersion: v2
+name: demo-service
+description: SunMao 平台托管的示例 Helm Chart 模板
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+`,
+  'values.yaml': `replicaCount: 1
+image:
+  repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-go
+  tag: latest
+  pullPolicy: IfNotPresent
+imagePullSecrets:
+  - name: swr-pull-secret
+service:
+  port: 8080
+`,
+  'templates/deployment.yaml': `apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app: {{ .Release.Name }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Release.Name }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: app
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: {{ .Values.service.port }}
+`,
+};
+
 const Templates: React.FC = () => {
   const queryClient = useQueryClient();
+  const [activeTab, setActiveTab] = useState<'pipeline' | 'helm'>('pipeline');
+
+  // ─── Pipeline 模板状态 ───────────────────────────────────────
   const [form] = Form.useForm();
   const [modalOpen, setModalOpen] = useState(false);
   const [previewId, setPreviewId] = useState<string | null>(null);
   const [yamlText, setYamlText] = useState('');
 
+  // ─── 平台 Helm Chart 模板状态 ────────────────────────────────
+  const [chartForm] = Form.useForm();
+  const [chartModalOpen, setChartModalOpen] = useState(false);
+  const [editingChart, setEditingChart] = useState<HelmChartTemplate | null>(null);
+  const [previewChart, setPreviewChart] = useState<HelmChartTemplate | null>(null);
+  const [chartFiles, setChartFiles] = useState<Record<string, string>>({});
+  const [activeFilePath, setActiveFilePath] = useState<string>('Chart.yaml');
+  const [newFilePath, setNewFilePath] = useState('');
+
   const { data: templates, isLoading } = useQuery({
     queryKey: ['templates'],
     queryFn: getTemplates,
+  });
+
+  const { data: helmCharts, isLoading: chartsLoading } = useQuery({
+    queryKey: ['helm-charts'],
+    queryFn: getHelmCharts,
   });
 
   const createMut = useMutation({
@@ -54,6 +121,36 @@ const Templates: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  const createChartMut = useMutation({
+    mutationFn: createHelmChart,
+    onSuccess: () => {
+      message.success('Helm Chart 模板已创建');
+      setChartModalOpen(false);
+      queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const updateChartMut = useMutation({
+    mutationFn: ({ id, data }: { id: string; data: { version?: string; description?: string; files?: Record<string, string> } }) =>
+      updateHelmChart(id, data),
+    onSuccess: () => {
+      message.success('Helm Chart 模板已更新');
+      setChartModalOpen(false);
+      queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const deleteChartMut = useMutation({
+    mutationFn: deleteHelmChart,
+    onSuccess: () => {
+      message.success('Helm Chart 模板已删除');
+      queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
   const handleCreate = async () => {
     const values = await form.validateFields();
     let definition: Record<string, unknown>;
@@ -71,7 +168,87 @@ const Templates: React.FC = () => {
     });
   };
 
-  const previewTemplate = templates?.find(t => t.id === previewId);
+  const openNewChartModal = () => {
+    setEditingChart(null);
+    chartForm.resetFields();
+    chartForm.setFieldsValue({ version: '0.1.0', description: '' });
+    const initial = { ...STARTER_HELM_FILES };
+    setChartFiles(initial);
+    setActiveFilePath('Chart.yaml');
+    setNewFilePath('');
+    setChartModalOpen(true);
+  };
+
+  const openEditChartModal = (chart: HelmChartTemplate) => {
+    setEditingChart(chart);
+    chartForm.setFieldsValue({
+      name: chart.name,
+      version: chart.version,
+      description: chart.description,
+    });
+    const cloned = { ...chart.files };
+    setChartFiles(cloned);
+    setActiveFilePath(Object.keys(cloned)[0] || 'Chart.yaml');
+    setNewFilePath('');
+    setChartModalOpen(true);
+  };
+
+  const handleAddChartFile = () => {
+    const cleaned = newFilePath.trim().replace(/^\/+/, '');
+    if (!cleaned) return;
+    if (cleaned.includes('..') || cleaned.includes('\\')) {
+      message.error('文件路径不合法，禁止包含 .. 或反斜杠');
+      return;
+    }
+    if (chartFiles[cleaned] !== undefined) {
+      setActiveFilePath(cleaned);
+      setNewFilePath('');
+      return;
+    }
+    setChartFiles((prev) => ({ ...prev, [cleaned]: '' }));
+    setActiveFilePath(cleaned);
+    setNewFilePath('');
+  };
+
+  const handleRemoveChartFile = (path: string) => {
+    if (path === 'Chart.yaml') {
+      message.warning('Chart.yaml 为必需文件，不可删除');
+      return;
+    }
+    const next = { ...chartFiles };
+    delete next[path];
+    setChartFiles(next);
+    if (activeFilePath === path) {
+      setActiveFilePath(Object.keys(next)[0] || 'Chart.yaml');
+    }
+  };
+
+  const handleSaveChart = async () => {
+    const values = await chartForm.validateFields();
+    if (!chartFiles['Chart.yaml']?.trim()) {
+      message.error('必须提供非空的 Chart.yaml');
+      return;
+    }
+    if (editingChart) {
+      updateChartMut.mutate({
+        id: editingChart.id,
+        data: {
+          version: values.version || '0.1.0',
+          description: values.description || '',
+          files: chartFiles,
+        },
+      });
+    } else {
+      createChartMut.mutate({
+        name: values.name,
+        version: values.version || '0.1.0',
+        description: values.description || '',
+        files: chartFiles,
+      });
+    }
+  };
+
+  const previewTemplate = templates?.find((t) => t.id === previewId);
 
   const columns = [
     { title: '名称', dataIndex: 'name', key: 'name', width: 160 },
@@ -107,29 +284,124 @@ const Templates: React.FC = () => {
     },
   ];
 
+  const chartColumns = [
+    {
+      title: '模板名称',
+      dataIndex: 'name',
+      key: 'name',
+      width: 180,
+      render: (v: string) => <Typography.Text code>{v}</Typography.Text>,
+    },
+    {
+      title: '版本',
+      dataIndex: 'version',
+      key: 'version',
+      width: 100,
+      render: (v: string) => <Tag bordered={false} style={tintStyle('teal')}>{v}</Tag>,
+    },
+    {
+      title: '文件数',
+      key: 'fileCount',
+      width: 90,
+      render: (_: unknown, record: HelmChartTemplate) => `${Object.keys(record.files || {}).length} 个`,
+    },
+    { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true },
+    {
+      title: '更新时间',
+      dataIndex: 'updated_at',
+      key: 'updated_at',
+      width: 160,
+      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 200,
+      render: (_: unknown, record: HelmChartTemplate) => (
+        <Space>
+          <Button size="small" icon={<EyeOutlined />} onClick={() => setPreviewChart(record)}>
+            预览
+          </Button>
+          <Button size="small" icon={<EditOutlined />} onClick={() => openEditChartModal(record)}>
+            编辑
+          </Button>
+          <Popconfirm title="确认删除此 Helm Chart 模板？" onConfirm={() => deleteChartMut.mutate(record.id)}>
+            <Button size="small" danger icon={<DeleteOutlined />} />
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ];
+
+  const fileList = Object.keys(chartFiles).sort((a, b) => {
+    if (a === 'Chart.yaml') return -1;
+    if (b === 'Chart.yaml') return 1;
+    if (a === 'values.yaml') return -1;
+    if (b === 'values.yaml') return 1;
+    return a.localeCompare(b);
+  });
+
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
-        <h2 className="sm-page-title" style={{ margin: 0 }}>Pipeline 模板</h2>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setYamlText(''); setModalOpen(true); }}>
-          新建模板
-        </Button>
+        <h2 className="sm-page-title" style={{ margin: 0 }}>模板管理</h2>
+        {activeTab === 'pipeline' ? (
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setYamlText(''); setModalOpen(true); }}>
+            新建 Pipeline 模板
+          </Button>
+        ) : (
+          <Button type="primary" icon={<PlusOutlined />} onClick={openNewChartModal}>
+            新建 Helm Chart 模板
+          </Button>
+        )}
       </div>
 
       <Card className="sm-glass" size="small">
-        <Table
-          rowKey="id"
-          scroll={{ x: 'max-content' }}
-          columns={columns}
-          dataSource={templates}
-          loading={isLoading}
-          pagination={false}
+        <Tabs
+          activeKey={activeTab}
+          onChange={(k) => setActiveTab(k as 'pipeline' | 'helm')}
+          items={[
+            {
+              key: 'pipeline',
+              label: `Pipeline 模板 (${templates?.length ?? 0})`,
+              children: (
+                <Table
+                  rowKey="id"
+                  scroll={{ x: 'max-content' }}
+                  columns={columns}
+                  dataSource={templates}
+                  loading={isLoading}
+                  pagination={false}
+                />
+              ),
+            },
+            {
+              key: 'helm',
+              label: `Helm Chart 模板 (${helmCharts?.length ?? 0})`,
+              children: (
+                <div>
+                  <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+                    在此维护平台托管的 Helm Chart 多文件模板，在 Pipeline 的 <Typography.Text code>helm_deploy</Typography.Text> 步骤中通过{' '}
+                    <Typography.Text code>chart_template: &lt;名称&gt;</Typography.Text> 或 <Typography.Text code>chart: platform://&lt;名称&gt;</Typography.Text> 直接引用。
+                  </Typography.Paragraph>
+                  <Table
+                    rowKey="id"
+                    scroll={{ x: 'max-content' }}
+                    columns={chartColumns}
+                    dataSource={helmCharts}
+                    loading={chartsLoading}
+                    pagination={false}
+                  />
+                </div>
+              ),
+            },
+          ]}
         />
       </Card>
 
-      {/* 新建模板 Modal */}
+      {/* 新建 Pipeline 模板 Modal */}
       <Modal
-        title="新建模板"
+        title="新建 Pipeline 模板"
         open={modalOpen}
         onOk={handleCreate}
         onCancel={() => setModalOpen(false)}
@@ -145,7 +417,7 @@ const Templates: React.FC = () => {
           </Form.Item>
           <Form.Item name="category" label="分类">
             <AutoComplete
-              options={CATEGORY_OPTIONS.map(c => ({ value: c }))}
+              options={CATEGORY_OPTIONS.map((c) => ({ value: c }))}
               placeholder="general"
               allowClear
             />
@@ -168,7 +440,7 @@ const Templates: React.FC = () => {
         </Form>
       </Modal>
 
-      {/* 预览 Modal */}
+      {/* 预览 Pipeline 模板 Modal */}
       <Modal
         title={previewTemplate?.name || '模板预览'}
         open={!!previewId}
@@ -183,6 +455,141 @@ const Templates: React.FC = () => {
             theme="vs-dark"
             value={yaml.dump(previewTemplate.definition as any)}
             options={{ readOnly: true, minimap: { enabled: false }, lineNumbers: 'on', wordWrap: 'on' }}
+          />
+        )}
+      </Modal>
+
+      {/* 新建 / 编辑平台 Helm Chart 模板 Modal */}
+      <Modal
+        title={editingChart ? `编辑 Helm Chart 模板：${editingChart.name}` : '新建平台 Helm Chart 模板'}
+        open={chartModalOpen}
+        onOk={handleSaveChart}
+        onCancel={() => setChartModalOpen(false)}
+        confirmLoading={createChartMut.isPending || updateChartMut.isPending}
+        okText={editingChart ? '保存' : '创建'}
+        cancelText="取消"
+        width={900}
+        destroyOnClose
+      >
+        <Form form={chartForm} layout="vertical">
+          <Space style={{ width: '100%' }} size="middle" wrap>
+            <Form.Item
+              name="name"
+              label="Chart 模板名称"
+              rules={[{ required: true, message: '请输入名称（字母/数字/-/_/.）' }]}
+              style={{ width: 260 }}
+            >
+              <Input placeholder="web-service" disabled={!!editingChart} />
+            </Form.Item>
+            <Form.Item name="version" label="版本号" style={{ width: 160 }}>
+              <Input placeholder="0.1.0" />
+            </Form.Item>
+            <Form.Item name="description" label="描述" style={{ width: 380 }}>
+              <Input placeholder="适用于常规无状态服务发布" />
+            </Form.Item>
+          </Space>
+
+          <div style={{ display: 'flex', gap: 12, marginTop: 4 }}>
+            <div style={{ width: 240, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <Space.Compact style={{ width: '100%' }}>
+                <Input
+                  size="small"
+                  placeholder="templates/service.yaml"
+                  value={newFilePath}
+                  onChange={(e) => setNewFilePath(e.target.value)}
+                  onPressEnter={handleAddChartFile}
+                />
+                <Button size="small" icon={<FileAddOutlined />} onClick={handleAddChartFile} />
+              </Space.Compact>
+              <div
+                style={{
+                  border: `1px solid ${palette.glassBorder}`,
+                  borderRadius: tokens.radiusSm,
+                  padding: 6,
+                  maxHeight: 340,
+                  overflowY: 'auto',
+                }}
+              >
+                {fileList.map((filePath) => {
+                  const selected = filePath === activeFilePath;
+                  return (
+                    <div
+                      key={filePath}
+                      onClick={() => setActiveFilePath(filePath)}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        cursor: 'pointer',
+                        background: selected ? 'rgba(0, 122, 255, 0.14)' : 'transparent',
+                        marginBottom: 2,
+                      }}
+                    >
+                      <span style={{ fontSize: 12, wordBreak: 'break-all' }}>{filePath}</span>
+                      {filePath !== 'Chart.yaml' && (
+                        <Button
+                          size="small"
+                          type="text"
+                          danger
+                          icon={<DeleteOutlined />}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleRemoveChartFile(filePath);
+                          }}
+                        />
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div style={{ flex: 1 }}>
+              <div style={{ marginBottom: 6, fontSize: 12, color: palette.textSecondary }}>
+                当前文件：<Typography.Text code>{activeFilePath}</Typography.Text>
+              </div>
+              <div style={{ border: `1px solid ${palette.glassBorder}`, borderRadius: tokens.radiusSm, overflow: 'hidden' }}>
+                <Editor
+                  height="360px"
+                  language="yaml"
+                  theme="vs-dark"
+                  value={chartFiles[activeFilePath] ?? ''}
+                  onChange={(v) =>
+                    setChartFiles((prev) => ({ ...prev, [activeFilePath]: v || '' }))
+                  }
+                  options={{ minimap: { enabled: false }, lineNumbers: 'on', wordWrap: 'on' }}
+                />
+              </div>
+            </div>
+          </div>
+        </Form>
+      </Modal>
+
+      {/* 预览 Helm Chart 模板 Modal */}
+      <Modal
+        title={previewChart ? `Helm Chart 预览：${previewChart.name} (${previewChart.version})` : 'Chart 预览'}
+        open={!!previewChart}
+        onCancel={() => setPreviewChart(null)}
+        footer={null}
+        width="80%"
+      >
+        {previewChart && (
+          <Tabs
+            items={Object.entries(previewChart.files).map(([filePath, content]) => ({
+              key: filePath,
+              label: filePath,
+              children: (
+                <Editor
+                  height="460px"
+                  language="yaml"
+                  theme="vs-dark"
+                  value={content}
+                  options={{ readOnly: true, minimap: { enabled: false }, lineNumbers: 'on', wordWrap: 'on' }}
+                />
+              ),
+            }))}
           />
         )}
       </Modal>

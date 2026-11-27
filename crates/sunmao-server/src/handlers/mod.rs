@@ -9,6 +9,7 @@ pub mod credentials;
 pub mod environments;
 pub mod gitee;
 pub mod health;
+pub mod helm_charts;
 pub mod logs;
 pub mod pipelines;
 pub mod projects;

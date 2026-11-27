@@ -33,12 +33,19 @@ min_connections = 2
 work_dir = "/tmp/sunmao-builds"
 kaniko_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2"
 git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
+# [热更新] 默认 Helm 执行镜像（未指定 helm_version / helm_image 时使用）
+helm_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3"
 build_namespace = "sunmao"
 max_concurrent = 3
 deploy_timeout_secs = 180
 image_pull_secret = "swr-pull-secret"
 # [需重启] SSE 事件总线容量
 event_bus_capacity = 2048
+
+# [热更新] 多版本 Helm 执行镜像映射表（Pipeline 步骤声明 helm_version 时按此表解析）
+[executor.helm_images]
+"3.14" = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.14.4"
+"3.17" = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3"
 
 [gitee]
 # [热更新] Gitee OpenAPI 基址与 Webhook 校验密钥

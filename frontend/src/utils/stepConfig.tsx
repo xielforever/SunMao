@@ -361,6 +361,70 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'container_name', label: '容器名', control: 'input', placeholder: 'app' },
     ],
   },
+  helm_deploy: {
+    type: 'helm_deploy',
+    title: 'Helm 部署',
+    stage: '部署',
+    summary: '临时拉起多版本 Helm 容器执行升级、回滚、卸载或模板渲染，支持跨命名空间与平台托管模板。',
+    icon: <CloudUploadOutlined />,
+    color: STEP_COLORS.teal,
+    default: {
+      name: 'helm-release',
+      action: 'upgrade',
+      release: '',
+      namespace: 'sunmao',
+      chart: '',
+      chart_template: '',
+      helm_version: '3.17',
+      atomic: true,
+      wait: true,
+      timeout_secs: 300,
+    },
+    fields: [
+      { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'helm-release' },
+      {
+        name: 'action',
+        label: 'Helm 动作',
+        control: 'select',
+        options: ['upgrade', 'rollback', 'uninstall', 'template'],
+        defaultValue: 'upgrade',
+      },
+      { name: 'release', label: 'Release 名称', control: 'input', required: true, placeholder: 'my-app' },
+      { name: 'namespace', label: '目标命名空间', control: 'input', required: true, placeholder: 'prod-ns（支持跨命名空间）' },
+      {
+        name: 'chart_template',
+        label: '平台 Helm 模板名',
+        control: 'input',
+        placeholder: '引用「模板管理 -> Helm Chart 模板」中的名称（与 Chart 路径二选一）',
+      },
+      {
+        name: 'chart',
+        label: 'Chart 路径 / Repo / OCI',
+        control: 'input',
+        placeholder: 'deploy/helm/app 或 oci://registry/org/chart 或 repo chart 名',
+      },
+      { name: 'repo_url', label: 'HTTP Helm 仓库地址', control: 'input', placeholder: '可选，如 https://charts.example.com' },
+      { name: 'version', label: 'Chart 版本', control: 'input', placeholder: '远程或 OCI Chart 版本号，如 1.0.0' },
+      { name: 'helm_version', label: 'Helm 版本', control: 'input', placeholder: '如 3.14 / 3.17（按 Nacos helm_images 映射）' },
+      { name: 'helm_image', label: 'Helm 镜像覆盖', control: 'input', placeholder: '可选，直接指定完整 Helm 容器镜像' },
+      { name: 'values_files', label: 'Values 文件列表', control: 'tags', placeholder: '输入相对工作区路径后回车，如 deploy/helm/values-prod.yaml' },
+      { name: 'values_inline', label: '内联 Values (YAML)', control: 'textarea', placeholder: 'replicaCount: 2' },
+      { name: 'set', label: '键值覆盖 (--set-string)', control: 'keyvalue', tooltip: '普通键值覆盖，支持 ${VAR}' },
+      { name: 'set_secrets', label: '敏感键值覆盖（脱敏）', control: 'keyvalue', tooltip: '支持 ${VAR} 或 cred:<凭证名>.<字段>，通过临时 Secret 挂载并从日志脱敏' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '跨集群或跨命名空间发布时填写；留空使用当前集群 SA' },
+      { name: 'registry_credential', label: 'Chart 仓库凭证名', control: 'input', placeholder: '私有 OCI / HTTP Helm 仓库凭证（如 swr_auth）' },
+      { name: 'service_account', label: 'ServiceAccount（可选）', control: 'input', placeholder: '留空默认 sunmao-server' },
+      { name: 'create_namespace', label: '自动创建命名空间', control: 'switch', defaultValue: false },
+      { name: 'atomic', label: '失败自动回滚 (--atomic)', control: 'switch', defaultValue: true },
+      { name: 'wait', label: '等待资源就绪 (--wait)', control: 'switch', defaultValue: true },
+      { name: 'dry_run', label: '试跑模式 (--dry-run)', control: 'switch', defaultValue: false },
+      { name: 'keep_history', label: '卸载保留历史', control: 'switch', defaultValue: false },
+      { name: 'revision', label: '回滚版本号', control: 'number', placeholder: '仅 rollback 使用，留空回滚上一版' },
+      { name: 'timeout_secs', label: '超时秒数', control: 'number', defaultValue: 300, placeholder: '300' },
+      { name: 'extra_args', label: '附加参数', control: 'tags', placeholder: '可选，如 --cleanup-on-fail' },
+      { name: 'resources', label: '资源限制', control: 'resourceDef', tooltip: '临时 Helm Pod CPU 与内存限制' },
+    ],
+  },
 };
 
 /** 获取步骤的概要摘要文本（用于卡片显示） */
@@ -398,6 +462,11 @@ export function getStepSummary(step: StepDef): string {
       return step.condition || '?';
     case 'container_deploy':
       return step.image || '?';
+    case 'helm_deploy': {
+      const act = step.action || 'upgrade';
+      const src = step.chart_template ? `platform://${step.chart_template}` : (step.chart || '');
+      return `${act} ${step.namespace}/${step.release}${src ? ` (${src})` : ''}`;
+    }
     default:
       return '?';
   }

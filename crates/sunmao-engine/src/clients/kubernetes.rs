@@ -199,6 +199,62 @@ impl KubeClient {
         Ok(())
     }
 
+    /// 创建临时 Opaque Secret（供临时 Helm Pod 挂载 kubeconfig、敏感 values 与仓库凭据）
+    pub async fn create_opaque_secret(
+        &self,
+        namespace: &str,
+        name: &str,
+        entries: BTreeMap<String, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        use k8s_openapi::api::core::v1::Secret;
+        use k8s_openapi::ByteString;
+
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        let data = entries
+            .into_iter()
+            .map(|(k, v)| (k, ByteString(v)))
+            .collect();
+
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(namespace.to_string()),
+                labels: Some(BTreeMap::from([
+                    ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+                    ("sunmao.dev/component".to_string(), "helm-deploy".to_string()),
+                ])),
+                ..Default::default()
+            },
+            type_: Some("Opaque".to_string()),
+            data: Some(data),
+            ..Default::default()
+        };
+
+        match secrets.create(&PostParams::default(), &secret).await {
+            Ok(_) => debug!(namespace, name, "Temporary opaque secret created"),
+            Err(kube::Error::Api(e)) if e.code == 409 => {
+                secrets.delete(name, &DeleteParams::default()).await?;
+                secrets.create(&PostParams::default(), &secret).await?;
+                debug!(namespace, name, "Temporary opaque secret replaced");
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    /// 删除 Secret（不存在时忽略 404）
+    pub async fn delete_secret(&self, namespace: &str, name: &str) -> anyhow::Result<()> {
+        use k8s_openapi::api::core::v1::Secret;
+
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+        match secrets.delete(name, &DeleteParams::default()).await {
+            Ok(_) => debug!(namespace, name, "Secret deleted"),
+            Err(kube::Error::Api(e)) if e.code == 404 => debug!(namespace, name, "Secret already gone"),
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
     /// Patch Deployment 的容器镜像
     pub async fn patch_deployment_image(
         &self,
@@ -497,6 +553,158 @@ pub fn build_shell_pod(
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
             volumes: if volumes.is_empty() { None } else { Some(volumes) },
+            image_pull_secrets: image_pull_secret
+                .map(str::trim)
+                .filter(|secret| !secret.is_empty())
+                .map(|secret| {
+                    vec![k8s_openapi::api::core::v1::LocalObjectReference {
+                        name: secret.to_string(),
+                    }]
+                }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// 构建临时 Helm 执行 Pod
+///
+/// 按步骤指定版本拉起隔离 Helm 容器；敏感凭据（kubeconfig / 敏感 values / 仓库登录口令）
+/// 仅通过临时 Secret 只读挂载到 `/var/run/sunmao-helm`（权限 0400），执行完毕立即清理。
+pub fn build_helm_pod(
+    name: &str,
+    namespace: &str,
+    image: &str,
+    script: &str,
+    cpu: &str,
+    memory: &str,
+    workspace_host_path: Option<&str>,
+    secret_name: Option<&str>,
+    has_kubeconfig: bool,
+    service_account_name: Option<&str>,
+    image_pull_secret: Option<&str>,
+    node_name: Option<&str>,
+) -> Pod {
+    use k8s_openapi::api::core::v1::{EnvVar, SecretVolumeSource, Volume, VolumeMount};
+
+    let mut requests = BTreeMap::new();
+    requests.insert("cpu".to_string(), Quantity(cpu.to_string()));
+    requests.insert("memory".to_string(), Quantity(memory.to_string()));
+    let mut limits = BTreeMap::new();
+    limits.insert("cpu".to_string(), Quantity(cpu.to_string()));
+    limits.insert("memory".to_string(), Quantity(memory.to_string()));
+
+    let mut volume_mounts = vec![];
+    let mut volumes = vec![];
+    let mut working_dir = None;
+
+    if let Some(host_path) = workspace_host_path {
+        volume_mounts.push(VolumeMount {
+            name: "workspace".to_string(),
+            mount_path: "/workspace".to_string(),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "workspace".to_string(),
+            host_path: Some(k8s_openapi::api::core::v1::HostPathVolumeSource {
+                path: host_path.to_string(),
+                type_: Some("DirectoryOrCreate".to_string()),
+            }),
+            ..Default::default()
+        });
+        working_dir = Some("/workspace".to_string());
+    }
+
+    if let Some(sec_name) = secret_name {
+        volume_mounts.push(VolumeMount {
+            name: "helm-secrets".to_string(),
+            mount_path: "/var/run/sunmao-helm".to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "helm-secrets".to_string(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(sec_name.to_string()),
+                default_mode: Some(0o400),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+    }
+
+    let mut env_vars = vec![
+        EnvVar {
+            name: "HELM_CACHE_HOME".to_string(),
+            value: Some("/tmp/.helm/cache".to_string()),
+            ..Default::default()
+        },
+        EnvVar {
+            name: "HELM_CONFIG_HOME".to_string(),
+            value: Some("/tmp/.helm/config".to_string()),
+            ..Default::default()
+        },
+        EnvVar {
+            name: "HELM_DATA_HOME".to_string(),
+            value: Some("/tmp/.helm/data".to_string()),
+            ..Default::default()
+        },
+    ];
+    if has_kubeconfig {
+        env_vars.push(EnvVar {
+            name: "KUBECONFIG".to_string(),
+            value: Some("/var/run/sunmao-helm/kubeconfig".to_string()),
+            ..Default::default()
+        });
+    }
+
+    let container = Container {
+        name: "helm".to_string(),
+        image: Some(image.to_string()),
+        command: Some(vec!["/bin/sh".to_string(), "-c".to_string()]),
+        args: Some(vec![script.to_string()]),
+        working_dir,
+        env: Some(env_vars),
+        resources: Some(ResourceRequirements {
+            limits: Some(limits),
+            requests: Some(requests),
+            ..Default::default()
+        }),
+        volume_mounts: if volume_mounts.is_empty() {
+            None
+        } else {
+            Some(volume_mounts)
+        },
+        ..Default::default()
+    };
+
+    Pod {
+        metadata: ObjectMeta {
+            name: Some(name.to_string()),
+            namespace: Some(namespace.to_string()),
+            labels: Some(BTreeMap::from([
+                ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+                ("sunmao.dev/component".to_string(), "helm-deploy".to_string()),
+            ])),
+            ..Default::default()
+        },
+        spec: Some(PodSpec {
+            node_name: node_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            service_account_name: service_account_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            automount_service_account_token: Some(!has_kubeconfig),
+            restart_policy: Some("Never".to_string()),
+            containers: vec![container],
+            volumes: if volumes.is_empty() {
+                None
+            } else {
+                Some(volumes)
+            },
             image_pull_secrets: image_pull_secret
                 .map(str::trim)
                 .filter(|secret| !secret.is_empty())

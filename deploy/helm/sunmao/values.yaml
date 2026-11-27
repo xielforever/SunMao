@@ -137,6 +137,10 @@ postgres:
 rbac:
   create: true
   serviceAccountName: sunmao-server
+  # 允许同集群跨命名空间 Helm 部署的目标命名空间列表（为每个命名空间创建最小权限 Role/RoleBinding）
+  helmDeployNamespaces: []
+  # 若需允许同集群任意命名空间 Helm 部署（含 --create-namespace），可开启 ClusterRole（需集群级授权）
+  clusterWideHelm: false
 
 service:
   type: ClusterIP

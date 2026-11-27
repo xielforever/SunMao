@@ -125,6 +125,7 @@ pub fn encrypt_sensitive_fields(
                 || key_lower.contains("secret")
                 || key_lower.contains("private_key")
                 || key_lower.contains("passphrase")
+                || key_lower.contains("kubeconfig")
             {
                 if let Some(plain) = v.as_str() {
                     // 跳过已加密的值（以 "enc:" 前缀标识）

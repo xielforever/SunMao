@@ -109,7 +109,36 @@ export type StepDef =
     | ({ type: 'print'; name: string; message: string } & StepCommon)
     | ({ type: 'if'; name: string; condition: string; then_steps?: StepDef[]; else_steps?: StepDef[] } & StepCommon)
     | ({ type: 'while'; name: string; condition: string; steps?: StepDef[] } & StepCommon)
-    | ({ type: 'container_deploy'; name: string; image: string; container_name?: string } & StepCommon);
+    | ({ type: 'container_deploy'; name: string; image: string; container_name?: string } & StepCommon)
+    | ({
+        type: 'helm_deploy';
+        name: string;
+        action?: 'upgrade' | 'rollback' | 'uninstall' | 'template';
+        release: string;
+        namespace: string;
+        chart?: string;
+        chart_template?: string;
+        repo_url?: string;
+        version?: string;
+        helm_version?: string;
+        helm_image?: string;
+        values_files?: string[];
+        values_inline?: string;
+        set?: Record<string, string>;
+        set_secrets?: Record<string, string>;
+        kubeconfig_credential?: string;
+        registry_credential?: string;
+        service_account?: string;
+        create_namespace?: boolean;
+        atomic?: boolean;
+        wait?: boolean;
+        dry_run?: boolean;
+        keep_history?: boolean;
+        revision?: number;
+        timeout_secs?: number;
+        extra_args?: string[];
+        resources?: ResourceDef;
+      } & StepCommon);
 
 export type BuildStatus = 'pending' | 'running' | 'success' | 'failed' | 'cancelled' | 'waiting';
 
@@ -165,6 +194,16 @@ export interface Template {
   definition: PipelineDef;
   category: string;
   created_at: string;
+}
+
+export interface HelmChartTemplate {
+  id: string;
+  name: string;
+  version: string;
+  description: string;
+  files: Record<string, string>;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface AuditLogItem {

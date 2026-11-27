@@ -1,0 +1,779 @@
+//! 原生 Helm 部署步骤（临时拉起多版本 Helm 容器）
+//!
+//! - 支持多版本 Helm 镜像（按步骤 `helm_version` / `helm_image` 与 Nacos 热更新映射表解析）
+//! - 支持跨命名空间（加密 `kubeconfig` 凭证临时只读挂载，或同集群 ServiceAccount）
+//! - 支持代码仓本地 Chart、SunMao 平台托管模板、HTTP Helm Repo 与 OCI Registry（如 SWR OCI）
+//! - 支持 `upgrade`（`upgrade --install`）、`rollback`、`uninstall`、`template`
+//! - 敏感参数与凭据仅通过临时 Secret / 0600 临时文件传入，日志严格脱敏，执行后无条件清理
+
+use crate::clients::docker::{redact_docker_host, RuntimeChoice};
+use crate::clients::kubernetes::{build_helm_pod, KubeClient, PodPhase};
+use crate::log_capture::LogCapture;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use sunmao_shared::pipeline::HelmAction;
+use tokio::process::Command;
+use tracing::warn;
+use uuid::Uuid;
+
+/// 临时 Secret 挂载目录（容器内）
+const POD_SECRET_DIR: &str = "/var/run/sunmao-helm";
+
+/// Helm 执行参数（已完成变量替换、平台模板物化与凭据解密）
+pub struct HelmDeployParams {
+    pub build_id: Uuid,
+    pub action: HelmAction,
+    pub release: String,
+    pub namespace: String,
+    /// 代码仓相对路径、物化后的平台模板路径、HTTP Repo chart 名或 oci://...
+    pub chart: Option<String>,
+    pub repo_url: Option<String>,
+    pub version: Option<String>,
+    pub helm_image: String,
+    pub values_files: Vec<String>,
+    pub values_inline: Option<String>,
+    pub set: BTreeMap<String, String>,
+    pub set_secrets: BTreeMap<String, String>,
+    pub kubeconfig: Option<String>,
+    /// (registry_host, username, password) 用于 OCI 或 HTTP Repo 认证
+    pub registry_auth: Option<(Option<String>, String, String)>,
+    pub service_account: Option<String>,
+    pub create_namespace: bool,
+    pub atomic: bool,
+    pub wait: bool,
+    pub dry_run: bool,
+    pub keep_history: bool,
+    pub revision: Option<u32>,
+    pub timeout_secs: u64,
+    pub extra_args: Vec<String>,
+    pub cpu: String,
+    pub memory: String,
+    pub build_namespace: String,
+    pub workspace_host_path: Option<String>,
+    pub image_pull_secret: Option<String>,
+    pub node_name: Option<String>,
+}
+
+/// POSIX shell 单引号安全转义
+pub fn shell_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let escaped = s.replace('\'', "'\"'\"'");
+    format!("'{escaped}'")
+}
+
+/// 将点分 key 的敏感值映射转换为嵌套 YAML（写入临时挂载文件，避免明文出现在命令行或 Pod args 中）
+pub fn build_secrets_values_yaml(set_secrets: &BTreeMap<String, String>) -> anyhow::Result<String> {
+    let mut root = serde_json::Map::new();
+    for (dotted_key, val) in set_secrets {
+        let parts: Vec<&str> = dotted_key
+            .split('.')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        insert_nested_json(&mut root, &parts, serde_json::Value::String(val.clone()));
+    }
+    let yaml = serde_yaml::to_string(&serde_json::Value::Object(root))?;
+    Ok(yaml)
+}
+
+fn insert_nested_json(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    parts: &[&str],
+    value: serde_json::Value,
+) {
+    if parts.len() == 1 {
+        map.insert(parts[0].to_string(), value);
+        return;
+    }
+    let entry = map
+        .entry(parts[0].to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !entry.is_object() {
+        *entry = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(sub) = entry.as_object_mut() {
+        insert_nested_json(sub, &parts[1..], value);
+    }
+}
+
+/// 收集需要从日志中脱敏的敏感字符串（按长度降序，避免短串破坏长串替换）
+pub fn collect_redaction_targets(params: &HelmDeployParams) -> Vec<String> {
+    let mut targets = Vec::new();
+    for v in params.set_secrets.values() {
+        if v.len() >= 3 {
+            targets.push(v.clone());
+        }
+    }
+    if let Some((_, _, pass)) = &params.registry_auth {
+        if pass.len() >= 3 {
+            targets.push(pass.clone());
+        }
+    }
+    if let Some(kc) = &params.kubeconfig {
+        for line in kc.lines() {
+            let trimmed = line.trim();
+            for prefix in [
+                "token:",
+                "password:",
+                "client-key-data:",
+                "client-certificate-data:",
+            ] {
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    let secret = rest.trim().trim_matches('"').trim_matches('\'');
+                    if secret.len() >= 6 {
+                        targets.push(secret.to_string());
+                    }
+                }
+            }
+        }
+    }
+    targets.sort_by(|a, b| b.len().cmp(&a.len()));
+    targets.dedup();
+    targets
+}
+
+/// 对日志文本执行敏感值脱敏
+pub fn redact_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            out = out.replace(secret, "***REDACTED***");
+        }
+    }
+    out
+}
+
+/// 从 `oci://registry.example.com/org/chart` 提取 registry host
+pub fn extract_oci_host(chart_ref: &str) -> Option<String> {
+    let rest = chart_ref.strip_prefix("oci://")?;
+    let host = rest.split('/').next()?.trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_string())
+    }
+}
+
+/// 生成供临时 Helm 容器执行的 `/bin/sh -e` 脚本（绝不包含任何明文密码或密钥）
+pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow::Result<String> {
+    let mut lines: Vec<String> = vec![
+        "set -e".to_string(),
+        "mkdir -p \"${HELM_CACHE_HOME:-/tmp/.helm/cache}\" \"${HELM_CONFIG_HOME:-/tmp/.helm/config}\" \"${HELM_DATA_HOME:-/tmp/.helm/data}\"".to_string(),
+        "echo \"[helm] $(helm version --short)\"".to_string(),
+    ];
+
+    let chart_ref = params
+        .chart
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // 1. OCI Registry 登录（密码从只读 Secret 文件通过 stdin 送入）
+    if let Some(chart) = chart_ref {
+        if chart.starts_with("oci://") {
+            if let Some((cred_host, _, _)) = &params.registry_auth {
+                let host = extract_oci_host(chart)
+                    .or_else(|| cred_host.clone())
+                    .ok_or_else(|| anyhow::anyhow!("cannot determine OCI registry host from '{chart}'"))?;
+                lines.push(format!(
+                    "cat {dir}/registry-pass | helm registry login {host} --username \"$(cat {dir}/registry-user)\" --password-stdin",
+                    dir = shell_quote(secret_dir),
+                    host = shell_quote(&host),
+                ));
+            }
+        }
+    }
+
+    // 2. 远程 HTTP Helm 仓库添加与更新
+    let effective_chart = if let Some(repo_url) = params
+        .repo_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let mut add_cmd = format!(
+            "helm repo add sunmao-repo {} --force-update",
+            shell_quote(repo_url)
+        );
+        if params.registry_auth.is_some() {
+            add_cmd.push_str(&format!(
+                " --username \"$(cat {dir}/registry-user)\" --password \"$(cat {dir}/registry-pass)\"",
+                dir = shell_quote(secret_dir)
+            ));
+        }
+        lines.push(add_cmd);
+        lines.push("helm repo update sunmao-repo".to_string());
+        chart_ref.map(|c| {
+            if c.contains('/') {
+                c.to_string()
+            } else {
+                format!("sunmao-repo/{c}")
+            }
+        })
+    } else {
+        chart_ref.map(str::to_string)
+    };
+
+    // 3. 拼装核心 Helm 命令
+    let mut cmd: Vec<String> = vec!["helm".to_string()];
+    match params.action {
+        HelmAction::Upgrade => {
+            let target = effective_chart
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("helm upgrade requires a chart or chart_template"))?;
+            cmd.push("upgrade".to_string());
+            cmd.push("--install".to_string());
+            cmd.push(shell_quote(&params.release));
+            cmd.push(shell_quote(target));
+            cmd.push("--namespace".to_string());
+            cmd.push(shell_quote(&params.namespace));
+            if params.create_namespace {
+                cmd.push("--create-namespace".to_string());
+            }
+            if let Some(ver) = params.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push("--version".to_string());
+                cmd.push(shell_quote(ver));
+            }
+            for vf in &params.values_files {
+                if !vf.trim().is_empty() {
+                    cmd.push("-f".to_string());
+                    cmd.push(shell_quote(vf.trim()));
+                }
+            }
+            if params
+                .values_inline
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                cmd.push("-f".to_string());
+                cmd.push(shell_quote(&format!("{secret_dir}/inline-values.yaml")));
+            }
+            if !params.set_secrets.is_empty() {
+                cmd.push("-f".to_string());
+                cmd.push(shell_quote(&format!("{secret_dir}/secrets-values.yaml")));
+            }
+            for (k, v) in &params.set {
+                cmd.push("--set-string".to_string());
+                cmd.push(shell_quote(&format!("{k}={v}")));
+            }
+            if params.atomic {
+                cmd.push("--atomic".to_string());
+            }
+            if params.wait {
+                cmd.push("--wait".to_string());
+            }
+            cmd.push("--timeout".to_string());
+            cmd.push(format!("{}s", params.timeout_secs.max(30)));
+            if params.dry_run {
+                cmd.push("--dry-run".to_string());
+            }
+        }
+        HelmAction::Rollback => {
+            cmd.push("rollback".to_string());
+            cmd.push(shell_quote(&params.release));
+            if let Some(rev) = params.revision {
+                if rev > 0 {
+                    cmd.push(rev.to_string());
+                }
+            }
+            cmd.push("--namespace".to_string());
+            cmd.push(shell_quote(&params.namespace));
+            if params.wait {
+                cmd.push("--wait".to_string());
+            }
+            cmd.push("--timeout".to_string());
+            cmd.push(format!("{}s", params.timeout_secs.max(30)));
+            if params.dry_run {
+                cmd.push("--dry-run".to_string());
+            }
+        }
+        HelmAction::Uninstall => {
+            cmd.push("uninstall".to_string());
+            cmd.push(shell_quote(&params.release));
+            cmd.push("--namespace".to_string());
+            cmd.push(shell_quote(&params.namespace));
+            if params.keep_history {
+                cmd.push("--keep-history".to_string());
+            }
+            if params.wait {
+                cmd.push("--wait".to_string());
+            }
+            cmd.push("--timeout".to_string());
+            cmd.push(format!("{}s", params.timeout_secs.max(30)));
+            if params.dry_run {
+                cmd.push("--dry-run".to_string());
+            }
+        }
+        HelmAction::Template => {
+            let target = effective_chart
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("helm template requires a chart or chart_template"))?;
+            cmd.push("template".to_string());
+            cmd.push(shell_quote(&params.release));
+            cmd.push(shell_quote(target));
+            cmd.push("--namespace".to_string());
+            cmd.push(shell_quote(&params.namespace));
+            if let Some(ver) = params.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                cmd.push("--version".to_string());
+                cmd.push(shell_quote(ver));
+            }
+            for vf in &params.values_files {
+                if !vf.trim().is_empty() {
+                    cmd.push("-f".to_string());
+                    cmd.push(shell_quote(vf.trim()));
+                }
+            }
+            if params
+                .values_inline
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                cmd.push("-f".to_string());
+                cmd.push(shell_quote(&format!("{secret_dir}/inline-values.yaml")));
+            }
+            if !params.set_secrets.is_empty() {
+                cmd.push("-f".to_string());
+                cmd.push(shell_quote(&format!("{secret_dir}/secrets-values.yaml")));
+            }
+            for (k, v) in &params.set {
+                cmd.push("--set-string".to_string());
+                cmd.push(shell_quote(&format!("{k}={v}")));
+            }
+        }
+    }
+
+    for arg in &params.extra_args {
+        if !arg.trim().is_empty() {
+            cmd.push(shell_quote(arg.trim()));
+        }
+    }
+
+    lines.push(cmd.join(" "));
+    Ok(lines.join("\n"))
+}
+
+/// 构建临时 Secret / 临时目录中的文件条目（仅包含需要的敏感与内联文件）
+fn build_secret_files(params: &HelmDeployParams) -> anyhow::Result<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
+    if let Some(kc) = params.kubeconfig.as_deref().filter(|s| !s.trim().is_empty()) {
+        files.insert("kubeconfig".to_string(), kc.as_bytes().to_vec());
+    }
+    if let Some(inline) = params
+        .values_inline
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        files.insert("inline-values.yaml".to_string(), inline.as_bytes().to_vec());
+    }
+    if !params.set_secrets.is_empty() {
+        let yaml = build_secrets_values_yaml(&params.set_secrets)?;
+        files.insert("secrets-values.yaml".to_string(), yaml.into_bytes());
+    }
+    if let Some((_, user, pass)) = &params.registry_auth {
+        files.insert("registry-user".to_string(), user.as_bytes().to_vec());
+        files.insert("registry-pass".to_string(), pass.as_bytes().to_vec());
+    }
+    Ok(files)
+}
+
+/// 在 Kubernetes 集群中临时拉起指定版本的 Helm Pod 执行，并在结束时无条件清理 Pod 与临时 Secret
+pub async fn execute_in_kubernetes(
+    kube: &KubeClient,
+    params: &HelmDeployParams,
+    log: &mut LogCapture,
+) -> anyhow::Result<()> {
+    let suffix = rand_suffix();
+    let short_build = &params.build_id.to_string()[..8];
+    let pod_name = format!("helm-{short_build}-{suffix}");
+    let secret_files = build_secret_files(params)?;
+    let secret_name = if secret_files.is_empty() {
+        None
+    } else {
+        Some(format!("helm-sec-{short_build}-{suffix}"))
+    };
+    let redactions = collect_redaction_targets(params);
+
+    let script = build_helm_script(params, POD_SECRET_DIR)?;
+    log.append(&format!(
+        "[helm_deploy] Creating temporary pod: {} (image: {}, action: {:?}, release: {}/{})\n",
+        pod_name, params.helm_image, params.action, params.namespace, params.release
+    ));
+
+    if let Some(sec_name) = &secret_name {
+        kube.create_opaque_secret(&params.build_namespace, sec_name, secret_files)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create temporary helm secret: {}", e))?;
+    }
+
+    let has_kubeconfig = params.kubeconfig.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let sa = if has_kubeconfig {
+        None
+    } else {
+        Some(
+            params
+                .service_account
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("sunmao-server"),
+        )
+    };
+
+    let pod = build_helm_pod(
+        &pod_name,
+        &params.build_namespace,
+        &params.helm_image,
+        &script,
+        &params.cpu,
+        &params.memory,
+        params.workspace_host_path.as_deref(),
+        secret_name.as_deref(),
+        has_kubeconfig,
+        sa,
+        params.image_pull_secret.as_deref(),
+        params.node_name.as_deref(),
+    );
+
+    if let Err(e) = kube.create_pod(&params.build_namespace, &pod).await {
+        if let Some(sec_name) = &secret_name {
+            let _ = kube.delete_secret(&params.build_namespace, sec_name).await;
+        }
+        return Err(anyhow::anyhow!("Failed to create helm pod: {}", e));
+    }
+
+    // Pod 等待超时比 helm --timeout 多留 60 秒以容纳镜像拉取与 atomic 回滚完成
+    let phase = kube
+        .wait_pod_completion(&params.build_namespace, &pod_name, params.timeout_secs + 60)
+        .await;
+
+    match kube.get_pod_logs(&params.build_namespace, &pod_name).await {
+        Ok(raw_logs) => {
+            let safe_logs = redact_secrets(&raw_logs, &redactions);
+            log.append("--- Helm Output ---\n");
+            log.append(&safe_logs);
+            if !safe_logs.ends_with('\n') {
+                log.append("\n");
+            }
+            log.append("--- End Helm Output ---\n");
+        }
+        Err(e) => {
+            warn!("Failed to get helm pod logs: {}", e);
+            log.append(&format!(
+                "[helm_deploy] Warning: could not retrieve pod logs: {}\n",
+                e
+            ));
+        }
+    }
+
+    // 无条件清理临时 Pod 与临时 Secret
+    if let Err(e) = kube.delete_pod(&params.build_namespace, &pod_name).await {
+        warn!("Failed to cleanup helm pod {}: {}", pod_name, e);
+    }
+    if let Some(sec_name) = &secret_name {
+        if let Err(e) = kube.delete_secret(&params.build_namespace, sec_name).await {
+            warn!("Failed to cleanup temporary helm secret {}: {}", sec_name, e);
+        }
+    }
+
+    match phase {
+        Ok(PodPhase::Succeeded) => {
+            log.append("[helm_deploy] Completed successfully!\n");
+            Ok(())
+        }
+        Ok(PodPhase::Failed { reason, message }) => {
+            let safe_msg = redact_secrets(&format!("{reason} - {message}"), &redactions);
+            log.append(&format!("[helm_deploy] FAILED: {}\n", safe_msg));
+            Err(anyhow::anyhow!("helm_deploy failed: {}", safe_msg))
+        }
+        Err(e) => {
+            let safe_err = redact_secrets(&e.to_string(), &redactions);
+            log.append(&format!("[helm_deploy] Error: {}\n", safe_err));
+            Err(anyhow::anyhow!(safe_err))
+        }
+    }
+}
+
+/// 在本地或远程 Docker 中临时拉起指定版本的 Helm 容器执行
+pub async fn execute_in_docker(
+    choice: &RuntimeChoice,
+    params: &HelmDeployParams,
+    log: &mut LogCapture,
+) -> anyhow::Result<()> {
+    let secret_files = build_secret_files(params)?;
+    let redactions = collect_redaction_targets(params);
+    let temp_dir = write_temp_secret_dir(params.build_id, &secret_files)?;
+    let _cleanup = TempDirGuard(temp_dir.clone());
+
+    let script = build_helm_script(params, POD_SECRET_DIR)?;
+    let has_kubeconfig = params.kubeconfig.as_deref().is_some_and(|s| !s.trim().is_empty());
+
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".to_string(),
+        "--entrypoint".to_string(),
+        "/bin/sh".to_string(),
+        "-e".to_string(),
+        "HELM_CACHE_HOME=/tmp/.helm/cache".to_string(),
+        "-e".to_string(),
+        "HELM_CONFIG_HOME=/tmp/.helm/config".to_string(),
+        "-e".to_string(),
+        "HELM_DATA_HOME=/tmp/.helm/data".to_string(),
+    ];
+    if has_kubeconfig {
+        args.push("-e".to_string());
+        args.push(format!("KUBECONFIG={POD_SECRET_DIR}/kubeconfig"));
+    }
+    if let Some(ws) = &params.workspace_host_path {
+        args.push("-v".to_string());
+        args.push(format!("{ws}:/workspace"));
+        args.push("-w".to_string());
+        args.push("/workspace".to_string());
+    }
+    if !secret_files.is_empty() {
+        args.push("-v".to_string());
+        args.push(format!("{}:{}:ro", temp_dir.display(), POD_SECRET_DIR));
+    }
+    args.push(params.helm_image.clone());
+    args.push("-c".to_string());
+    args.push(script);
+
+    let mut cmd = Command::new("docker");
+    if let RuntimeChoice::RemoteDocker { docker_host, .. } = choice {
+        log.append(&format!(
+            "[helm_deploy] DOCKER_HOST={}\n",
+            redact_docker_host(docker_host)
+        ));
+        cmd.env("DOCKER_HOST", docker_host);
+    } else {
+        cmd.env_remove("DOCKER_HOST");
+    }
+    log.append(&format!(
+        "[helm_deploy] Running temporary docker container (image: {}, release: {}/{})\n",
+        params.helm_image, params.namespace, params.release
+    ));
+    let output = cmd
+        .args(&args)
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to run helm docker container: {}", e))?;
+
+    append_redacted_output(&output, &redactions, log);
+    if output.status.success() {
+        log.append("[helm_deploy] Completed successfully!\n");
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "helm_deploy docker container failed with status {}",
+            output.status
+        ))
+    }
+}
+
+/// 主机环境回退执行（无 K8s 且无 Docker 时）
+pub async fn execute_on_host(
+    params: &HelmDeployParams,
+    log: &mut LogCapture,
+) -> anyhow::Result<()> {
+    let secret_files = build_secret_files(params)?;
+    let redactions = collect_redaction_targets(params);
+    let temp_dir = write_temp_secret_dir(params.build_id, &secret_files)?;
+    let _cleanup = TempDirGuard(temp_dir.clone());
+
+    let sec_dir_str = temp_dir.to_string_lossy().to_string();
+    let script = build_helm_script(params, &sec_dir_str)?;
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", &script]);
+    if let Some(ws) = &params.workspace_host_path {
+        cmd.current_dir(ws);
+    }
+    if params.kubeconfig.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        cmd.env("KUBECONFIG", temp_dir.join("kubeconfig"));
+    }
+    let output = cmd
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to execute host helm command: {}", e))?;
+    append_redacted_output(&output, &redactions, log);
+    if output.status.success() {
+        log.append("[helm_deploy] Completed successfully!\n");
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "helm_deploy host command failed with status {}",
+            output.status
+        ))
+    }
+}
+
+fn append_redacted_output(
+    output: &std::process::Output,
+    redactions: &[String],
+    log: &mut LogCapture,
+) {
+    let stdout = redact_secrets(&String::from_utf8_lossy(&output.stdout), redactions);
+    let stderr = redact_secrets(&String::from_utf8_lossy(&output.stderr), redactions);
+    if !stdout.is_empty() {
+        log.append("--- Helm Output ---\n");
+        log.append(&stdout);
+        if !stdout.ends_with('\n') {
+            log.append("\n");
+        }
+    }
+    if !stderr.is_empty() {
+        log.append("--- Helm Stderr ---\n");
+        log.append(&stderr);
+        if !stderr.ends_with('\n') {
+            log.append("\n");
+        }
+    }
+}
+
+fn write_temp_secret_dir(
+    build_id: Uuid,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> anyhow::Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("sunmao-helm-{}-{}", &build_id.to_string()[..8], rand_suffix()));
+    std::fs::create_dir_all(&dir)?;
+    for (name, content) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, content)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    Ok(dir)
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn rand_suffix() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    format!("{:06x}", nanos & 0xffffff)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_params() -> HelmDeployParams {
+        let mut set = BTreeMap::new();
+        set.insert("image.tag".to_string(), "v1.2.3".to_string());
+        let mut set_secrets = BTreeMap::new();
+        set_secrets.insert("db.password".to_string(), "SuperSecretPg17!".to_string());
+        HelmDeployParams {
+            build_id: Uuid::new_v4(),
+            action: HelmAction::Upgrade,
+            release: "demo-app".to_string(),
+            namespace: "prod-ns".to_string(),
+            chart: Some("deploy/helm/demo".to_string()),
+            repo_url: None,
+            version: None,
+            helm_image: "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3".to_string(),
+            values_files: vec!["deploy/helm/demo/values-prod.yaml".to_string()],
+            values_inline: Some("replicaCount: 2\n".to_string()),
+            set,
+            set_secrets,
+            kubeconfig: Some("apiVersion: v1\nusers:\n- user:\n    token: secret-k8s-token-999999\n".to_string()),
+            registry_auth: None,
+            service_account: None,
+            create_namespace: true,
+            atomic: true,
+            wait: true,
+            dry_run: false,
+            keep_history: false,
+            revision: None,
+            timeout_secs: 300,
+            extra_args: vec![],
+            cpu: "500m".to_string(),
+            memory: "512Mi".to_string(),
+            build_namespace: "sunmao".to_string(),
+            workspace_host_path: Some("/tmp/sunmao-builds/test".to_string()),
+            image_pull_secret: Some("swr-pull-secret".to_string()),
+            node_name: None,
+        }
+    }
+
+    #[test]
+    fn test_build_secrets_values_yaml_nested() {
+        let mut map = BTreeMap::new();
+        map.insert("config.nacos.password".to_string(), "p@ss,with=chars".to_string());
+        map.insert("config.nacos.username".to_string(), "sunmao".to_string());
+        let yaml = build_secrets_values_yaml(&map).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed["config"]["nacos"]["password"], "p@ss,with=chars");
+        assert_eq!(parsed["config"]["nacos"]["username"], "sunmao");
+    }
+
+    #[test]
+    fn test_build_helm_script_never_embeds_secrets() {
+        let params = sample_params();
+        let script = build_helm_script(&params, POD_SECRET_DIR).unwrap();
+        assert!(script.contains("helm version --short"));
+        assert!(script.contains("helm upgrade --install 'demo-app' 'deploy/helm/demo'"));
+        assert!(script.contains("--namespace 'prod-ns'"));
+        assert!(script.contains("--create-namespace"));
+        assert!(script.contains("-f '/var/run/sunmao-helm/secrets-values.yaml'"));
+        assert!(script.contains("-f '/var/run/sunmao-helm/inline-values.yaml'"));
+        assert!(script.contains("--atomic"));
+        assert!(script.contains("--wait"));
+        assert!(!script.contains("SuperSecretPg17!"));
+        assert!(!script.contains("secret-k8s-token-999999"));
+    }
+
+    #[test]
+    fn test_build_helm_script_oci_and_rollback_and_uninstall() {
+        let mut oci = sample_params();
+        oci.chart = Some("oci://swr.cn-east-2.myhuaweicloud.com/dx_x2era/charts/demo".to_string());
+        oci.version = Some("1.0.0".to_string());
+        oci.registry_auth = Some((
+            Some("swr.cn-east-2.myhuaweicloud.com".to_string()),
+            "ak-user".to_string(),
+            "sk-secret-password".to_string(),
+        ));
+        let oci_script = build_helm_script(&oci, POD_SECRET_DIR).unwrap();
+        assert!(oci_script.contains("helm registry login 'swr.cn-east-2.myhuaweicloud.com'"));
+        assert!(oci_script.contains("--password-stdin"));
+        assert!(!oci_script.contains("sk-secret-password"));
+
+        let mut rb = sample_params();
+        rb.action = HelmAction::Rollback;
+        rb.revision = Some(2);
+        let rb_script = build_helm_script(&rb, POD_SECRET_DIR).unwrap();
+        assert!(rb_script.contains("helm rollback 'demo-app' 2 --namespace 'prod-ns'"));
+
+        let mut un = sample_params();
+        un.action = HelmAction::Uninstall;
+        un.keep_history = true;
+        let un_script = build_helm_script(&un, POD_SECRET_DIR).unwrap();
+        assert!(un_script.contains("helm uninstall 'demo-app' --namespace 'prod-ns' --keep-history"));
+    }
+
+    #[test]
+    fn test_redact_secrets_scrubs_values_and_kubeconfig_tokens() {
+        let params = sample_params();
+        let targets = collect_redaction_targets(&params);
+        let raw = "password=SuperSecretPg17! token=secret-k8s-token-999999 done";
+        let scrubbed = redact_secrets(raw, &targets);
+        assert!(!scrubbed.contains("SuperSecretPg17!"));
+        assert!(!scrubbed.contains("secret-k8s-token-999999"));
+        assert!(scrubbed.contains("***REDACTED***"));
+    }
+}

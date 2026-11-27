@@ -42,6 +42,9 @@ pub fn create_router(state: AppState) -> Router {
         // 模板管理
         .route("/templates", get(handlers::templates::list).post(handlers::templates::create))
         .route("/templates/{id}", delete(handlers::templates::remove))
+        // 平台 Helm Chart 模板管理
+        .route("/helm-charts", get(handlers::helm_charts::list).post(handlers::helm_charts::create))
+        .route("/helm-charts/{id}", get(handlers::helm_charts::get).put(handlers::helm_charts::update).delete(handlers::helm_charts::remove))
         // Gitee 集成
         .route("/gitee/branches", get(handlers::gitee::list_branches))
         .route("/gitee/test", post(handlers::gitee::test_connection))

@@ -183,6 +183,21 @@ pub async fn create(
     if let Some(key) = cfg.auth.resolved_encryption_key() {
         sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
             .map_err(|e| sunmao_shared::AppError::Internal(format!("encryption error: {}", e)))?;
+        if cred_type == "kubeconfig" {
+            if let Some(obj) = data.as_object_mut() {
+                if let Some(plain) = obj.get("content").and_then(|v| v.as_str()).map(str::to_string) {
+                    if !plain.starts_with("enc:") {
+                        let encrypted = sunmao_shared::crypto::encrypt(&plain, &key).map_err(|e| {
+                            sunmao_shared::AppError::Internal(format!("encryption error: {}", e))
+                        })?;
+                        obj.insert(
+                            "content".to_string(),
+                            serde_json::Value::String(format!("enc:{}", encrypted)),
+                        );
+                    }
+                }
+            }
+        }
     }
 
     let credential = sqlx::query_as::<_, Credential>(

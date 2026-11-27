@@ -7,6 +7,7 @@
 //! 3. 内置默认值
 
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::Path;
 use tracing::info;
 
@@ -152,6 +153,66 @@ pub struct ExecutorConfig {
     /// 步骤 Pod 拉取私有镜像时使用的 Secret。留空表示不挂载。
     #[serde(default)]
     pub image_pull_secret: String,
+
+    /// 默认 Helm 执行镜像（未指定 helm_image / helm_version 时使用，支持 Nacos 热更新）
+    #[serde(default = "default_helm_image")]
+    pub helm_image: String,
+
+    /// 多版本 Helm 镜像映射表（如 "3.14" -> ".../alpine-helm:3.14.4"，支持 Nacos 热更新）
+    #[serde(default)]
+    pub helm_images: HashMap<String, String>,
+}
+
+impl ExecutorConfig {
+    /// 按优先级解析 Helm 执行容器镜像：
+    /// 1. 步骤显式指定的 `helm_image`
+    /// 2. 步骤指定的 `helm_version`：先查 `helm_images` 精确匹配，再查前缀匹配（如 "3.14" -> "3.14.4"），
+    ///    若未命中映射则沿用 `self.helm_image` 的镜像仓库前缀并替换 tag 为该版本号
+    /// 3. 默认 `self.helm_image`
+    pub fn resolve_helm_image(
+        &self,
+        helm_image: Option<&str>,
+        helm_version: Option<&str>,
+    ) -> String {
+        if let Some(img) = helm_image.map(str::trim).filter(|s| !s.is_empty()) {
+            return img.to_string();
+        }
+        if let Some(ver) = helm_version.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(mapped) = self.helm_images.get(ver) {
+                if !mapped.trim().is_empty() {
+                    return mapped.trim().to_string();
+                }
+            }
+            // 前缀匹配（例如请求 "3.14"，映射表有 "3.14.4"；或请求 "v3.14" 去掉 v 后匹配）
+            let normalized = ver.strip_prefix('v').unwrap_or(ver);
+            if let Some(mapped) = self.helm_images.get(normalized) {
+                if !mapped.trim().is_empty() {
+                    return mapped.trim().to_string();
+                }
+            }
+            let mut prefix_matches: Vec<(&String, &String)> = self
+                .helm_images
+                .iter()
+                .filter(|(k, v)| {
+                    !v.trim().is_empty()
+                        && (k.strip_prefix('v').unwrap_or(k.as_str()).starts_with(&format!("{normalized}."))
+                            || normalized.starts_with(&format!("{}.", k.strip_prefix('v').unwrap_or(k.as_str()))))
+                })
+                .collect();
+            prefix_matches.sort_by(|a, b| b.0.cmp(a.0));
+            if let Some((_, mapped)) = prefix_matches.first() {
+                return mapped.trim().to_string();
+            }
+            // 沿用默认 helm_image 的仓库前缀，替换 tag
+            let base = self.helm_image.trim();
+            let repo = match base.rsplit_once(':') {
+                Some((left, right)) if !right.contains('/') => left,
+                _ => base,
+            };
+            return format!("{repo}:{normalized}");
+        }
+        self.helm_image.clone()
+    }
 }
 
 impl Default for ExecutorConfig {
@@ -165,8 +226,14 @@ impl Default for ExecutorConfig {
             event_bus_capacity: default_event_bus_capacity(),
             deploy_timeout_secs: default_deploy_timeout(),
             image_pull_secret: String::new(),
+            helm_image: default_helm_image(),
+            helm_images: HashMap::new(),
         }
     }
+}
+
+fn default_helm_image() -> String {
+    "alpine/helm:3.17.3".to_string()
 }
 
 fn default_work_dir() -> String {
@@ -872,6 +939,41 @@ encryption_key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddee
         assert_eq!(
             base.diff_static_fields(&static_changed),
             vec!["server.port", "database.url"]
+        );
+    }
+
+    #[test]
+    fn test_resolve_helm_image_multi_version() {
+        let mut exec = ExecutorConfig::default();
+        exec.helm_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3".to_string();
+        exec.helm_images.insert(
+            "3.14".to_string(),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.14.4".to_string(),
+        );
+        exec.helm_images.insert(
+            "3.17".to_string(),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3".to_string(),
+        );
+
+        // 1. 显式 helm_image 优先
+        assert_eq!(
+            exec.resolve_helm_image(Some("custom/helm:3.15.0"), Some("3.14")),
+            "custom/helm:3.15.0"
+        );
+        // 2. 映射表精确命中
+        assert_eq!(
+            exec.resolve_helm_image(None, Some("3.14")),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.14.4"
+        );
+        // 3. 未在映射表时沿用默认仓库前缀并替换 tag
+        assert_eq!(
+            exec.resolve_helm_image(None, Some("3.16.4")),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.16.4"
+        );
+        // 4. 均未指定时回退默认 helm_image
+        assert_eq!(
+            exec.resolve_helm_image(None, None),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3"
         );
     }
 }

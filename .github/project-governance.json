@@ -10,7 +10,7 @@
     "ledger_path": null
   },
   "references": {
-    "scope": ["docs/current-plan.md", "docs/cce-nacos-pg17-plan.md"],
+    "scope": ["docs/current-plan.md", "docs/cce-nacos-pg17-plan.md", "docs/helm-native-plan.md"],
     "dependencies": [],
     "summaries": []
   },

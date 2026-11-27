@@ -340,6 +340,111 @@ pub enum StepDef {
         #[serde(default)]
         parallel_group: Option<String>,
     },
+    /// 原生 Helm 部署步骤（临时拉起指定版本 Helm 容器，支持跨命名空间、代码仓/平台模板/HTTP Repo/OCI）
+    HelmDeploy {
+        name: String,
+        #[serde(default)]
+        action: HelmAction,
+        release: String,
+        namespace: String,
+        /// 代码仓 Chart 路径、HTTP Repo chart 名、oci://... 或 platform://<name>
+        #[serde(default)]
+        chart: Option<String>,
+        /// SunMao 平台托管的 Helm Chart 模板名称
+        #[serde(default)]
+        chart_template: Option<String>,
+        /// 远程 HTTP Helm 仓库地址
+        #[serde(default)]
+        repo_url: Option<String>,
+        /// 远程或 OCI Chart 版本号
+        #[serde(default)]
+        version: Option<String>,
+        /// Helm CLI 版本（按 executor.helm_images 映射或替换镜像 tag）
+        #[serde(default)]
+        helm_version: Option<String>,
+        /// 直接指定 Helm 执行镜像
+        #[serde(default)]
+        helm_image: Option<String>,
+        /// values 文件列表（按序 -f 传入）
+        #[serde(default)]
+        values_files: Vec<String>,
+        /// 内联 YAML values 内容
+        #[serde(default)]
+        values_inline: Option<String>,
+        /// 普通键值覆盖（--set-string）
+        #[serde(default)]
+        set: HashMap<String, String>,
+        /// 敏感键值覆盖（支持 ${VAR} 或 cred:<凭证名>.<字段名>，挂载为临时 Secret 并日志脱敏）
+        #[serde(default)]
+        set_secrets: HashMap<String, String>,
+        /// 目标集群 kubeconfig 凭证名（支持跨命名空间/外部集群；留空走当前集群 ServiceAccount）
+        #[serde(default)]
+        kubeconfig_credential: Option<String>,
+        /// 私有 HTTP Repo / OCI Chart 仓库凭证名
+        #[serde(default)]
+        registry_credential: Option<String>,
+        /// 当前集群临时 Helm Pod 使用的 ServiceAccount（留空默认 sunmao-server）
+        #[serde(default)]
+        service_account: Option<String>,
+        /// 目标命名空间不存在时自动创建
+        #[serde(default)]
+        create_namespace: bool,
+        /// upgrade 失败自动回滚（默认 true）
+        #[serde(default = "default_true_bool")]
+        atomic: bool,
+        /// 等待资源就绪（默认 true）
+        #[serde(default = "default_true_bool")]
+        wait: bool,
+        /// 仅试跑不修改集群（--dry-run）
+        #[serde(default)]
+        dry_run: bool,
+        /// uninstall 时保留发布历史
+        #[serde(default)]
+        keep_history: bool,
+        /// rollback 目标 revision（None 或 0 回滚到上一版本）
+        #[serde(default)]
+        revision: Option<u32>,
+        /// 超时秒数（默认 300）
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// 附加 Helm 参数
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        resources: Option<ResourceDef>,
+        #[serde(default)]
+        when: Option<String>,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default)]
+        workspace: bool,
+        #[serde(default)]
+        parallel_group: Option<String>,
+    },
+}
+
+/// Helm 步骤动作类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelmAction {
+    /// helm upgrade --install（默认）
+    Upgrade,
+    /// helm rollback
+    Rollback,
+    /// helm uninstall
+    Uninstall,
+    /// helm template（仅渲染校验）
+    Template,
+}
+
+impl Default for HelmAction {
+    fn default() -> Self {
+        Self::Upgrade
+    }
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 /// 公共字段，供未来虚拟步骤复用
@@ -542,6 +647,7 @@ impl StepDef {
             Self::If { name, .. } => name,
             Self::While { name, .. } => name,
             Self::ContainerDeploy { name, .. } => name,
+            Self::HelmDeploy { name, .. } => name,
         }
     }
 
@@ -564,6 +670,7 @@ impl StepDef {
             Self::If { .. } => "if",
             Self::While { .. } => "while",
             Self::ContainerDeploy { .. } => "container_deploy",
+            Self::HelmDeploy { .. } => "helm_deploy",
         }
     }
 
@@ -586,6 +693,7 @@ impl StepDef {
             Self::If { common, .. } => common.parallel_group.as_deref(),
             Self::While { common, .. } => common.parallel_group.as_deref(),
             Self::ContainerDeploy { parallel_group, .. } => parallel_group.as_deref(),
+            Self::HelmDeploy { parallel_group, .. } => parallel_group.as_deref(),
         }
     }
 
@@ -608,6 +716,7 @@ impl StepDef {
             Self::If { common, .. } => common.when.as_deref(),
             Self::While { common, .. } => common.when.as_deref(),
             Self::ContainerDeploy { when, .. } => when.as_deref(),
+            Self::HelmDeploy { when, .. } => when.as_deref(),
         }
     }
 
@@ -630,6 +739,7 @@ impl StepDef {
             Self::If { common, .. } => common.continue_on_error,
             Self::While { common, .. } => common.continue_on_error,
             Self::ContainerDeploy { continue_on_error, .. } => *continue_on_error,
+            Self::HelmDeploy { continue_on_error, .. } => *continue_on_error,
         }
     }
 
@@ -652,6 +762,7 @@ impl StepDef {
             Self::If { common, .. } => common.workspace,
             Self::While { common, .. } => common.workspace,
             Self::ContainerDeploy { workspace, .. } => *workspace,
+            Self::HelmDeploy { workspace, .. } => *workspace,
         }
     }
 }
@@ -811,6 +922,55 @@ impl PipelineDef {
                         "for_each step '{}' must have at least one inner step",
                         step.name()
                     ));
+                }
+            }
+            // helm_deploy 静态校验
+            if let StepDef::HelmDeploy {
+                action,
+                release,
+                namespace,
+                chart,
+                chart_template,
+                values_files,
+                extra_args,
+                ..
+            } = step
+            {
+                if release.trim().is_empty() {
+                    return Err(format!("helm_deploy step '{}' missing 'release'", step.name()));
+                }
+                if namespace.trim().is_empty() {
+                    return Err(format!("helm_deploy step '{}' missing 'namespace'", step.name()));
+                }
+                let has_chart = chart.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                let has_tpl = chart_template.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                if has_chart && has_tpl {
+                    return Err(format!(
+                        "helm_deploy step '{}' cannot specify both 'chart' and 'chart_template'",
+                        step.name()
+                    ));
+                }
+                if matches!(action, HelmAction::Upgrade | HelmAction::Template) && !has_chart && !has_tpl {
+                    return Err(format!(
+                        "helm_deploy step '{}' requires either 'chart' or 'chart_template'",
+                        step.name()
+                    ));
+                }
+                for vf in values_files {
+                    if vf.contains("..") {
+                        return Err(format!(
+                            "helm_deploy step '{}' values_files path must not contain '..'",
+                            step.name()
+                        ));
+                    }
+                }
+                for arg in extra_args {
+                    if arg.contains('\n') || arg.contains('\r') || arg.contains(';') || arg.contains('`') || arg.contains("$(") {
+                        return Err(format!(
+                            "helm_deploy step '{}' contains disallowed characters in extra_args",
+                            step.name()
+                        ));
+                    }
                 }
             }
         }
@@ -1056,5 +1216,58 @@ steps:
                 ("fe", "for_each"),
             ]
         );
+    }
+
+    #[test]
+    fn test_helm_deploy_parse_and_validate() {
+        let yaml = r#"
+name: helm-release
+steps:
+  - type: helm_deploy
+    name: release-demo
+    release: demo-app
+    namespace: prod-ns
+    chart_template: web-service
+    helm_version: "3.14"
+    create_namespace: true
+    atomic: true
+    wait: true
+    set:
+      image.tag: "${BRANCH}-${BUILD_NUMBER}"
+    set_secrets:
+      db.password: "cred:pg-secret.password"
+    kubeconfig_credential: prod-cluster-kc
+  - type: helm_deploy
+    name: rollback-demo
+    action: rollback
+    release: demo-app
+    namespace: prod-ns
+    revision: 1
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(p.validate().is_ok());
+        assert_eq!(p.steps[0].step_type(), "helm_deploy");
+
+        let conflict = r#"
+name: bad-helm
+steps:
+  - type: helm_deploy
+    name: bad
+    release: demo
+    namespace: ns
+    chart: ./chart
+    chart_template: web-service
+"#;
+        assert!(PipelineDef::from_yaml(conflict).unwrap().validate().is_err());
+
+        let missing = r#"
+name: bad-helm-2
+steps:
+  - type: helm_deploy
+    name: bad
+    release: demo
+    namespace: ns
+"#;
+        assert!(PipelineDef::from_yaml(missing).unwrap().validate().is_err());
     }
 }

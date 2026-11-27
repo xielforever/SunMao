@@ -47,11 +47,11 @@
 
 | 对应验收 | 工作项 / Issue | PR／提交与验证环境 | 实际验证与结果 | 证据与待补项 |
 | --- | --- | --- | --- | --- |
-| F1 | FM1 | 待记录 | 待执行 | 待记录 |
-| F2 | FM2 | 待记录 | 待执行 | 待记录 |
-| F3 | FM3 | 待记录 | 待执行 | 待记录 |
-| F4 | FM3 | 待记录 | 待执行 | 待记录 |
-| F5 | FM4 | 待记录 | 待执行 | 待记录 |
-| F7 | FM5 | 待记录 | 待执行 | 待记录 |
-| F8 | FM6 | 待记录 | 待执行 | 待记录 |
-| F6 | FM7 | 待记录 | 待执行 | 待记录（DBHub 阶段 6.2 端到端发版待 DBHub 侧按提示词推送 `Dockerfile.kaniko` 后补验） |
+| F1 | FM1 / `#33` | `main@6d396e8` / `8321fa6`；本地构建 + CCE `sunmao-frontend:20261127-8321fa6`（Helm Rev 13） | `npm --prefix frontend run build` 退出码 `0`；CCE 在线产物 `/assets/index-DrtERn1i.js` 实查包含 `getFieldsValue(!0)`、`forceRender:!0`、`CPU Limit` | 已覆盖代码修复与现网产物验证；可按需在浏览器二次抽检 |
+| F2 | FM2 / `#34` | `main@6d396e8` / `8321fa6`；本地 `cargo test` + CCE `sunmao-server:20261127-8321fa6` | `local_chart_path_detection_handles_all_chart_sources` 通过；CCE 实测无 `workspace: true` 的 `chart: deploy/helm/sunmao` 输出 `[helm_deploy] Detected local chart path 'deploy/helm/sunmao', automatically mounting workspace` 且 `helm template`（v3.17.3）成功（Build `88788951-a2ab-4778-954f-3e8753dc49d6`） | 完整覆盖 |
+| F3 | FM3 / `#35` | `main@6d396e8` / `8321fa6`；CCE 集群内模拟 Gitee Push Webhook | 未带令牌 `POST /api/webhooks/gitee` 返回 `401`；携带 Nacos `X-Gitee-Token` 返回 `201`，自动写入 `params={"DEPLOY":"false"}`，日志打印 `deploy=false`（Build `88788951-a2ab-4778-954f-3e8753dc49d6`） | 完整覆盖（公网 Webhook 入口按 Q2 确认本期暂不做） |
+| F4 | FM3 / `#35` | `main@6d396e8` / `8321fa6`；本地 `cargo test` + CCE Build `88788951-a2ab-4778-954f-3e8753dc49d6` | `substitute_env_expands_nested_vars_and_stops_on_cycles` 通过；CCE 实测 `env.TAG="${COMMIT_SHA_SHORT}-${BUILD_NUMBER}"` 正确展开为 `CHECK_ENV tag=8321fa61-1 deploy=false` | 完整覆盖 |
+| F5 | FM4 / `#36` | `main@6d396e8` / `8321fa6`；本地 `cargo test` + CCE 节点 `10.240.126.194` | `resolve_pod_requests_splits_high_limits_and_respects_explicit_values` 与 `build_kaniko_pod_sets_split_requests_and_limits` 通过；CCE 在剩余 CPU Requests 仅 `1765m` 的节点上配置 `resources: {cpu: "4", memory: 8Gi}` 的步骤 Pod 立即调度成功不卡 `Pending` | 完整覆盖 |
+| F7 | FM5 / `#37` | `main@6d396e8` / `8321fa6`；本地 `cargo test` + CCE 双并发触发实测 | `test_per_pipeline_slot_exclusion_and_release` 通过；CCE 同流水线连续双触发（Build `43cf1fb0` 与 `2865c10a`）实测 `maxRunning=1`、`observedQueued=True`，先后 `success` | 完整覆盖 |
+| F8 | FM6 / `#38` | `main@6d396e8` / `8321fa6`；本地 `cargo test` + CCE 跨命名空间（`sunmao` → `dbhub`）实测 | `build_shell_pod_mounts_kubeconfig_secret_and_disables_sa_token` 与 `test_health_check_and_shell_kubeconfig_and_resource_requests` 通过；CCE 实测 `shell` 挂载 `dbhub-kubeconfig` 执行 `helm list -n dbhub` 成功，`health_check` 跨命名空间查 `dbhub/dbhub-dbhub-frontend` + `/healthz` 成功，纯 HTTP 模式查 `dbhub-dbhub-backend/api/ready` 成功 | 完整覆盖 |
+| F6 | FM7 / `#39` | `main@8321fa6`；CCE `sunmao` Rev 13（Pod `sunmao-5b5b886d8f-jhj4g` `2/2 Running`） | `cargo test --workspace`（90 passed / 0 failed）、`npm --prefix frontend run build`（0 errors）；镜像 `20261127-8321fa6` 推送 SWR 并完成 CCE 滚动升级；F1–F8 全项 CCE 实测通过；临时测试项目已清理，`sunmao` 命名空间临时 Pod/Secret 0 残留 | DBHub 阶段 6.2 端到端发版待 DBHub 仓库按提示词推送 `Dockerfile.kaniko` 后跟进 |

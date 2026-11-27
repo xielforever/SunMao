@@ -28,6 +28,21 @@ impl KubeClient {
         Self { client }
     }
 
+    /// 从 kubeconfig YAML 内容创建目标集群/命名空间客户端
+    pub async fn from_kubeconfig_yaml(kubeconfig_yaml: &str) -> anyhow::Result<Self> {
+        let kc = kube::config::Kubeconfig::from_yaml(kubeconfig_yaml)
+            .map_err(|e| anyhow::anyhow!("Invalid kubeconfig YAML: {e}"))?;
+        let config = kube::Config::from_custom_kubeconfig(
+            kc,
+            &kube::config::KubeConfigOptions::default(),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to build kube Config from kubeconfig: {e}"))?;
+        let client = Client::try_from(config)
+            .map_err(|e| anyhow::anyhow!("Failed to create kube Client from kubeconfig: {e}"))?;
+        Ok(Self { client })
+    }
+
     /// 获取内部 kube Client
     pub fn inner(&self) -> &Client {
         &self.client
@@ -340,6 +355,69 @@ pub enum PodPhase {
     Failed { reason: String, message: String },
 }
 
+/// 解析 CPU 数量为 millicores（例如 `"1500m"` -> `1500`，`"2"` -> `2000`，`"0.5"` -> `500`）
+fn parse_cpu_millicores(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(m) = s.strip_suffix('m') {
+        return m.trim().parse::<u64>().ok();
+    }
+    let cores = s.parse::<f64>().ok()?;
+    if cores <= 0.0 {
+        return None;
+    }
+    Some((cores * 1000.0).round() as u64)
+}
+
+/// 解析内存数量为 MiB（例如 `"4Gi"` -> `4096`，`"512Mi"` -> `512`，`"2G"` -> `2000`）
+fn parse_memory_mib(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (num_str, factor_mib): (&str, f64) = if let Some(n) = s.strip_suffix("Gi") {
+        (n, 1024.0)
+    } else if let Some(n) = s.strip_suffix("Mi") {
+        (n, 1.0)
+    } else if let Some(n) = s.strip_suffix("Ki") {
+        (n, 1.0 / 1024.0)
+    } else if let Some(n) = s.strip_suffix('G') {
+        (n, 1000.0)
+    } else if let Some(n) = s.strip_suffix('M') {
+        (n, 1.0)
+    } else {
+        return None;
+    };
+    let val = num_str.trim().parse::<f64>().ok()?;
+    if val <= 0.0 {
+        return None;
+    }
+    Some((val * factor_mib).round().max(1.0) as u64)
+}
+
+/// 根据 limits 和可选显式 requests 计算 Pod 的 `(requests_cpu, requests_memory)`。
+///
+/// 未显式指定 requests 时，按保守上限（CPU <= 500m、内存 <= 1024Mi）且绝不超过 limits 生成，
+/// 避免高配构建 Pod 因 Guaranteed QoS 在高分配率节点上长期 `Pending`。
+pub fn resolve_pod_requests(
+    limit_cpu: &str,
+    limit_memory: &str,
+    req_cpu: Option<&str>,
+    req_memory: Option<&str>,
+) -> (String, String) {
+    let cpu = match req_cpu.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => match parse_cpu_millicores(limit_cpu) {
+            Some(limit_m) => format!("{}m", limit_m.min(500).max(100)),
+            None => limit_cpu.to_string(),
+        },
+    };
+    let memory = match req_memory.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => explicit.to_string(),
+        None => match parse_memory_mib(limit_memory) {
+            Some(limit_mi) => format!("{}Mi", limit_mi.min(1024).max(128)),
+            None => limit_memory.to_string(),
+        },
+    };
+    (cpu, memory)
+}
+
 /// 构建 Kaniko Pod 定义（带 git clone initContainer 或共享工作区挂载）
 pub fn build_kaniko_pod(
     name: &str,
@@ -348,6 +426,8 @@ pub fn build_kaniko_pod(
     args: Vec<String>,
     cpu: &str,
     memory: &str,
+    requests_cpu: Option<&str>,
+    requests_memory: Option<&str>,
     image_pull_secret: Option<&str>,
     git_repo: Option<&str>,
     git_branch: Option<&str>,
@@ -356,9 +436,10 @@ pub fn build_kaniko_pod(
     workspace_host_path: Option<&str>,
     node_name: Option<&str>,
 ) -> Pod {
+    let (req_cpu, req_mem) = resolve_pod_requests(cpu, memory, requests_cpu, requests_memory);
     let mut resources_map = BTreeMap::new();
-    resources_map.insert("cpu".to_string(), Quantity(cpu.to_string()));
-    resources_map.insert("memory".to_string(), Quantity(memory.to_string()));
+    resources_map.insert("cpu".to_string(), Quantity(req_cpu));
+    resources_map.insert("memory".to_string(), Quantity(req_mem));
 
     let mut limits = BTreeMap::new();
     limits.insert("cpu".to_string(), Quantity(cpu.to_string()));
@@ -483,7 +564,8 @@ pub fn build_kaniko_pod(
 /// 构建 Shell 执行 Pod
 ///
 /// 在指定镜像中通过 `/bin/sh -c` 执行脚本；若指定 workspace_host_path，
-/// 则挂载该宿主目录到 /workspace 并作为工作目录，实现产物跨步骤流转。
+/// 则挂载该宿主目录到 /workspace 并作为工作目录，实现产物跨步骤流转；
+/// 若指定 kubeconfig_secret_name，则只读挂载到 `/var/run/sunmao-shell`（0400）并注入 `KUBECONFIG`。
 pub fn build_shell_pod(
     name: &str,
     namespace: &str,
@@ -491,28 +573,35 @@ pub fn build_shell_pod(
     script: &str,
     cpu: &str,
     memory: &str,
+    requests_cpu: Option<&str>,
+    requests_memory: Option<&str>,
     workspace_host_path: Option<&str>,
+    kubeconfig_secret_name: Option<&str>,
     image_pull_secret: Option<&str>,
     node_name: Option<&str>,
 ) -> Pod {
+    use k8s_openapi::api::core::v1::{EnvVar, SecretVolumeSource, Volume, VolumeMount};
+
+    let (req_cpu, req_mem) = resolve_pod_requests(cpu, memory, requests_cpu, requests_memory);
     let mut requests = BTreeMap::new();
-    requests.insert("cpu".to_string(), Quantity(cpu.to_string()));
-    requests.insert("memory".to_string(), Quantity(memory.to_string()));
+    requests.insert("cpu".to_string(), Quantity(req_cpu));
+    requests.insert("memory".to_string(), Quantity(req_mem));
     let mut limits = BTreeMap::new();
     limits.insert("cpu".to_string(), Quantity(cpu.to_string()));
     limits.insert("memory".to_string(), Quantity(memory.to_string()));
 
     let mut volume_mounts = vec![];
     let mut volumes = vec![];
+    let mut env_vars = vec![];
     let mut working_dir = None;
 
     if let Some(host_path) = workspace_host_path {
-        volume_mounts.push(k8s_openapi::api::core::v1::VolumeMount {
+        volume_mounts.push(VolumeMount {
             name: "workspace".to_string(),
             mount_path: "/workspace".to_string(),
             ..Default::default()
         });
-        volumes.push(k8s_openapi::api::core::v1::Volume {
+        volumes.push(Volume {
             name: "workspace".to_string(),
             host_path: Some(k8s_openapi::api::core::v1::HostPathVolumeSource {
                 path: host_path.to_string(),
@@ -523,12 +612,36 @@ pub fn build_shell_pod(
         working_dir = Some("/workspace".to_string());
     }
 
+    if let Some(sec_name) = kubeconfig_secret_name {
+        volume_mounts.push(VolumeMount {
+            name: "shell-kubeconfig".to_string(),
+            mount_path: "/var/run/sunmao-shell".to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+        volumes.push(Volume {
+            name: "shell-kubeconfig".to_string(),
+            secret: Some(SecretVolumeSource {
+                secret_name: Some(sec_name.to_string()),
+                default_mode: Some(0o400),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        env_vars.push(EnvVar {
+            name: "KUBECONFIG".to_string(),
+            value: Some("/var/run/sunmao-shell/kubeconfig".to_string()),
+            ..Default::default()
+        });
+    }
+
     let container = Container {
         name: "shell".to_string(),
         image: Some(image.to_string()),
         command: Some(vec!["/bin/sh".to_string(), "-c".to_string()]),
         args: Some(vec![script.to_string()]),
         working_dir,
+        env: if env_vars.is_empty() { None } else { Some(env_vars) },
         resources: Some(ResourceRequirements {
             limits: Some(limits),
             requests: Some(requests),
@@ -550,6 +663,7 @@ pub fn build_shell_pod(
         },
         spec: Some(PodSpec {
             node_name: node_name.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+            automount_service_account_token: Some(kubeconfig_secret_name.is_none()),
             restart_policy: Some("Never".to_string()),
             containers: vec![container],
             volumes: if volumes.is_empty() { None } else { Some(volumes) },
@@ -716,5 +830,80 @@ pub fn build_helm_pod(
             ..Default::default()
         }),
         ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pod_requests_splits_high_limits_and_respects_explicit_values() {
+        assert_eq!(
+            resolve_pod_requests("4", "8Gi", None, None),
+            ("500m".to_string(), "1024Mi".to_string())
+        );
+        assert_eq!(
+            resolve_pod_requests("1500m", "4Gi", None, None),
+            ("500m".to_string(), "1024Mi".to_string())
+        );
+        assert_eq!(
+            resolve_pod_requests("250m", "512Mi", None, None),
+            ("250m".to_string(), "512Mi".to_string())
+        );
+        assert_eq!(
+            resolve_pod_requests("4", "8Gi", Some("1"), Some("2Gi")),
+            ("1".to_string(), "2Gi".to_string())
+        );
+    }
+
+    #[test]
+    fn build_kaniko_pod_sets_split_requests_and_limits() {
+        let pod = build_kaniko_pod(
+            "kaniko-test",
+            "sunmao",
+            "kaniko:v1",
+            vec![],
+            "4",
+            "8Gi",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        let res = pod.spec.unwrap().containers[0].resources.clone().unwrap();
+        assert_eq!(res.requests.as_ref().unwrap()["cpu"].0, "500m");
+        assert_eq!(res.requests.as_ref().unwrap()["memory"].0, "1024Mi");
+        assert_eq!(res.limits.as_ref().unwrap()["cpu"].0, "4");
+        assert_eq!(res.limits.as_ref().unwrap()["memory"].0, "8Gi");
+    }
+
+    #[test]
+    fn build_shell_pod_mounts_kubeconfig_secret_and_disables_sa_token() {
+        let pod = build_shell_pod(
+            "shell-test",
+            "sunmao",
+            "alpine:3.19",
+            "kubectl get pods",
+            "1",
+            "2Gi",
+            None,
+            None,
+            None,
+            Some("shell-sec-1234"),
+            None,
+            None,
+        );
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.automount_service_account_token, Some(false));
+        let env = spec.containers[0].env.as_ref().unwrap();
+        assert!(env.iter().any(|e| e.name == "KUBECONFIG" && e.value.as_deref() == Some("/var/run/sunmao-shell/kubeconfig")));
+        let mounts = spec.containers[0].volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|m| m.mount_path == "/var/run/sunmao-shell" && m.read_only == Some(true)));
     }
 }

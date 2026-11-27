@@ -137,9 +137,9 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             name = format!("{}-{}", name, suffix);
             StepDef::Deploy { name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group }
         }
-        StepDef::HealthCheck { mut name, namespace, deployment, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::HealthCheck { mut name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::HealthCheck { name, namespace, deployment, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::HealthCheck { name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group }
         }
         StepDef::Notification { mut name, url, payload, when, continue_on_error, workspace, parallel_group } => {
             name = format!("{}-{}", name, suffix);
@@ -153,9 +153,9 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             name = format!("{}-{}", name, suffix);
             StepDef::Wait { name, duration_secs, when, continue_on_error, workspace, parallel_group }
         }
-        StepDef::Shell { mut name, script, image, resources, timeout_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Shell { mut name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Shell { name, script, image, resources, timeout_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::Shell { name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group }
         }
         StepDef::ManualApproval { mut name, prompt, approvers, when, continue_on_error, workspace, parallel_group } => {
             name = format!("{}-{}", name, suffix);

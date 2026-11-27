@@ -58,6 +58,8 @@ export interface StepCommon {
 export interface ResourceDef {
   cpu: string;
   memory: string;
+  requests_cpu?: string;
+  requests_memory?: string;
 }
 
 export interface RollingStrategy {
@@ -95,11 +97,11 @@ export type StepDef =
   | ({ type: 'git_clone'; name: string; url: string; branch?: string; credential?: string } & StepCommon)
   | ({ type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
-  | ({ type: 'health_check'; name: string; namespace: string; deployment: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
+  | ({ type: 'health_check'; name: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
   | ({ type: 'notification'; name: string; url: string; payload?: string } & StepCommon)
   | ({ type: 'http_request'; name: string; url: string; method?: string; headers?: Record<string, string>; body?: string; expect_status?: number } & StepCommon)
   | ({ type: 'wait'; name: string; duration_secs: number } & StepCommon)
-  | ({ type: 'shell'; name: string; script: string; image?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({ type: 'shell'; name: string; script: string; image?: string; kubeconfig_credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'manual_approval'; name: string; prompt?: string; approvers?: string[] } & StepCommon)
   | ({ type: 'ssh_deploy'; name: string; credential: string; user: string; hosts: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon)
     // DSL: 模板渲染（取代 sed -i 变量替换）

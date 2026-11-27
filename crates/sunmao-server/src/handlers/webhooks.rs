@@ -126,27 +126,7 @@ pub async fn gitee_push(
     let commit_msg = payload.head_commit.as_ref().and_then(|c| c.message.clone());
 
     for (pipeline_id,) in &pipelines {
-        let build = sqlx::query_as::<_, (uuid::Uuid, i32)>(
-            r#"INSERT INTO builds (pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by)
-               VALUES (
-                   $1,
-                   (SELECT COALESCE(MAX(number), 0) + 1 FROM builds WHERE pipeline_id = $1),
-                   'pending',
-                   $2,
-                   $3,
-                   $4,
-                   'webhook'
-               )
-               RETURNING id, number"#
-        )
-        .bind(pipeline_id)
-        .bind(&branch)
-        .bind(&commit_sha)
-        .bind(&commit_msg)
-        .fetch_one(&state.db)
-        .await?;
-
-        // 创建构建步骤
+        // 先读取流水线定义，回填 params 默认值并完整展开步骤
         let definition: (serde_json::Value,) = sqlx::query_as(
             "SELECT definition FROM pipelines WHERE id = $1"
         )
@@ -154,7 +134,38 @@ pub async fn gitee_push(
         .fetch_one(&state.db)
         .await?;
 
-        if let Some(steps) = definition.0.get("steps").and_then(|s| s.as_array()) {
+        let parsed_def = sunmao_shared::pipeline::PipelineDef::from_json(&definition.0).ok();
+        let params_json = parsed_def
+            .as_ref()
+            .map(|def| serde_json::to_value(crate::handlers::builds::default_build_params(def)).unwrap_or_else(|_| serde_json::json!({})))
+            .unwrap_or_else(|| serde_json::json!({}));
+
+        let build = sqlx::query_as::<_, (uuid::Uuid, i32)>(
+            r#"INSERT INTO builds (pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, params)
+               VALUES (
+                   $1,
+                   (SELECT COALESCE(MAX(number), 0) + 1 FROM builds WHERE pipeline_id = $1),
+                   'pending',
+                   $2,
+                   $3,
+                   $4,
+                   'webhook',
+                   $5
+               )
+               RETURNING id, number"#
+        )
+        .bind(pipeline_id)
+        .bind(&branch)
+        .bind(&commit_sha)
+        .bind(&commit_msg)
+        .bind(&params_json)
+        .fetch_one(&state.db)
+        .await?;
+
+        // 创建构建步骤（复用 trigger/retry 同一扁平化逻辑，兼容 if/while/for_each）
+        if let Some(ref def) = parsed_def {
+            crate::handlers::builds::insert_initial_build_steps(&state.db, build.0, def).await?;
+        } else if let Some(steps) = definition.0.get("steps").and_then(|s| s.as_array()) {
             for (i, step) in steps.iter().enumerate() {
                 let step_name = step.get("name").and_then(|n| n.as_str()).unwrap_or("unnamed");
                 let step_type = step.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");

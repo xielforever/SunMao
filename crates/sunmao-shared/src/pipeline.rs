@@ -131,11 +131,15 @@ pub enum StepDef {
         #[serde(default)]
         parallel_group: Option<String>,
     },
-    /// 健康检查
+    /// 健康检查（支持跨命名空间 kubeconfig 查 Deployment，或省略 deployment 纯 HTTP 轮询）
     HealthCheck {
         name: String,
-        namespace: String,
-        deployment: String,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        deployment: Option<String>,
+        #[serde(default)]
+        kubeconfig_credential: Option<String>,
         #[serde(default)]
         http_url: Option<String>,
         #[serde(default)]
@@ -200,12 +204,14 @@ pub enum StepDef {
         #[serde(default)]
         parallel_group: Option<String>,
     },
-    /// Shell 脚本（在 K8s Pod 内执行）
+    /// Shell 脚本（在 K8s Pod 内执行，可选挂载 kubeconfig 凭证）
     Shell {
         name: String,
         script: String,
         #[serde(default)]
         image: Option<String>,
+        #[serde(default)]
+        kubeconfig_credential: Option<String>,
         #[serde(default)]
         resources: Option<ResourceDef>,
         #[serde(default)]
@@ -477,13 +483,17 @@ where
     }
 }
 
-/// 资源限制
+/// 资源限制与请求
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ResourceDef {
     #[serde(default = "default_cpu")]
     pub cpu: String,
     #[serde(default = "default_memory")]
     pub memory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_cpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests_memory: Option<String>,
 }
 
 fn default_cpu() -> String {
@@ -924,6 +934,30 @@ impl PipelineDef {
                     ));
                 }
             }
+            // health_check 静态校验：deployment+namespace 或 http_url 至少配置其一
+            if let StepDef::HealthCheck {
+                namespace,
+                deployment,
+                http_url,
+                ..
+            } = step
+            {
+                let has_deploy = deployment.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                let has_ns = namespace.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                let has_http = http_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                if has_deploy && !has_ns {
+                    return Err(format!(
+                        "health_check step '{}' specifies 'deployment' but missing 'namespace'",
+                        step.name()
+                    ));
+                }
+                if !has_deploy && !has_http {
+                    return Err(format!(
+                        "health_check step '{}' requires either 'deployment' (with 'namespace') or 'http_url'",
+                        step.name()
+                    ));
+                }
+            }
             // helm_deploy 静态校验
             if let StepDef::HelmDeploy {
                 action,
@@ -1269,5 +1303,58 @@ steps:
     namespace: ns
 "#;
         assert!(PipelineDef::from_yaml(missing).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn test_health_check_and_shell_kubeconfig_and_resource_requests() {
+        let yaml = r#"
+name: cross-ns-verify
+steps:
+  - type: kaniko_build
+    name: build
+    dockerfile: Dockerfile
+    context: .
+    destination: reg/org/app:1
+    credential: swr-auth
+    resources:
+      cpu: "4"
+      memory: 8Gi
+      requests_cpu: 500m
+      requests_memory: 1Gi
+  - type: shell
+    name: check-migrations
+    script: "kubectl get pods -n dbhub"
+    kubeconfig_credential: dbhub-kubeconfig
+  - type: health_check
+    name: check-deploy
+    namespace: dbhub
+    deployment: dbhub-dbhub-frontend
+    kubeconfig_credential: dbhub-kubeconfig
+    http_url: http://dbhub-dbhub-frontend.dbhub.svc.cluster.local/healthz
+  - type: health_check
+    name: check-http-only
+    http_url: http://dbhub-dbhub-backend.dbhub.svc.cluster.local:8080/api/ready
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(p.validate().is_ok());
+
+        // health_check 同时缺 deployment 与 http_url 应报错
+        let bad_hc = r#"
+name: bad-hc
+steps:
+  - type: health_check
+    name: empty-hc
+"#;
+        assert!(PipelineDef::from_yaml(bad_hc).unwrap().validate().is_err());
+
+        // health_check 有 deployment 无 namespace 应报错
+        let bad_hc2 = r#"
+name: bad-hc-2
+steps:
+  - type: health_check
+    name: missing-ns
+    deployment: my-app
+"#;
+        assert!(PipelineDef::from_yaml(bad_hc2).unwrap().validate().is_err());
     }
 }

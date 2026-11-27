@@ -33,6 +33,10 @@ pub struct KanikoBuildParams {
     pub cpu: String,
     /// 内存限制
     pub memory: String,
+    /// 可选显式 CPU 请求
+    pub requests_cpu: Option<String>,
+    /// 可选显式内存请求
+    pub requests_memory: Option<String>,
     /// 超时秒数
     pub timeout_secs: u64,
     /// Git 分支
@@ -126,6 +130,8 @@ pub async fn execute(
         args,
         &params.cpu,
         &params.memory,
+        params.requests_cpu.as_deref(),
+        params.requests_memory.as_deref(),
         params.swr_secret_name.as_deref(),
         params.git_repo.as_deref(),
         Some(&params.branch),

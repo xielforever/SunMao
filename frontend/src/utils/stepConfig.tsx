@@ -114,14 +114,15 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     type: 'health_check',
     title: '健康检查',
     stage: '基础',
-    summary: '轮询 Deployment 就绪或 HTTP 端点直至健康或超时。',
+    summary: '轮询 Deployment 就绪（支持跨命名空间 kubeconfig）或纯 HTTP 端点轮询直至健康或超时。',
     icon: <HeartOutlined />,
     color: STEP_COLORS.teal,
-    default: { name: 'verify', namespace: '', deployment: '' },
+    default: { name: 'verify', namespace: '', deployment: '', http_url: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'verify' },
-      { name: 'namespace', label: '命名空间', control: 'input', required: true, placeholder: 'sunmao-system' },
-      { name: 'deployment', label: 'Deployment 名称', control: 'input', required: true, placeholder: 'my-app' },
+      { name: 'namespace', label: '命名空间（可选）', control: 'input', placeholder: '仅检查 Deployment 时必填，如 dbhub' },
+      { name: 'deployment', label: 'Deployment 名称（可选）', control: 'input', placeholder: '留空则仅执行 HTTP 轮询探活' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '跨集群/跨命名空间检查 Deployment 时填写' },
       { name: 'http_url', label: 'HTTP 检查地址', control: 'input', placeholder: 'http://service:8080/healthz' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '120' },
       { name: 'poll_interval_secs', label: '轮询间隔秒数', control: 'number', placeholder: '5' },
@@ -175,7 +176,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     type: 'shell',
     title: 'Shell 脚本',
     stage: '阶段二',
-    summary: '隔离 Pod 内执行 shell 脚本。',
+    summary: '隔离 Pod 内执行 shell 脚本，可选挂载 kubeconfig 凭证执行跨命名空间 kubectl。',
     icon: <CodeOutlined />,
     color: STEP_COLORS.gray,
     default: { name: 'shell', script: '' },
@@ -183,6 +184,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
       { name: 'script', label: '脚本内容', control: 'textarea', required: true, placeholder: '#!/bin/sh\necho hello' },
       { name: 'image', label: '执行镜像', control: 'input', placeholder: 'alpine:3.19', defaultValue: 'alpine:3.19' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '可选，只读挂载并注入 KUBECONFIG 环境变量' },
       { name: 'resources', label: '资源限制', control: 'resourceDef' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
     ],
@@ -437,7 +439,7 @@ export function getStepSummary(step: StepDef): string {
     case 'deploy':
       return `${step.namespace}/${step.deployment}`;
     case 'health_check':
-      return step.http_url || step.deployment;
+      return step.http_url || step.deployment || '?';
     case 'notification':
       try { return new URL(step.url).host; } catch { return step.url; }
     case 'http_request':

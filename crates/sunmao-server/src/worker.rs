@@ -5,9 +5,9 @@
 
 use crate::app_state::SharedConfig;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use sunmao_engine::clients::kubernetes::KubeClient;
 use sunmao_engine::event::EventBus;
 use sunmao_engine::runner::PipelineRunner;
@@ -52,13 +52,45 @@ fn try_acquire_slot(in_flight: &Arc<AtomicUsize>, max_concurrent: usize) -> Opti
     None
 }
 
+/// 单流水线互斥守卫（离开作用域自动释放 pipeline_id 占位，防止同一流水线并发发布撞锁）
+#[derive(Debug)]
+struct PipelineSlotGuard {
+    pipeline_id: Uuid,
+    running_pipelines: Arc<Mutex<HashSet<Uuid>>>,
+}
+
+impl Drop for PipelineSlotGuard {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.running_pipelines.lock() {
+            set.remove(&self.pipeline_id);
+        }
+    }
+}
+
+fn try_acquire_pipeline_slot(
+    running_pipelines: &Arc<Mutex<HashSet<Uuid>>>,
+    pipeline_id: Uuid,
+) -> Option<PipelineSlotGuard> {
+    let mut set = running_pipelines.lock().ok()?;
+    if set.insert(pipeline_id) {
+        Some(PipelineSlotGuard {
+            pipeline_id,
+            running_pipelines: running_pipelines.clone(),
+        })
+    } else {
+        None
+    }
+}
+
 /// 构建 Worker
 ///
-/// 后台轮询 pending builds，按最新配置中的 `executor.max_concurrent` 动态控制并发。
+/// 后台轮询 pending builds，按最新配置中的 `executor.max_concurrent` 动态控制全局并发，
+/// 同时按 `pipeline_id` 执行单流水线互斥排队（避免同一 Release 并发升级冲突）。
 pub struct BuildWorker {
     db: PgPool,
     event_bus: EventBus,
     in_flight: Arc<AtomicUsize>,
+    running_pipelines: Arc<Mutex<HashSet<Uuid>>>,
     poll_interval: Duration,
     config: SharedConfig,
     kube: Option<KubeClient>,
@@ -77,6 +109,7 @@ impl BuildWorker {
             db,
             event_bus,
             in_flight: Arc::new(AtomicUsize::new(0)),
+            running_pipelines: Arc::new(Mutex::new(HashSet::new())),
             poll_interval: Duration::from_secs(2),
             config,
             kube: None,
@@ -138,36 +171,57 @@ impl BuildWorker {
 
     /// 轮询 pending builds 并分发执行
     async fn poll_and_dispatch(&self) -> anyhow::Result<()> {
-        // 查询 pending builds（按创建时间排序，FIFO）
-        let pending_builds = sqlx::query_as::<_, Build>(
-            "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at, params, resume_state, paused_step_order \
-             FROM builds WHERE status = 'pending' ORDER BY created_at ASC LIMIT 5"
+        // 每条当前无 running 构建的流水线最多取最早的 1 条 pending，既保证单流水线互斥，又避免某条流水线积压饿死其他流水线
+        let mut pending_builds = sqlx::query_as::<_, Build>(
+            "SELECT DISTINCT ON (b.pipeline_id) \
+                b.id, b.pipeline_id, b.number, b.status, b.branch, b.commit_sha, b.commit_msg, \
+                b.triggered_by, b.started_at, b.finished_at, b.created_at, b.params, b.resume_state, b.paused_step_order \
+             FROM builds b \
+             WHERE b.status = 'pending' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM builds r \
+                   WHERE r.pipeline_id = b.pipeline_id AND r.status = 'running' \
+               ) \
+             ORDER BY b.pipeline_id, b.created_at ASC"
         )
         .fetch_all(&self.db)
         .await?;
+        // 跨流水线按创建时间 FIFO 排序
+        pending_builds.sort_by_key(|b| b.created_at);
 
         for build in pending_builds {
             let executor_config = self.current_executor_config();
-            // 按当前热更新后的 max_concurrent 动态申请并发名额
+            // 先申请单流水线互斥锁（同 pipeline 已有在跑则跳过，继续检查其他流水线）
+            let pipeline_guard = match try_acquire_pipeline_slot(&self.running_pipelines, build.pipeline_id) {
+                Some(guard) => guard,
+                None => continue,
+            };
+
+            // 按当前热更新后的 max_concurrent 动态申请全局并发名额
             let permit = match try_acquire_slot(&self.in_flight, executor_config.max_concurrent) {
                 Some(permit) => permit,
                 None => {
-                    // 并发已满，跳过本轮
+                    drop(pipeline_guard);
+                    // 全局并发已满，跳过本轮
                     break;
                 }
             };
 
-            // 标记为 running（乐观锁：只有从 pending 转为 running 才执行）
+            // 标记为 running（数据库级双保险：pending 且同一 pipeline 无其他 running）
             let updated = sqlx::query(
-                "UPDATE builds SET status = 'running', started_at = now() WHERE id = $1 AND status = 'pending'"
+                "UPDATE builds SET status = 'running', started_at = now() \
+                 WHERE id = $1 AND status = 'pending' \
+                   AND NOT EXISTS (SELECT 1 FROM builds WHERE pipeline_id = $2 AND status = 'running')"
             )
             .bind(build.id)
+            .bind(build.pipeline_id)
             .execute(&self.db)
             .await?;
 
             if updated.rows_affected() == 0 {
-                // 已被其他 worker 抢占
+                // 已被其他 worker 抢占或同流水线刚启动
                 drop(permit);
+                drop(pipeline_guard);
                 continue;
             }
 
@@ -180,6 +234,7 @@ impl BuildWorker {
                     error!(build_id = %build.id, "Failed to load pipeline definition: {}", e);
                     self.mark_build_failed(build.id, &format!("Failed to load pipeline: {}", e)).await;
                     drop(permit);
+                    drop(pipeline_guard);
                     continue;
                 }
             };
@@ -218,7 +273,8 @@ impl BuildWorker {
                 // 检查连续失败告警
                 check_consecutive_failures(&db, build_id).await;
 
-                drop(permit); // 释放并发名额
+                drop(permit); // 释放全局并发名额
+                drop(pipeline_guard); // 释放单流水线互斥锁
             });
         }
 
@@ -336,5 +392,23 @@ mod tests {
         drop(g1);
         assert_eq!(in_flight.load(Ordering::Acquire), 0);
         let _g4 = try_acquire_slot(&in_flight, 1).unwrap();
+    }
+
+    #[test]
+    fn test_per_pipeline_slot_exclusion_and_release() {
+        let running = Arc::new(Mutex::new(HashSet::new()));
+        let p1 = Uuid::new_v4();
+        let p2 = Uuid::new_v4();
+
+        // 同一 pipeline 同时只允许 1 个槽位，不同 pipeline 互不阻塞
+        let g1 = try_acquire_pipeline_slot(&running, p1).unwrap();
+        assert!(try_acquire_pipeline_slot(&running, p1).is_none());
+        let g2 = try_acquire_pipeline_slot(&running, p2).unwrap();
+        assert!(try_acquire_pipeline_slot(&running, p2).is_none());
+
+        // 释放 p1 后可重新获取
+        drop(g1);
+        let _g1_next = try_acquire_pipeline_slot(&running, p1).unwrap();
+        drop(g2);
     }
 }

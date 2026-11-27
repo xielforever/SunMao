@@ -176,8 +176,8 @@ pub async fn trigger(
     Ok((StatusCode::CREATED, Json(BuildResponse::from_build_and_steps(build, steps))))
 }
 
-/// 将 PipelineDef 扁平化后的步骤写入 build_steps（trigger 与 retry 共用）
-async fn insert_initial_build_steps(
+/// 将 PipelineDef 扁平化后的步骤写入 build_steps（trigger、retry 与 webhook 共用）
+pub(crate) async fn insert_initial_build_steps(
     db: &sqlx::PgPool,
     build_id: Uuid,
     pipeline_def: &sunmao_shared::pipeline::PipelineDef,
@@ -195,6 +195,19 @@ async fn insert_initial_build_steps(
         .await?;
     }
     Ok(())
+}
+
+/// 提取 PipelineDef 中所有声明了 default 的参数默认值（供 Webhook 自动触发回填）
+pub(crate) fn default_build_params(
+    def: &sunmao_shared::pipeline::PipelineDef,
+) -> HashMap<String, String> {
+    let mut resolved = HashMap::new();
+    for p in &def.params {
+        if let Some(d) = &p.default {
+            resolved.insert(p.name.clone(), d.clone());
+        }
+    }
+    resolved
 }
 
 /// 根据 ParamDef 校验与合并触发参数（必填缺失/枚举越界/未声明参数拒绝）

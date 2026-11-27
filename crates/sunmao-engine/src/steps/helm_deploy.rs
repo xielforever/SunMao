@@ -101,6 +101,30 @@ fn insert_nested_json(
     }
 }
 
+/// 从 kubeconfig YAML 文本中提取需要脱敏的敏感字段值（token/password/client-key-data 等）
+pub fn collect_kubeconfig_secrets(kc: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for line in kc.lines() {
+        let trimmed = line.trim();
+        for prefix in [
+            "token:",
+            "password:",
+            "client-key-data:",
+            "client-certificate-data:",
+        ] {
+            if let Some(rest) = trimmed.strip_prefix(prefix) {
+                let secret = rest.trim().trim_matches('"').trim_matches('\'');
+                if secret.len() >= 6 {
+                    targets.push(secret.to_string());
+                }
+            }
+        }
+    }
+    targets.sort_by(|a, b| b.len().cmp(&a.len()));
+    targets.dedup();
+    targets
+}
+
 /// 收集需要从日志中脱敏的敏感字符串（按长度降序，避免短串破坏长串替换）
 pub fn collect_redaction_targets(params: &HelmDeployParams) -> Vec<String> {
     let mut targets = Vec::new();
@@ -115,22 +139,7 @@ pub fn collect_redaction_targets(params: &HelmDeployParams) -> Vec<String> {
         }
     }
     if let Some(kc) = &params.kubeconfig {
-        for line in kc.lines() {
-            let trimmed = line.trim();
-            for prefix in [
-                "token:",
-                "password:",
-                "client-key-data:",
-                "client-certificate-data:",
-            ] {
-                if let Some(rest) = trimmed.strip_prefix(prefix) {
-                    let secret = rest.trim().trim_matches('"').trim_matches('\'');
-                    if secret.len() >= 6 {
-                        targets.push(secret.to_string());
-                    }
-                }
-            }
-        }
+        targets.extend(collect_kubeconfig_secrets(kc));
     }
     targets.sort_by(|a, b| b.len().cmp(&a.len()));
     targets.dedup();

@@ -323,8 +323,25 @@ fn redact_userinfo_text(text: &str) -> String {
     out
 }
 
-/// 替换 `${VAR}`。未定义的变量保留原样。
+/// 替换 `${VAR}`。支持最多 3 轮嵌套展开（如 `TAG="${COMMIT_SHA_SHORT}-${BUILD_NUMBER}"`），
+/// 未定义的变量保留原样，循环引用安全终止。
 pub fn substitute_env(input: &str, env: &HashMap<String, String>) -> String {
+    const MAX_PASSES: usize = 3;
+    let mut current = input.to_string();
+    for _ in 0..MAX_PASSES {
+        if !current.contains("${") {
+            break;
+        }
+        let next = substitute_env_once(&current, env);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn substitute_env_once(input: &str, env: &HashMap<String, String>) -> String {
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
@@ -523,6 +540,24 @@ mod tests {
             "go sample registry.example/go:1"
         );
         assert_eq!(substitute_env("keep ${MISSING}", &values), "keep ${MISSING}");
+    }
+
+    #[test]
+    fn substitute_env_expands_nested_vars_and_stops_on_cycles() {
+        let values = env(&[
+            ("REGISTRY", "swr.cn-east-2.myhuaweicloud.com/dx_x2era"),
+            ("TAG", "${COMMIT_SHA_SHORT}-${BUILD_NUMBER}"),
+            ("COMMIT_SHA_SHORT", "abc12345"),
+            ("BUILD_NUMBER", "42"),
+        ]);
+        assert_eq!(
+            substitute_env("${REGISTRY}/dbhub:${TAG}", &values),
+            "swr.cn-east-2.myhuaweicloud.com/dx_x2era/dbhub:abc12345-42"
+        );
+
+        let cyclic = env(&[("A", "${B}"), ("B", "${A}")]);
+        let res = substitute_env("v=${A}", &cyclic);
+        assert!(res == "v=${A}" || res == "v=${B}");
     }
 
     #[test]

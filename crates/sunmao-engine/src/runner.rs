@@ -133,6 +133,13 @@ impl PipelineRunner {
         // 全局环境变量（跨步骤持久）
         let mut env = pipeline_def.env.clone().unwrap_or_default();
 
+        // 兜底注入流水线声明的 params 默认值（先于 builds.params，确保 Webhook 等路径也有默认值）
+        for param in &pipeline_def.params {
+            if let Some(default_val) = &param.default {
+                env.insert(param.name.clone(), default_val.clone());
+            }
+        }
+
         // 注入用户参数（先于内置变量，防止覆盖保留字）
         if let Ok((params_json,)) = sqlx::query_as::<_, (serde_json::Value,)>(
             "SELECT params FROM builds WHERE id = $1"
@@ -683,6 +690,8 @@ impl PipelineRunner {
                     namespace: self.executor_config.build_namespace.clone(),
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "2".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "4Gi".to_string()),
+                    requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
+                    requests_memory: resources.as_ref().and_then(|r| r.requests_memory.clone()),
                     timeout_secs: timeout_secs.unwrap_or(600),
                     branch: branch.to_string(),
                     swr_secret_name: swr_secret,
@@ -833,24 +842,61 @@ impl PipelineRunner {
                 steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, self.executor_config.deploy_timeout_secs, log).await?;
                 Ok(None)
             }
-            StepDef::HealthCheck { name: _, namespace, deployment, http_url, timeout_secs, poll_interval_secs, .. } => {
-                let kube = self.kube.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Kubernetes client not available for health check")
-                })?;
+            StepDef::HealthCheck {
+                name: _,
+                namespace,
+                deployment,
+                kubeconfig_credential,
+                http_url,
+                timeout_secs,
+                poll_interval_secs,
+                ..
+            } => {
+                let namespace = namespace
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let deployment = deployment
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let http_url = http_url
+                    .as_deref()
+                    .map(|u| substitute_env(u, env))
+                    .filter(|s| !s.trim().is_empty());
 
-                let namespace = substitute_env(namespace, env);
-                let deployment = substitute_env(deployment, env);
-                let http_url = http_url.as_ref().map(|u| substitute_env(u, env));
+                // 仅在需要检查 Deployment 时解析 kube 客户端（优先 kubeconfig_credential，支持跨命名空间/跨集群）
+                let custom_kube = if deployment.is_some() {
+                    match kubeconfig_credential
+                        .as_deref()
+                        .map(|s| substitute_env(s, env))
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        Some(cred_name) => {
+                            let kc_yaml = self.load_kubeconfig_credential(&cred_name).await?;
+                            log.append(&format!(
+                                "[health_check] Using kubeconfig credential '{}'\n",
+                                cred_name
+                            ));
+                            Some(KubeClient::from_kubeconfig_yaml(&kc_yaml).await?)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let target_kube = custom_kube.as_ref().or(self.kube.as_ref());
 
                 steps::health_check::execute(
-                    kube,
-                    &namespace,
-                    &deployment,
+                    target_kube,
+                    namespace.as_deref(),
+                    deployment.as_deref(),
                     http_url.as_deref(),
                     timeout_secs.unwrap_or(120),
                     poll_interval_secs.unwrap_or(5),
                     log,
-                ).await?;
+                )
+                .await?;
                 Ok(None)
             }
             StepDef::Notification { name: _, url, payload, .. } => {
@@ -879,9 +925,17 @@ impl PipelineRunner {
                 steps::wait::execute(*duration_secs, cancel_rx, log).await?;
                 Ok(None)
             }
-            StepDef::Shell { name: _, script, image, resources, timeout_secs, workspace, .. } => {
+            StepDef::Shell { name: _, script, image, kubeconfig_credential, resources, timeout_secs, workspace, .. } => {
                 let script = substitute_env(script, env);
                 let image = image.clone().unwrap_or_else(|| "alpine:3.19".to_string());
+                let kubeconfig = match kubeconfig_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    Some(cred_name) => Some(self.load_kubeconfig_credential(&cred_name).await?),
+                    None => None,
+                };
                 let workspace_host_path = if *workspace {
                     Some(format!("{}/{}", self.executor_config.work_dir, build_id))
                 } else {
@@ -956,8 +1010,11 @@ impl PipelineRunner {
                     namespace: self.executor_config.build_namespace.clone(),
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "1".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "2Gi".to_string()),
+                    requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
+                    requests_memory: resources.as_ref().and_then(|r| r.requests_memory.clone()),
                     timeout_secs: timeout_secs.unwrap_or(600),
                     workspace_host_path: workspace_host_path.clone(),
+                    kubeconfig,
                     image_pull_secret: {
                         let name = self.executor_config.image_pull_secret.trim();
                         if name.is_empty() { None } else { Some(name.to_string()) }
@@ -1079,6 +1136,15 @@ impl PipelineRunner {
                     needs_workspace = true;
                     Some(rel_dir)
                 } else {
+                    if is_local_chart_path(raw_chart.as_deref(), repo_url.as_deref()) {
+                        if !needs_workspace {
+                            log.append(&format!(
+                                "[helm_deploy] Detected local chart path '{}', automatically mounting workspace\n",
+                                raw_chart.as_deref().unwrap_or("")
+                            ));
+                        }
+                        needs_workspace = true;
+                    }
                     raw_chart
                 };
 
@@ -1793,8 +1859,36 @@ fn git_username(cred_type: &str, username: Option<&str>) -> Option<String> {
     }
 }
 
+/// 判断 Helm `chart` 是否为代码仓本地路径（无 `repo_url` 且非 `oci://` / `http(s)://` / `platform://`）。
+///
+/// 本地路径必须挂载 `/workspace`，避免用户漏勾 `workspace: true` 时 Helm 将 `deploy/helm/app`
+/// 误识别为远程仓库名并报 `repo deploy not found`。
+pub fn is_local_chart_path(chart: Option<&str>, repo_url: Option<&str>) -> bool {
+    if repo_url.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    let Some(raw) = chart.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    !(raw.starts_with("oci://")
+        || raw.starts_with("http://")
+        || raw.starts_with("https://")
+        || raw.starts_with("platform://"))
+}
+
 #[cfg(test)]
 mod host_shell_tests {
+    #[test]
+    fn local_chart_path_detection_handles_all_chart_sources() {
+        assert!(super::is_local_chart_path(Some("deploy/helm/dbhub"), None));
+        assert!(super::is_local_chart_path(Some("./chart"), Some("")));
+        assert!(!super::is_local_chart_path(Some("oci://swr.example/org/app"), None));
+        assert!(!super::is_local_chart_path(Some("https://charts.example/app-1.0.tgz"), None));
+        assert!(!super::is_local_chart_path(Some("platform://my-chart"), None));
+        assert!(!super::is_local_chart_path(Some("nginx"), Some("https://charts.bitnami.com/bitnami")));
+        assert!(!super::is_local_chart_path(None, None));
+        assert!(!super::is_local_chart_path(Some("   "), None));
+    }
     #[tokio::test]
     async fn host_shell_runs_on_this_machine() {
         let shell = super::host_shell_program();

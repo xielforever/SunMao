@@ -153,27 +153,51 @@ const FieldControl: React.FC<{
     }
     case 'resourceDef': {
       const res = value || {};
+      const patch = (key: string, raw: string) => {
+        const next = { ...res };
+        const trimmed = raw.trim();
+        if (trimmed) next[key] = trimmed;
+        else delete next[key];
+        onChange?.(Object.keys(next).length > 0 ? next : undefined);
+      };
       return (
-        <Space>
-          <InputNumber
-            size="small"
-            placeholder="CPU"
-            min={0.1}
-            step={0.5}
-            value={res.cpu}
-            onChange={(v) => onChange?.({ ...res, cpu: v })}
-            addonBefore="CPU"
-            style={{ width: 120 }}
-          />
-          <InputNumber
-            size="small"
-            placeholder="2Gi"
-            min={0}
-            value={res.memory}
-            onChange={(v) => onChange?.({ ...res, memory: v })}
-            addonBefore="内存"
-            style={{ width: 140 }}
-          />
+        <Space direction="vertical" size={6} style={{ width: '100%' }}>
+          <Space wrap>
+            <Input
+              size="small"
+              placeholder="如 2 / 1500m"
+              value={res.cpu ?? ''}
+              onChange={(e) => patch('cpu', e.target.value)}
+              addonBefore="CPU Limit"
+              style={{ width: 175 }}
+            />
+            <Input
+              size="small"
+              placeholder="如 4Gi / 512Mi"
+              value={res.memory ?? ''}
+              onChange={(e) => patch('memory', e.target.value)}
+              addonBefore="内存 Limit"
+              style={{ width: 185 }}
+            />
+          </Space>
+          <Space wrap>
+            <Input
+              size="small"
+              placeholder="可选，如 500m"
+              value={res.requests_cpu ?? ''}
+              onChange={(e) => patch('requests_cpu', e.target.value)}
+              addonBefore="CPU Req"
+              style={{ width: 175 }}
+            />
+            <Input
+              size="small"
+              placeholder="可选，如 1Gi"
+              value={res.requests_memory ?? ''}
+              onChange={(e) => patch('requests_memory', e.target.value)}
+              addonBefore="内存 Req"
+              style={{ width: 185 }}
+            />
+          </Space>
         </Space>
       );
     }
@@ -197,10 +221,22 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
   // Build form values from step data
   useEffect(() => {
     if (!step || !config) return;
+    form.resetFields();
     const values: Record<string, any> = {};
     for (const f of config.fields) {
-      const val = (step as any)[f.name];
-      values[f.name] = val !== undefined ? val : f.defaultValue;
+      if (f.control === 'substruct') {
+        const subConfig = substructs.find(s => s.key === f.substruct);
+        const subObj = (step as any)[f.name];
+        if (subConfig && subObj && typeof subObj === 'object' && !Array.isArray(subObj)) {
+          for (const sf of subConfig.fields) {
+            const sv = subObj[sf.name];
+            values[`${f.substruct}_${sf.name}`] = sv !== undefined ? sv : sf.defaultValue;
+          }
+        }
+      } else {
+        const val = (step as any)[f.name];
+        values[f.name] = val !== undefined ? val : f.defaultValue;
+      }
     }
     // Common fields
     values['_when'] = (step as any).when;
@@ -208,30 +244,52 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
     values['_workspace'] = (step as any).workspace ?? false;
     values['_parallel_group'] = (step as any).parallel_group;
     form.setFieldsValue(values);
-  }, [step, config, form]);
+  }, [step, config, substructs, form]);
 
   if (!step || !config || index === null) return null;
 
   const handleSave = async () => {
     try {
-      const values = await form.validateFields();
+      await form.validateFields();
+      // 必须使用 getFieldsValue(true) 读取含未展开 Collapse 面板在内的全量表单字段，
+      // 避免 validateFields() 仅返回已挂载字段而静默清空 workspace/when/substruct。
+      const values = form.getFieldsValue(true);
       const updated: Record<string, any> = { ...step };
 
       for (const f of config.fields) {
         if (f.control === 'substruct') {
+          // 保留数组型子步骤（如 for_each.steps），避免被占位字段覆盖
+          if (Array.isArray((step as any)[f.name])) {
+            continue;
+          }
           // substruct fields are stored as nested objects
           const subConfig = substructs.find(s => s.key === f.substruct);
           if (subConfig) {
             const subVal: Record<string, any> = {};
             for (const sf of subConfig.fields) {
               const v = values[`${f.substruct}_${sf.name}`];
-              if (v !== undefined) subVal[sf.name] = v;
+              if (v !== undefined && v !== null && v !== '') subVal[sf.name] = v;
             }
             if (Object.keys(subVal).length > 0) {
               updated[f.name] = subVal;
             } else {
               delete updated[f.name];
             }
+          }
+        } else if (f.control === 'resourceDef') {
+          const v = values[f.name];
+          if (v && typeof v === 'object') {
+            const cleaned: Record<string, string> = {};
+            for (const k of ['cpu', 'memory', 'requests_cpu', 'requests_memory']) {
+              const raw = v[k];
+              if (raw !== undefined && raw !== null && String(raw).trim() !== '') {
+                cleaned[k] = String(raw).trim();
+              }
+            }
+            if (Object.keys(cleaned).length > 0) updated[f.name] = cleaned;
+            else delete updated[f.name];
+          } else {
+            delete updated[f.name];
           }
         } else {
           const v = values[f.name];
@@ -308,7 +366,22 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
           size="small"
           items={[{
             key: 'common',
-            label: <span style={{ fontSize: 13, color: palette.textSecondary }}>公共字段</span>,
+            forceRender: true,
+            label: (
+              <span style={{ fontSize: 13, color: palette.textSecondary }}>
+                公共字段
+                {((step as any).workspace || (step as any).when || (step as any).continue_on_error || (step as any).parallel_group) && (
+                  <span style={{ marginLeft: 8, fontSize: 11, color: palette.primary }}>
+                    {[
+                      (step as any).workspace ? 'workspace' : null,
+                      (step as any).when ? 'when' : null,
+                      (step as any).continue_on_error ? 'continue_on_error' : null,
+                      (step as any).parallel_group ? `parallel:${(step as any).parallel_group}` : null,
+                    ].filter(Boolean).join(' · ')}
+                  </span>
+                )}
+              </span>
+            ),
             children: (
               <div>
                 <Form.Item name="_when" label="when (条件执行)">
@@ -343,6 +416,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
                 style={{ marginBottom: 8 }}
                 items={[{
                   key: f.name,
+                  forceRender: true,
                   label: <span style={{ fontSize: 13 }}>{f.label}</span>,
                   children: (
                     <div>

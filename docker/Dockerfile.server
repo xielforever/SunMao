@@ -42,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
     openssh-client \
-    docker.io \
+    docker-cli \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -s /bin/false sunmao
 

@@ -1,8 +1,14 @@
 # SunMao Helm Chart
 
-用于将 SunMao CI/CD 平台（`sunmao-server` + `sunmao-frontend` + 可选内置 `postgres:17-alpine` + RBAC）部署到华为云 CCE 或标准 Kubernetes 集群。
+用于将 SunMao CI/CD 平台前后端独立部署（`sunmao-server` 与 `sunmao-frontend` 各自拥有独立的 Deployment 与 Service，另含可选内置 `postgres:17-alpine` 与 RBAC）到华为云 CCE 或标准 Kubernetes 集群。
 
 遵循华为云 CCE Helm v3 模板规范（`apiVersion: v2`、标准目录结构、与 SWR 一致的镜像地址配置）。
+
+## 架构说明（前后端分离）
+
+- **后端（`<fullname>-server`）**：独立 Deployment 与 Service（默认暴露 `8080`），负责 API、构建调度、PostgreSQL 迁移与 Nacos 接入。
+- **前端（`<fullname>-frontend`）**：独立 Deployment 与 Service（默认暴露 `80`），通过 ConfigMap `<fullname>-frontend-nginx` 将 `/etc/nginx/conf.d/default.conf` 挂载到容器，把 `/api/`、`/api/builds/`（SSE）、`/healthz` 与 `/readyz` 反代至 `http://<fullname>-server:<service.apiPort>`（或自定义 `frontend.apiUpstream`）。
+- 升级说明：从旧版单 Pod（`Deployment/sunmao` + `Service/sunmao`）执行 `helm upgrade` 时，Helm 会自动创建 `<fullname>-server` 与 `<fullname>-frontend` 并清理旧 Deployment/Service，无需重新打包已有 `sunmao-frontend` 镜像。
 
 ## 前提条件
 
@@ -64,7 +70,11 @@ helm package deploy/helm/sunmao
 
 | 参数 | 说明 | 默认值 |
 | --- | --- | --- |
+| `server.replicaCount` | 后端副本数（与前端独立扩缩容） | `1` |
 | `server.image.repository` | 后端镜像地址（与 SWR 一致） | `swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-server` |
+| `frontend.enabled` | 是否部署独立前端（Deployment / Service / Nginx ConfigMap） | `true` |
+| `frontend.replicaCount` | 前端副本数（与后端独立扩缩容） | `1` |
+| `frontend.apiUpstream` | 前端 Nginx 反代后端上游地址（留空默认 `http://<fullname>-server:<service.apiPort>`） | `""` |
 | `frontend.image.repository` | 前端镜像地址（与 SWR 一致） | `swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend` |
 | `postgres.enabled` | 是否启用内置 PostgreSQL（CCE 接外部 PG 17 时设为 `false`） | `true` |
 | `postgres.image.tag` | 内置 PostgreSQL 镜像版本基线 | `17-alpine` |

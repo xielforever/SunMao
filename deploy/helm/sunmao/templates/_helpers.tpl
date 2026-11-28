@@ -37,6 +37,44 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 app: sunmao
 {{- end }}
 
+{{- define "sunmao.serverFullname" -}}
+{{- printf "%s-server" (include "sunmao.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "sunmao.frontendFullname" -}}
+{{- printf "%s-frontend" (include "sunmao.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "sunmao.serverSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "sunmao.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: server
+{{- end }}
+
+{{- define "sunmao.serverLabels" -}}
+helm.sh/chart: {{ include "sunmao.chart" . }}
+{{ include "sunmao.serverSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "sunmao.frontendSelectorLabels" -}}
+app.kubernetes.io/name: {{ include "sunmao.name" . }}
+app.kubernetes.io/instance: {{ .Release.Name }}
+app.kubernetes.io/component: frontend
+{{- end }}
+
+{{- define "sunmao.frontendLabels" -}}
+helm.sh/chart: {{ include "sunmao.chart" . }}
+{{ include "sunmao.frontendSelectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
 {{- define "sunmao.serviceAccountName" -}}
 {{- if .Values.rbac.create }}
 {{- default "sunmao-server" .Values.rbac.serviceAccountName }}

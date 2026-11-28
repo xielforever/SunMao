@@ -6,12 +6,15 @@
 use axum::extract::{Path, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::IntoResponse;
+use axum::Extension;
 use futures_util::stream::BoxStream;
 use std::convert::Infallible;
 use std::time::Duration;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::middleware::auth::AuthUser;
+use crate::middleware::rbac::require_build;
 use sunmao_engine::event::PipelineEvent;
 use sunmao_shared::error::AppResult;
 
@@ -22,8 +25,10 @@ use sunmao_shared::error::AppResult;
 /// 构建完成（BuildFinished）后自动关闭连接。
 pub async fn stream_logs(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(build_id): Path<Uuid>,
 ) -> AppResult<impl IntoResponse> {
+    require_build(&state.db, auth.as_ref().map(|e| &e.0), build_id, "project.read").await?;
     // 验证构建存在并获取状态
     let build_row: Option<(String,)> = sqlx::query_as("SELECT status FROM builds WHERE id = $1")
         .bind(build_id)

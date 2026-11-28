@@ -7,21 +7,41 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
-use sunmao_shared::dto::{CreateProjectRequest, ListResponse, ProjectQuery, ProjectResponse, UpdateProjectRequest};
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::{require_global, require_project, visible_project_ids};
+use sunmao_shared::dto::{
+    CreateProjectRequest, ListResponse, ProjectQuery, ProjectResponse, UpdateProjectRequest,
+    PROJECT_PERMISSIONS,
+};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Project;
 
 /// GET /api/projects
 pub async fn list(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Query(query): Query<ProjectQuery>,
 ) -> AppResult<Json<ListResponse<ProjectResponse>>> {
-    let mut count_qb = sqlx::QueryBuilder::new(
-        "SELECT COUNT(*) FROM projects"
-    );
+    let visible = visible_project_ids(&state.db, auth.as_ref().map(|e| &e.0)).await?;
+    if let Some(ref ids) = visible {
+        if ids.is_empty() {
+            return Ok(Json(ListResponse {
+                items: vec![],
+                total: 0,
+                page: query.page,
+                page_size: query.limit(),
+            }));
+        }
+    }
+
+    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM projects WHERE 1=1");
+    if let Some(ref ids) = visible {
+        count_qb.push(" AND id = ANY(");
+        count_qb.push_bind(ids.clone());
+        count_qb.push(")");
+    }
     if let Some(ref search) = query.search {
-        count_qb.push(" WHERE (name ILIKE ");
+        count_qb.push(" AND (name ILIKE ");
         count_qb.push_bind(format!("%{}%", search));
         count_qb.push(" OR description ILIKE ");
         count_qb.push_bind(format!("%{}%", search));
@@ -30,10 +50,15 @@ pub async fn list(
     let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.db).await?;
 
     let mut qb = sqlx::QueryBuilder::new(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects"
+        "SELECT id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at FROM projects WHERE 1=1",
     );
+    if let Some(ref ids) = visible {
+        qb.push(" AND id = ANY(");
+        qb.push_bind(ids.clone());
+        qb.push(")");
+    }
     if let Some(ref search) = query.search {
-        qb.push(" WHERE (name ILIKE ");
+        qb.push(" AND (name ILIKE ");
         qb.push_bind(format!("%{}%", search));
         qb.push(" OR description ILIKE ");
         qb.push_bind(format!("%{}%", search));
@@ -45,19 +70,26 @@ pub async fn list(
     qb.push_bind(query.offset());
 
     let rows: Vec<Project> = qb.build_query_as().fetch_all(&state.db).await?;
-
     let items = rows.into_iter().map(ProjectResponse::from).collect();
 
-    Ok(Json(ListResponse { items, total, page: query.page, page_size: query.limit() }))
+    Ok(Json(ListResponse {
+        items,
+        total,
+        page: query.page,
+        page_size: query.limit(),
+    }))
 }
 
 /// GET /api/projects/:id
 pub async fn get(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<ProjectResponse>> {
+    require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.read").await?;
+
     let project = sqlx::query_as::<_, Project>(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, created_at, updated_at FROM projects WHERE id = $1"
+        "SELECT id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at FROM projects WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -70,10 +102,12 @@ pub async fn get(
 /// POST /api/projects
 pub async fn create(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreateProjectRequest>,
 ) -> AppResult<(StatusCode, Json<ProjectResponse>)> {
-    // 校验必填字段
+    require_global(auth.as_ref().map(|e| &e.0), "project.create")?;
+
     if req.name.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("name is required".into()));
     }
@@ -81,17 +115,18 @@ pub async fn create(
         return Err(sunmao_shared::AppError::Validation("repo_url is required".into()));
     }
 
+    let mut tx = state.db.begin().await?;
     let project = sqlx::query_as::<_, Project>(
         r#"INSERT INTO projects (name, description, repo_url, default_branch, credential_id)
            VALUES ($1, $2, $3, $4, $5)
-           RETURNING id, name, description, repo_url, default_branch, credential_id, created_at, updated_at"#
+           RETURNING id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at"#,
     )
     .bind(&req.name)
     .bind(&req.description)
     .bind(&req.repo_url)
     .bind(&req.default_branch)
     .bind(req.credential_id)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         if let Some(db_err) = e.as_database_error() {
@@ -102,7 +137,24 @@ pub async fn create(
         sunmao_shared::AppError::from(e)
     })?;
 
-    // 审计日志
+    // 非超级管理员创建项目时，自动赋予其本项目全套权限
+    if let Some(Extension(ref user)) = auth {
+        if !user.is_admin {
+            let all_project_perms: Vec<String> =
+                PROJECT_PERMISSIONS.iter().map(|s| (*s).to_string()).collect();
+            sqlx::query(
+                "INSERT INTO project_permissions (project_id, user_id, permissions) VALUES ($1, $2, $3) \
+                 ON CONFLICT (project_id, user_id) DO UPDATE SET permissions = EXCLUDED.permissions",
+            )
+            .bind(project.id)
+            .bind(user.id)
+            .bind(&all_project_perms)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+    tx.commit().await?;
+
     let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
     log_audit(&state, "create_project", "project", Some(&project.id.to_string()), &username).await;
 
@@ -112,16 +164,12 @@ pub async fn create(
 /// PUT /api/projects/:id
 pub async fn update(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<UpdateProjectRequest>,
 ) -> AppResult<Json<ProjectResponse>> {
-    // 先确认存在
-    let _existing = sqlx::query("SELECT 1 FROM projects WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?
-        .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+    require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.configure").await?;
 
     let project = sqlx::query_as::<_, Project>(
         r#"UPDATE projects SET
@@ -132,7 +180,7 @@ pub async fn update(
              credential_id = COALESCE($6, credential_id),
              updated_at = now()
            WHERE id = $1
-           RETURNING id, name, description, repo_url, default_branch, credential_id, created_at, updated_at"#
+           RETURNING id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at"#,
     )
     .bind(id)
     .bind(&req.name)
@@ -140,10 +188,10 @@ pub async fn update(
     .bind(&req.repo_url)
     .bind(&req.default_branch)
     .bind(req.credential_id)
-    .fetch_one(&state.db)
-    .await?;
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
 
-    // 审计日志
     let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
     log_audit(&state, "update_project", "project", Some(&project.id.to_string()), &username).await;
 
@@ -153,14 +201,11 @@ pub async fn update(
 /// DELETE /api/projects/:id
 pub async fn remove(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
-    // 获取项目信息用于审计
-    let project: Option<(String,)> = sqlx::query_as("SELECT name FROM projects WHERE id = $1")
-        .bind(id)
-        .fetch_optional(&state.db)
-        .await?;
+    require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.delete").await?;
 
     let result = sqlx::query("DELETE FROM projects WHERE id = $1")
         .bind(id)
@@ -171,11 +216,8 @@ pub async fn remove(
         return Err(sunmao_shared::AppError::NotFound(format!("project {} not found", id)));
     }
 
-    // 审计日志
-    if project.is_some() {
-        let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
-        log_audit(&state, "delete_project", "project", Some(&id.to_string()), &username).await;
-    }
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit(&state, "delete_project", "project", Some(&id.to_string()), &username).await;
 
     Ok(StatusCode::NO_CONTENT)
 }

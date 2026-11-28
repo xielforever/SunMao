@@ -1,5 +1,5 @@
 name: sunmao-self-build
-description: "构建并部署 SunMao 平台自身"
+description: "构建并部署 SunMao 平台自身（前后端独立部署）"
 
 env:
   SWR_REGISTRY: swr.cn-east-2.myhuaweicloud.com
@@ -27,19 +27,25 @@ steps:
     timeout_secs: 300
 
   - type: deploy
-    name: deploy-to-cce
+    name: deploy-backend
     namespace: ${K8S_NAMESPACE}
-    deployment: sunmao
+    deployment: sunmao-server
     image_overrides:
       - container: sunmao-server
         image: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-server:${COMMIT_SHA_SHORT}
+
+  - type: deploy
+    name: deploy-frontend
+    namespace: ${K8S_NAMESPACE}
+    deployment: sunmao-frontend
+    image_overrides:
       - container: sunmao-frontend
         image: ${SWR_REGISTRY}/${SWR_ORG}/sunmao-frontend:${COMMIT_SHA_SHORT}
 
   - type: health_check
     name: verify-deployment
     namespace: ${K8S_NAMESPACE}
-    deployment: sunmao
-    http_url: http://sunmao.sunmao-system.svc:8080/healthz
+    deployment: sunmao-server
+    http_url: http://sunmao-server.${K8S_NAMESPACE}.svc:8080/healthz
     timeout_secs: 180
     poll_interval_secs: 5

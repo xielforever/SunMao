@@ -48,6 +48,22 @@ impl KubeClient {
         &self.client
     }
 
+    /// 探测 Kubernetes API Server 版本及目标命名空间 Pod 列举权限
+    pub async fn probe_connectivity(&self, namespace: &str) -> Result<String, String> {
+        let ver = self
+            .client
+            .apiserver_version()
+            .await
+            .map_err(|e| format!("Kubernetes API 连通失败：{e}"))?;
+        let ver_str = ver.git_version;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let lp = ListParams::default().limit(1);
+        pods.list(&lp)
+            .await
+            .map_err(|e| format!("已连接集群 ({ver_str})，但命名空间 {namespace} Pod 探测失败：{e}"))?;
+        Ok(ver_str)
+    }
+
     /// 清理残留的 SunMao 管理 Pod（超过指定时间的）
     pub async fn cleanup_stale_pods(&self, namespace: &str, max_age_secs: u64) -> anyhow::Result<u32> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);

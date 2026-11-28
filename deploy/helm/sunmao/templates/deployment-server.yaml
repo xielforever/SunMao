@@ -1,21 +1,21 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ include "sunmao.fullname" . }}
+  name: {{ include "sunmao.serverFullname" . }}
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "sunmao.labels" . | nindent 4 }}
+    {{- include "sunmao.serverLabels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.server.replicaCount }}
   selector:
     matchLabels:
-      {{- include "sunmao.selectorLabels" . | nindent 6 }}
+      {{- include "sunmao.serverSelectorLabels" . | nindent 6 }}
   template:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
       labels:
-        {{- include "sunmao.selectorLabels" . | nindent 8 }}
+        {{- include "sunmao.serverSelectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "sunmao.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
@@ -139,28 +139,6 @@ spec:
               port: {{ .Values.server.port }}
             initialDelaySeconds: 3
             periodSeconds: 5
-
-        - name: sunmao-frontend
-          image: "{{ .Values.frontend.image.repository }}:{{ .Values.frontend.image.tag }}"
-          imagePullPolicy: {{ .Values.frontend.image.pullPolicy }}
-          ports:
-            - containerPort: {{ .Values.frontend.port }}
-              name: web
-          resources:
-            {{- toYaml .Values.frontend.resources | nindent 12 }}
-          livenessProbe:
-            httpGet:
-              path: /
-              port: {{ .Values.frontend.port }}
-            initialDelaySeconds: 3
-            periodSeconds: 10
-          readinessProbe:
-            httpGet:
-              path: /
-              port: {{ .Values.frontend.port }}
-            initialDelaySeconds: 2
-            periodSeconds: 5
-
       volumes:
         - name: config
           configMap:

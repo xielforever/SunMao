@@ -171,13 +171,9 @@ h6.ant-typography {
   border: 1px solid var(--sm-glass-border);
 }
 
-/* 给关键 antd 面板补上磨砂模糊（背景色由主题 token 提供半透明白） */
+/* 给卡片和抽屉补上磨砂模糊（弹窗与下拉使用实底，保证可读性） */
 .ant-card,
-.ant-modal-content,
-.ant-drawer-content,
-.ant-dropdown-menu,
-.ant-select-dropdown,
-.ant-popover-inner {
+.ant-drawer-content {
   backdrop-filter: var(--sm-blur);
   -webkit-backdrop-filter: var(--sm-blur);
 }

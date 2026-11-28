@@ -1,9 +1,11 @@
 import React, { useEffect } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import { Drawer, Form, Input, InputNumber, Switch, Select, Button, Space, message, Typography, Collapse } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import { getUserOptions } from '../api/users';
 import { STEP_TYPE_CONFIG, type FormFieldDef } from '../utils/stepConfig';
 import { palette } from '../theme';
-import type { StepDef } from '../types';
+import type { StepDef, UserOption } from '../types';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -21,7 +23,8 @@ const FieldControl: React.FC<{
   field: FormFieldDef;
   value?: any;
   onChange?: (value: any) => void;
-}> = ({ field, value, onChange }) => {
+  userOptions?: UserOption[];
+}> = ({ field, value, onChange, userOptions }) => {
   switch (field.control) {
     case 'number':
       return (
@@ -54,6 +57,14 @@ const FieldControl: React.FC<{
           value={value || []}
           onChange={onChange}
           tokenSeparators={[',']}
+          options={
+            field.name === 'approvers' && userOptions
+              ? userOptions.map((u) => ({
+                  value: u.username,
+                  label: u.display_name ? `${u.username} (${u.display_name})` : u.username,
+                }))
+              : undefined
+          }
         />
       );
     case 'textarea':
@@ -217,6 +228,12 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
   const config = step ? STEP_TYPE_CONFIG[step.type] : null;
   const substructs = config?.substructs || [];
   const [form] = Form.useForm();
+  const { data: userOptions } = useQuery({
+    queryKey: ['user-options'],
+    queryFn: getUserOptions,
+    enabled: open && step?.type === 'manual_approval',
+    retry: false,
+  });
 
   // Build form values from step data
   useEffect(() => {
@@ -422,7 +439,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
                     <div>
                       {subConfig.fields.map(sf => (
                         <Form.Item key={sf.name} name={`${f.substruct}_${sf.name}`} label={sf.label} required={sf.required}>
-                          <FieldControl field={sf} />
+                          <FieldControl field={sf} userOptions={userOptions} />
                         </Form.Item>
                       ))}
                     </div>
@@ -434,7 +451,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
 
           return (
             <Form.Item key={f.name} name={f.name} label={f.label} required={f.required} tooltip={f.tooltip}>
-              <FieldControl field={f} />
+              <FieldControl field={f} userOptions={userOptions} />
             </Form.Item>
           );
         })}

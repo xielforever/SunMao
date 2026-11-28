@@ -1,21 +1,22 @@
 ﻿<#
 .SYNOPSIS
-    SunMao CCE 本地端口映射启动脚本（带断线自动重连）
+    SunMao CCE 本地端口映射启动脚本（支持前后端独立 Service 与断线自动重连）
 .DESCRIPTION
-    将华为云 CCE sunmao 命名空间中的 svc/sunmao 映射至本机：
-      - 127.0.0.1:8888  -> svc/sunmao:80   (前端与 /api 代理)
-      - 127.0.0.1:18088 -> svc/sunmao:8080 (后端 API 直连)
+    将华为云 CCE sunmao 命名空间中的前后端 Service 分别映射至本机：
+      - 127.0.0.1:8888  -> svc/sunmao-frontend:80   (前端与 /api 代理)
+      - 127.0.0.1:18088 -> svc/sunmao-server:8080   (后端 API 直连)
 #>
 param(
     [int]$WebPort = 8888,
     [int]$ApiPort = 18088,
     [string]$Namespace = 'sunmao',
-    [string]$Service = 'sunmao',
+    [string]$FrontendService = 'sunmao-frontend',
+    [string]$ServerService = 'sunmao-server',
     [switch]$DryRun
 )
 
 $ErrorActionPreference = 'Stop'
-$Host.UI.RawUI.WindowTitle = "SunMao CCE Port-Forward ($WebPort -> 80, $ApiPort -> 8080)"
+$Host.UI.RawUI.WindowTitle = "SunMao CCE Port-Forward ($WebPort -> $FrontendService:80, $ApiPort -> $ServerService:8080)"
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $KubeConfig = Join-Path $RepoRoot 'sunmao-kubeconfig.yaml'
@@ -47,14 +48,14 @@ if (-not (Test-Path $KubeConfig)) {
 }
 
 Write-Host "==================================================" -ForegroundColor Cyan
-Write-Host "  SunMao CCE 本地端口映射" -ForegroundColor Cyan
+Write-Host "  SunMao CCE 本地端口映射（前后端分离）" -ForegroundColor Cyan
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host "  工作目录  : $RepoRoot"
 Write-Host "  KubeConfig: $KubeConfig"
 Write-Host "  Kubectl   : $Kubectl"
-Write-Host "  命名空间  : $Namespace / svc/$Service"
-Write-Host "  前端入口  : http://127.0.0.1:$WebPort" -ForegroundColor Green
-Write-Host "  后端健康  : http://127.0.0.1:$ApiPort/readyz" -ForegroundColor Green
+Write-Host "  命名空间  : $Namespace"
+Write-Host "  前端映射  : http://127.0.0.1:$WebPort -> svc/${FrontendService}:80" -ForegroundColor Green
+Write-Host "  后端健康  : http://127.0.0.1:$ApiPort/readyz -> svc/${ServerService}:8080" -ForegroundColor Green
 Write-Host "==================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -100,15 +101,36 @@ if ($DryRun) {
     exit 0
 }
 
-Write-Host "正在启动端口转发（断线将每 2 秒自动重连，按 Ctrl+C 停止）..." -ForegroundColor Yellow
+function Start-ForwardChild {
+    param([string]$ServiceName, [string]$PortMapping)
+    $argsList = @('--kubeconfig', $KubeConfig, '-n', $Namespace, 'port-forward', '--address', '127.0.0.1', "svc/$ServiceName", $PortMapping)
+    return Start-Process -FilePath $Kubectl -ArgumentList $argsList -NoNewWindow -PassThru
+}
+
+Write-Host "正在启动双 Service 端口转发（断线将每 2 秒自动重连，按 Ctrl+C 停止）..." -ForegroundColor Yellow
 Write-Host ""
 
-while ($true) {
-    $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    Write-Host "[$ts] 启动 kubectl port-forward..." -ForegroundColor DarkGray
-    & $Kubectl --kubeconfig $KubeConfig -n $Namespace port-forward --address 127.0.0.1 "svc/$Service" "${WebPort}:80" "${ApiPort}:8080"
-    $code = $LASTEXITCODE
-    $ts2 = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
-    Write-Host "[$ts2] 端口转发已断开 (exit=$code)，2 秒后自动重连..." -ForegroundColor Yellow
-    Start-Sleep -Seconds 2
+$webProc = $null
+$apiProc = $null
+
+try {
+    while ($true) {
+        if (-not $webProc -or $webProc.HasExited) {
+            $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Write-Host "[$ts] 启动前端端口转发 svc/$FrontendService (${WebPort}:80)..." -ForegroundColor DarkGray
+            $webProc = Start-ForwardChild -ServiceName $FrontendService -PortMapping "${WebPort}:80"
+        }
+        if (-not $apiProc -or $apiProc.HasExited) {
+            $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Write-Host "[$ts] 启动后端端口转发 svc/$ServerService (${ApiPort}:8080)..." -ForegroundColor DarkGray
+            $apiProc = Start-ForwardChild -ServiceName $ServerService -PortMapping "${ApiPort}:8080"
+        }
+        Start-Sleep -Seconds 2
+    }
+} finally {
+    foreach ($proc in @($webProc, $apiProc)) {
+        if ($proc -and -not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+        }
+    }
 }

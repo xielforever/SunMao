@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Button, Space, Select, Input, Card, Typography } from 'antd';
+import { Table, Button, Space, Select, Input, Card } from 'antd';
 import { ArrowLeftOutlined, SearchOutlined } from '@ant-design/icons';
 import { getBuilds } from '../api/builds';
 import type { BuildFilters } from '../api/builds';
@@ -45,9 +45,11 @@ const BuildHistory: React.FC = () => {
       title: '#',
       dataIndex: 'number',
       key: 'number',
-      width: 60,
+      width: 64,
       render: (n: number, record: Build) => (
-        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
+        <Link to={`/builds/${record.id}`} className="sm-mono">
+          #{n}
+        </Link>
       ),
     },
     {
@@ -57,27 +59,38 @@ const BuildHistory: React.FC = () => {
       width: 100,
       render: (s: string) => <StatusBadge status={s} />,
     },
-    { title: '分支', dataIndex: 'branch', key: 'branch', width: 120 },
+    {
+      title: '分支',
+      dataIndex: 'branch',
+      key: 'branch',
+      width: 120,
+      ellipsis: true,
+    },
     {
       title: 'Commit',
       dataIndex: 'commit_sha',
       key: 'commit_sha',
-      width: 100,
+      width: 96,
       render: (v: string | null) => (v ? <span className="sm-mono">{v.slice(0, 8)}</span> : '-'),
     },
-    { title: '提交信息', dataIndex: 'commit_msg', key: 'commit_msg', ellipsis: true },
+    {
+      title: '提交信息',
+      dataIndex: 'commit_msg',
+      key: 'commit_msg',
+      ellipsis: { showTitle: true },
+    },
     {
       title: '触发',
       dataIndex: 'triggered_by',
       key: 'triggered_by',
       width: 80,
-      render: (v: string) => v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v,
+      render: (v: string) => (v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v),
     },
     {
       title: '开始时间',
       dataIndex: 'started_at',
       key: 'started_at',
-      width: 150,
+      width: 145,
       render: (v: string | null) => (v ? dayjs(v).format('MM-DD HH:mm:ss') : '-'),
     },
     {
@@ -124,7 +137,8 @@ const BuildHistory: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 860 }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

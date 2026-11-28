@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::require_global;
 use sunmao_shared::error::AppResult;
 
 #[derive(Debug, Serialize)]
@@ -36,7 +37,11 @@ fn default_category() -> String {
 }
 
 /// GET /api/templates
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<TemplateResponse>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> AppResult<Json<Vec<TemplateResponse>>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.read")?;
     let rows = sqlx::query_as::<_, (Uuid, String, String, serde_json::Value, String, chrono::DateTime<chrono::Utc>)>(
         "SELECT id, name, description, definition, category, created_at FROM pipeline_templates ORDER BY created_at DESC"
     )
@@ -53,9 +58,11 @@ pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<TemplateR
 /// POST /api/templates
 pub async fn create(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreateTemplateRequest>,
 ) -> AppResult<(StatusCode, Json<TemplateResponse>)> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
     if req.name.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("name is required".into()));
     }
@@ -94,9 +101,11 @@ pub async fn create(
 /// DELETE /api/templates/:id
 pub async fn remove(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
     let result = sqlx::query("DELETE FROM pipeline_templates WHERE id = $1")
         .bind(id)
         .execute(&state.db)

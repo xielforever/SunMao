@@ -1,5 +1,20 @@
 import React from 'react';
-import { Layout as AntLayout, Menu, Badge, Dropdown, Breadcrumb, Avatar, Space } from 'antd';
+import {
+  Layout as AntLayout,
+  Menu,
+  Badge,
+  Dropdown,
+  Breadcrumb,
+  Avatar,
+  Space,
+  Grid,
+  Drawer,
+  Button,
+  Modal,
+  Form,
+  Input,
+  message,
+} from 'antd';
 import {
   ProjectOutlined,
   SettingOutlined,
@@ -11,12 +26,17 @@ import {
   AuditOutlined,
   UserOutlined,
   LogoutOutlined,
+  MenuOutlined,
+  ClusterOutlined,
+  TeamOutlined,
+  KeyOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useLocation, Outlet, Link } from 'react-router-dom';
-import { useQuery } from '@tanstack/react-query';
+import { useMutation, useQuery } from '@tanstack/react-query';
 import { useAuth } from '../hooks/useAuth';
+import { changePassword } from '../api/users';
 import { getApprovals } from '../api/approvals';
-import { useProject, usePipeline } from '../hooks/useResource';
+import { useProject, usePipeline, useBuild } from '../hooks/useResource';
 import { palette, tokens } from '../theme';
 
 const { Header, Sider, Content } = AntLayout;
@@ -29,16 +49,6 @@ const glass: React.CSSProperties = {
   border: `1px solid ${palette.glassBorder}`,
 };
 
-const menuItems = [
-  { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
-  { key: '/projects', icon: <ProjectOutlined />, label: '项目' },
-  { key: '/approvals', icon: <CheckCircleOutlined />, label: '审批中心' },
-  { key: '/templates', icon: <FileTextOutlined />, label: '模板' },
-  { key: '/settings', icon: <SettingOutlined />, label: '凭证管理' },
-  { key: '/audit', icon: <AuditOutlined />, label: '审计日志' },
-  { key: '/help/pipeline', icon: <BookOutlined />, label: '语法帮助' },
-];
-
 /** 路径段 → 显示名映射，用于面包屑 */
 const segmentLabels: Record<string, string> = {
   projects: '项目',
@@ -47,6 +57,8 @@ const segmentLabels: Record<string, string> = {
   new: '新建',
   edit: '编辑',
   settings: '凭证管理',
+  environments: '执行环境',
+  users: '用户管理',
   audit: '审计日志',
   approvals: '审批中心',
   templates: '模板',
@@ -56,7 +68,12 @@ const segmentLabels: Record<string, string> = {
 const AppLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { username, logout } = useAuth();
+  const { username, displayName, isAdmin, hasGlobalPerm, setSession, logout } = useAuth();
+  const screens = Grid.useBreakpoint();
+  const isMobile = screens.lg === false;
+  const [navOpen, setNavOpen] = React.useState(false);
+  const [pwdOpen, setPwdOpen] = React.useState(false);
+  const [pwdForm] = Form.useForm();
 
   // 审批中心 Badge 计数（30s 轮询）
   const { data: approvalsData } = useQuery({
@@ -66,16 +83,38 @@ const AppLayout: React.FC = () => {
   });
   const waitingCount = approvalsData?.length ?? 0;
 
-  // 面包屑：从路径段解析
+  const pwdMut = useMutation({
+    mutationFn: changePassword,
+    onSuccess: (res) => {
+      setSession(res.token, res.username);
+      message.success('密码修改成功');
+      setPwdOpen(false);
+      pwdForm.resetFields();
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  // 路径参数解析（避免把 /projects/:id/pipelines/new 中的 new 当作 pipelineId）
+  const pathMatch = location.pathname.match(/^\/projects\/([^/]+)/);
+  const pathProjectId = pathMatch?.[1];
+  const pipelinePathMatch = location.pathname.match(/^\/pipelines\/([^/]+)/);
+  const pipelineId = pipelinePathMatch && pipelinePathMatch[1] !== 'new' ? pipelinePathMatch[1] : undefined;
+  const buildPathMatch = location.pathname.match(/^\/builds\/([^/]+)/);
+  const buildId = buildPathMatch?.[1];
+
+  // 无条件按固定顺序查询关联资源以还原完整面包屑上下文
+  const { data: build } = useBuild(buildId);
+  const { data: pipeline } = usePipeline(pipelineId ?? build?.pipeline_id);
+  const { data: project } = useProject(pathProjectId ?? pipeline?.project_id);
+
+  // 面包屑：先按路径段兜底解析，再在资源就绪后替换为名称链路
   const pathSegments = location.pathname.split('/').filter(Boolean);
-  const breadcrumbItems = [
+  const breadcrumbItems: { title: React.ReactNode }[] = [
     { title: <Link to="/">首页</Link> },
     ...pathSegments.map((seg, i) => {
       const pathTo = '/' + pathSegments.slice(0, i + 1).join('/');
       const isLast = i === pathSegments.length - 1;
-      // 尝试用 id 匹配资源名称
       if (isLast && seg.length === 36 && seg.includes('-')) {
-        // UUID 段
         return { title: <span className="sm-mono">{seg.slice(0, 8)}</span> };
       }
       const label = segmentLabels[seg] || seg;
@@ -83,73 +122,106 @@ const AppLayout: React.FC = () => {
     }),
   ];
 
-  // 深度面包屑：对含资源 ID 的路径插入资源名称
-  const pathMatch = location.pathname.match(/^\/(?:projects\/([^/]+))/);
-  const projectId = pathMatch?.[1];
-  const { data: project } = useProject(projectId);
-
-  // 也匹配 /pipelines/:id/... 路径
-  const pipelinePathMatch = location.pathname.match(/\/pipelines\/([^/]+)/);
-  const pipelineId = pipelinePathMatch?.[1];
-  const { data: pipeline } = usePipeline(pipelineId);
-
   if (project && pipeline) {
     breadcrumbItems.length = 0;
     breadcrumbItems.push({ title: <Link to="/">首页</Link> });
     breadcrumbItems.push({ title: <Link to="/projects">项目</Link> });
     breadcrumbItems.push({ title: <Link to={`/projects/${project.id}`}>{project.name}</Link> });
-    breadcrumbItems.push({ title: pipeline.name });
-    if (location.pathname.includes('/edit')) {
+
+    const isPipelineEdit = location.pathname.startsWith('/pipelines/') && location.pathname.endsWith('/edit');
+    const isPipelineBuilds = location.pathname.startsWith('/pipelines/') && location.pathname.endsWith('/builds');
+    const isBuildDetail = !!buildId;
+
+    if (isPipelineEdit) {
+      breadcrumbItems.push({ title: <Link to={`/pipelines/${pipeline.id}/builds`}>{pipeline.name}</Link> });
       breadcrumbItems.push({ title: '编辑' });
-    } else if (location.pathname.includes('/builds')) {
+    } else if (isPipelineBuilds) {
+      breadcrumbItems.push({ title: pipeline.name });
       breadcrumbItems.push({ title: '构建历史' });
+    } else if (isBuildDetail && build) {
+      breadcrumbItems.push({ title: <Link to={`/pipelines/${pipeline.id}/builds`}>{pipeline.name}</Link> });
+      breadcrumbItems.push({ title: <span className="sm-mono">#{build.number}</span> });
+    } else {
+      breadcrumbItems.push({ title: pipeline.name });
     }
   } else if (project) {
     breadcrumbItems.length = 0;
     breadcrumbItems.push({ title: <Link to="/">首页</Link> });
     breadcrumbItems.push({ title: <Link to="/projects">项目</Link> });
-    breadcrumbItems.push({ title: project.name });
     if (location.pathname.includes('/new')) {
+      breadcrumbItems.push({ title: <Link to={`/projects/${project.id}`}>{project.name}</Link> });
       breadcrumbItems.push({ title: '新建管道' });
+    } else {
+      breadcrumbItems.push({ title: project.name });
     }
   }
 
-  // 菜单选中态：更精确匹配
   const getSelectedKey = () => {
     const p = location.pathname;
-    if (p === '/' || p.startsWith('/projects')) return p.startsWith('/projects') ? '/projects' : '/';
+    if (p.startsWith('/projects') || p.startsWith('/pipelines') || p.startsWith('/builds')) return '/projects';
     if (p.startsWith('/approvals')) return '/approvals';
     if (p.startsWith('/templates')) return '/templates';
     if (p.startsWith('/settings')) return '/settings';
+    if (p.startsWith('/environments')) return '/environments';
+    if (p.startsWith('/users')) return '/users';
     if (p.startsWith('/audit')) return '/audit';
     if (p.startsWith('/help')) return '/help/pipeline';
     return '/';
   };
 
-  // 带 Badge 的菜单项
-  const itemsWithBadge = menuItems.map((item) => {
-    if (item.key === '/approvals') {
-      return {
-        ...item,
-        label: (
-          <Space>
-            <span>{item.label}</span>
-            {waitingCount > 0 && <Badge count={waitingCount} size="small" />}
-          </Space>
-        ),
-      };
-    }
-    return item;
-  });
+  // 按权限构建侧栏独立菜单
+  const menuItems = [
+    { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
+    { key: '/projects', icon: <ProjectOutlined />, label: '项目' },
+    {
+      key: '/approvals',
+      icon: <CheckCircleOutlined />,
+      label: (
+        <Space>
+          <span>审批中心</span>
+          {waitingCount > 0 && <Badge count={waitingCount} size="small" />}
+        </Space>
+      ),
+    },
+    ...(hasGlobalPerm('template.read')
+      ? [{ key: '/templates', icon: <FileTextOutlined />, label: '模板' }]
+      : []),
+    ...(hasGlobalPerm('credential.read')
+      ? [{ key: '/settings', icon: <SettingOutlined />, label: '凭证管理' }]
+      : []),
+    ...(hasGlobalPerm('environment.read')
+      ? [{ key: '/environments', icon: <ClusterOutlined />, label: '执行环境' }]
+      : []),
+    ...(isAdmin || hasGlobalPerm('user.manage')
+      ? [{ key: '/users', icon: <TeamOutlined />, label: '用户管理' }]
+      : []),
+    ...(isAdmin || hasGlobalPerm('audit.read')
+      ? [{ key: '/audit', icon: <AuditOutlined />, label: '审计日志' }]
+      : []),
+    { key: '/help/pipeline', icon: <BookOutlined />, label: '语法帮助' },
+  ];
 
   // 用户下拉菜单
   const userMenuItems = [
     {
       key: 'user',
-      label: <span style={{ color: palette.textSecondary }}>{username || '未登录'}</span>,
+      label: (
+        <span style={{ color: palette.textSecondary }}>
+          {displayName || username || '未登录'} {isAdmin ? '(管理员)' : ''}
+        </span>
+      ),
       disabled: true,
     },
     { type: 'divider' as const },
+    {
+      key: 'change-password',
+      icon: <KeyOutlined />,
+      label: '修改密码',
+      onClick: () => {
+        pwdForm.resetFields();
+        setPwdOpen(true);
+      },
+    },
     {
       key: 'logout',
       icon: <LogoutOutlined />,
@@ -158,60 +230,82 @@ const AppLayout: React.FC = () => {
     },
   ];
 
+  const renderNavContent = (onAfterClick?: () => void) => (
+    <>
+      <div
+        style={{
+          height: 60,
+          display: 'flex',
+          alignItems: 'center',
+          padding: '0 22px',
+          color: palette.textBase,
+        }}
+      >
+        <RocketOutlined style={{ marginRight: 10, color: palette.primary }} />
+        <span className="sm-brand" style={{ fontSize: 20 }}>
+          SunMao
+        </span>
+      </div>
+      <div
+        style={{
+          padding: '0 22px 14px',
+          color: palette.textTertiary,
+          fontSize: 12,
+        }}
+      >
+        持续集成 / 持续交付
+      </div>
+      <div style={{ overflowY: 'auto', maxHeight: 'calc(100vh - 125px)' }}>
+        <Menu
+          mode="inline"
+          selectedKeys={[getSelectedKey()]}
+          items={menuItems}
+          onClick={({ key }) => {
+            navigate(key);
+            onAfterClick?.();
+          }}
+          style={{ borderInlineEnd: 'none', background: 'transparent' }}
+        />
+      </div>
+    </>
+  );
+
+  const outerSpace = isMobile ? tokens.space.sm : tokens.space.md;
+
   return (
     <AntLayout
       style={{
         minHeight: '100vh',
-        padding: tokens.space.md,
-        gap: tokens.space.md,
+        padding: outerSpace,
+        gap: outerSpace,
       }}
     >
-      <Sider
-        width={230}
-        breakpoint="lg"
-        collapsedWidth={0}
-        style={{
-          ...glass,
-          borderRadius: tokens.radiusLg,
-          boxShadow: tokens.shadowSm,
-          overflow: 'hidden',
-        }}
-      >
-        <div
+      {!isMobile && (
+        <Sider
+          width={230}
           style={{
-            height: 60,
-            display: 'flex',
-            alignItems: 'center',
-            padding: '0 22px',
-            color: palette.textBase,
+            ...glass,
+            borderRadius: tokens.radiusLg,
+            boxShadow: tokens.shadowSm,
+            overflow: 'hidden',
           }}
         >
-          <RocketOutlined style={{ marginRight: 10, color: palette.primary }} />
-          <span className="sm-brand" style={{ fontSize: 20 }}>
-            SunMao
-          </span>
-        </div>
-        <div
-          style={{
-            padding: '0 22px 14px',
-            color: palette.textTertiary,
-            fontSize: 12,
-          }}
+          {renderNavContent()}
+        </Sider>
+      )}
+      {isMobile && (
+        <Drawer
+          placement="left"
+          open={navOpen}
+          onClose={() => setNavOpen(false)}
+          width={240}
+          closable={false}
+          styles={{ body: { padding: 0 } }}
         >
-          持续集成 / 持续交付
-        </div>
-        {/* 菜单区独立滚动：矮窗口下不挤压品牌区（60 品牌区 + ~33 副标题 + 32 外层 padding） */}
-        <div style={{ overflowY: 'auto', maxHeight: 'calc(100vh - 125px)' }}>
-          <Menu
-            mode="inline"
-            selectedKeys={[getSelectedKey()]}
-            items={itemsWithBadge}
-            onClick={({ key }) => navigate(key)}
-            style={{ borderInlineEnd: 'none', background: 'transparent' }}
-          />
-        </div>
-      </Sider>
-      <AntLayout style={{ gap: tokens.space.md, background: 'transparent' }}>
+          {renderNavContent(() => setNavOpen(false))}
+        </Drawer>
+      )}
+      <AntLayout style={{ gap: outerSpace, background: 'transparent', minWidth: 0 }}>
         <Header
           style={{
             ...glass,
@@ -220,33 +314,56 @@ const AppLayout: React.FC = () => {
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
-            padding: '0 22px',
+            gap: tokens.space.sm,
+            padding: isMobile ? '0 12px' : '0 22px',
           }}
         >
-          <Breadcrumb
-            items={breadcrumbItems}
-            style={{
-              fontSize: 14,
-              color: palette.textBase,
-              // 防长项目名挤压右侧用户菜单：限宽 + 单行省略
-              maxWidth: '70%',
-              overflow: 'hidden',
-              whiteSpace: 'nowrap',
-              textOverflow: 'ellipsis',
-            }}
-          />
+          <div style={{ display: 'flex', alignItems: 'center', gap: tokens.space.xs, minWidth: 0, flex: 1 }}>
+            {isMobile && (
+              <Button
+                type="text"
+                icon={<MenuOutlined />}
+                aria-label="打开导航"
+                onClick={() => setNavOpen(true)}
+                style={{ flex: 'none' }}
+              />
+            )}
+            <Breadcrumb
+              items={breadcrumbItems}
+              style={{
+                fontSize: 14,
+                color: palette.textBase,
+                maxWidth: isMobile ? '100%' : '70%',
+                overflow: 'hidden',
+                whiteSpace: 'nowrap',
+                textOverflow: 'ellipsis',
+              }}
+            />
+          </div>
           <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">
-            <Space style={{ cursor: 'pointer', color: palette.textSecondary }}>
-              <Avatar size="small" icon={<UserOutlined />} style={{ background: palette.primary }} />
-              <span style={{ fontSize: 13 }}>{username || '未登录'}</span>
-            </Space>
+            <Button
+              type="text"
+              style={{
+                color: palette.textSecondary,
+                padding: '4px 8px',
+                height: 'auto',
+                display: 'inline-flex',
+                alignItems: 'center',
+                flex: 'none',
+              }}
+            >
+              <Space size={6}>
+                <Avatar size="small" icon={<UserOutlined />} style={{ background: palette.primary }} />
+                <span style={{ fontSize: 13 }}>{displayName || username || '未登录'}</span>
+              </Space>
+            </Button>
           </Dropdown>
         </Header>
         <Content
           style={{
             ...glass,
             background: palette.glassBgStrong,
-            padding: tokens.space.lg,
+            padding: isMobile ? tokens.space.md : tokens.space.lg,
             borderRadius: tokens.radiusLg,
             boxShadow: tokens.shadowSm,
             overflow: 'auto',
@@ -255,6 +372,54 @@ const AppLayout: React.FC = () => {
           <Outlet />
         </Content>
       </AntLayout>
+
+      <Modal
+        title="修改个人密码"
+        open={pwdOpen}
+        onCancel={() => {
+          setPwdOpen(false);
+          pwdForm.resetFields();
+        }}
+        onOk={async () => {
+          const v = await pwdForm.validateFields();
+          pwdMut.mutate({ old_password: v.old_password, new_password: v.new_password });
+        }}
+        confirmLoading={pwdMut.isPending}
+      >
+        <Form form={pwdForm} layout="vertical">
+          <Form.Item name="old_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
+            <Input.Password />
+          </Form.Item>
+          <Form.Item
+            name="new_password"
+            label="新密码"
+            rules={[
+              { required: true, message: '请输入新密码' },
+              { min: 6, message: '密码至少 6 位' },
+            ]}
+          >
+            <Input.Password placeholder="至少 6 位字符" />
+          </Form.Item>
+          <Form.Item
+            name="confirm_password"
+            label="确认新密码"
+            dependencies={['new_password']}
+            rules={[
+              { required: true, message: '请再次输入新密码' },
+              ({ getFieldValue }) => ({
+                validator(_, value) {
+                  if (!value || getFieldValue('new_password') === value) {
+                    return Promise.resolve();
+                  }
+                  return Promise.reject(new Error('两次输入的密码不一致'));
+                },
+              }),
+            ]}
+          >
+            <Input.Password />
+          </Form.Item>
+        </Form>
+      </Modal>
     </AntLayout>
   );
 };

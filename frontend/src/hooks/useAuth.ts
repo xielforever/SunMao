@@ -1,31 +1,18 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { useAuthContext } from '../contexts/AuthContext';
 
-const TOKEN_KEY = 'sunmao_token';
-const USER_KEY = 'sunmao_user';
-
-export interface AuthState {
-  token: string | null;
-  username: string | null;
-  isAuthenticated: boolean;
-}
-
-export function useAuth(): AuthState & { logout: () => void } {
+export function useAuth() {
   const navigate = useNavigate();
-
-  const token = localStorage.getItem(TOKEN_KEY);
-  const username = localStorage.getItem(USER_KEY);
+  const ctx = useAuthContext();
 
   const logout = useCallback(() => {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_KEY);
+    ctx.clearSession();
     navigate('/login', { replace: true });
-  }, [navigate]);
+  }, [ctx, navigate]);
 
-  return useMemo(() => ({
-    token,
-    username,
-    isAuthenticated: !!token,
+  return {
+    ...ctx,
     logout,
-  }), [token, username, logout]);
+  };
 }

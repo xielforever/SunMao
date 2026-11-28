@@ -6,7 +6,7 @@
 //! - 支持 `upgrade`（`upgrade --install`）、`rollback`、`uninstall`、`template`
 //! - 敏感参数与凭据仅通过临时 Secret / 0600 临时文件传入，日志严格脱敏，执行后无条件清理
 
-use crate::clients::docker::{redact_docker_host, RuntimeChoice};
+use crate::clients::docker::{redact_docker_host, DockerAuthContext, RuntimeChoice};
 use crate::clients::kubernetes::{build_helm_pod, KubeClient, PodPhase};
 use crate::log_capture::LogCapture;
 use std::collections::BTreeMap;
@@ -512,6 +512,7 @@ pub async fn execute_in_kubernetes(
 /// 在本地或远程 Docker 中临时拉起指定版本的 Helm 容器执行
 pub async fn execute_in_docker(
     choice: &RuntimeChoice,
+    auth: Option<&DockerAuthContext>,
     params: &HelmDeployParams,
     log: &mut LogCapture,
 ) -> anyhow::Result<()> {
@@ -562,6 +563,9 @@ pub async fn execute_in_docker(
         cmd.env("DOCKER_HOST", docker_host);
     } else {
         cmd.env_remove("DOCKER_HOST");
+    }
+    if let Some(ctx) = auth {
+        ctx.apply_to_command(&mut cmd);
     }
     log.append(&format!(
         "[helm_deploy] Running temporary docker container (image: {}, release: {}/{})\n",

@@ -8,7 +8,8 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::{require_build, require_pipeline};
 use sunmao_shared::dto::{ApprovalRequest, BuildQuery, BuildResponse, BuildStepResponse, ListResponse, TriggerBuildRequest};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::{Build, BuildStep};
@@ -16,9 +17,11 @@ use sunmao_shared::models::{Build, BuildStep};
 /// GET /api/pipelines/:pipeline_id/builds
 pub async fn list(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(pipeline_id): Path<Uuid>,
     Query(query): Query<BuildQuery>,
 ) -> AppResult<Json<ListResponse<BuildResponse>>> {
+    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), pipeline_id, "project.read").await?;
     // 动态构建 COUNT 查询
     let mut count_qb = sqlx::QueryBuilder::new(
         "SELECT COUNT(*) FROM builds WHERE pipeline_id = "
@@ -96,8 +99,11 @@ pub async fn list(
 /// GET /api/builds/:id
 pub async fn get(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<BuildResponse>> {
+    require_build(&state.db, auth.as_ref().map(|e| &e.0), id, "project.read").await?;
+
     let build = sqlx::query_as::<_, Build>(
         "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at, params, resume_state, paused_step_order FROM builds WHERE id = $1"
     )
@@ -119,10 +125,12 @@ pub async fn get(
 /// POST /api/pipelines/:pipeline_id/trigger
 pub async fn trigger(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(pipeline_id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<TriggerBuildRequest>,
 ) -> AppResult<(StatusCode, Json<BuildResponse>)> {
+    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), pipeline_id, "build.trigger").await?;
     // 获取 pipeline 信息
     let pipeline = sqlx::query_as::<_, sunmao_shared::models::Pipeline>(
         "SELECT id, project_id, name, definition, version, created_at, updated_at FROM pipelines WHERE id = $1"
@@ -266,9 +274,11 @@ fn resolve_build_params(
 /// POST /api/builds/:id/cancel
 pub async fn cancel(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<Json<BuildResponse>> {
+    require_build(&state.db, auth.as_ref().map(|e| &e.0), id, "build.cancel").await?;
     let build = sqlx::query_as::<_, Build>(
         r#"UPDATE builds SET status = 'cancelled', finished_at = now()
            WHERE id = $1 AND status IN ('pending', 'running')
@@ -314,9 +324,11 @@ pub async fn cancel(
 /// POST /api/builds/:id/retry
 pub async fn retry(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<(StatusCode, Json<BuildResponse>)> {
+    require_build(&state.db, auth.as_ref().map(|e| &e.0), id, "build.trigger").await?;
     // 获取原构建信息
     let original = sqlx::query_as::<_, Build>(
         "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at, params, resume_state, paused_step_order FROM builds WHERE id = $1"
@@ -374,21 +386,23 @@ pub async fn retry(
 /// POST /api/builds/:id/approve
 pub async fn approve(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     body: Option<Json<ApprovalRequest>>,
 ) -> AppResult<Json<BuildResponse>> {
-    decide_approval(state, id, claims, body.map(|b| b.0).unwrap_or_default(), true).await
+    decide_approval(state, auth, id, claims, body.map(|b| b.0).unwrap_or_default(), true).await
 }
 
 /// POST /api/builds/:id/reject
 pub async fn reject(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     body: Option<Json<ApprovalRequest>>,
 ) -> AppResult<Json<BuildResponse>> {
-    decide_approval(state, id, claims, body.map(|b| b.0).unwrap_or_default(), false).await
+    decide_approval(state, auth, id, claims, body.map(|b| b.0).unwrap_or_default(), false).await
 }
 
 /// 审批决策共享逻辑（approve/reject）
@@ -397,11 +411,14 @@ pub async fn reject(
 /// worker 仅调度 status='pending' 的构建，因此在步骤置 success 之前 build 仍为 waiting，worker 不会提早续跑。
 async fn decide_approval(
     state: AppState,
+    auth: Option<Extension<AuthUser>>,
     id: Uuid,
     claims: Option<Extension<Claims>>,
     req: ApprovalRequest,
     approved: bool,
 ) -> AppResult<Json<BuildResponse>> {
+    require_build(&state.db, auth.as_ref().map(|e| &e.0), id, "build.approve").await?;
+
     // 1. 校验 build 处于 waiting
     let build = sqlx::query_as::<_, Build>(
         "SELECT id, pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, started_at, finished_at, created_at, params, resume_state, paused_step_order FROM builds WHERE id = $1"
@@ -429,21 +446,24 @@ async fn decide_approval(
         .map(|(n,)| n)
         .ok_or_else(|| sunmao_shared::AppError::Validation("no manual_approval step is waiting".into()))?;
 
-    // 3. 权限校验：若该步骤声明了 approvers，当前用户必须在列表内
+    // 3. 权限校验：若该步骤声明了 approvers，非超级管理员必须在列表内
+    let is_super_admin = auth.as_ref().map(|e| e.0.is_admin).unwrap_or(false);
     let current_user = claims.as_ref().map(|c| c.sub.clone());
     let approvers = load_step_approvers(&state, build.pipeline_id, &step_name).await;
-    if let Some(list) = &approvers {
-        if !list.is_empty() {
-            match &current_user {
-                Some(user) if list.contains(user) => {}
-                Some(user) => {
-                    return Err(sunmao_shared::AppError::Forbidden(format!(
-                        "user '{}' is not an approver for this step",
-                        user
-                    )));
+    if !is_super_admin {
+        if let Some(list) = &approvers {
+            if !list.is_empty() {
+                match &current_user {
+                    Some(user) if list.contains(user) => {}
+                    Some(user) => {
+                        return Err(sunmao_shared::AppError::Forbidden(format!(
+                            "user '{}' is not an approver for this step",
+                            user
+                        )));
+                    }
+                    // 未启用认证（无 claims）：开发模式放行
+                    None => {}
                 }
-                // 未启用认证（无 claims）：开发模式放行
-                None => {}
             }
         }
     }

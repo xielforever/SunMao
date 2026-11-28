@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::require_global;
 use sunmao_shared::error::AppResult;
 
 #[derive(Debug, Serialize)]
@@ -95,7 +96,11 @@ fn parse_files_json(value: serde_json::Value) -> BTreeMap<String, String> {
 }
 
 /// GET /api/helm-charts
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<HelmChartResponse>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> AppResult<Json<Vec<HelmChartResponse>>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.read")?;
     let rows = sqlx::query_as::<
         _,
         (
@@ -135,8 +140,10 @@ pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<HelmChart
 /// GET /api/helm-charts/:id
 pub async fn get(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<HelmChartResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.read")?;
     let row = sqlx::query_as::<
         _,
         (
@@ -177,9 +184,11 @@ pub async fn get(
 /// POST /api/helm-charts
 pub async fn create(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreateHelmChartRequest>,
 ) -> AppResult<(StatusCode, Json<HelmChartResponse>)> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
     validate_helm_chart_input(&req.name, &req.files)
         .map_err(sunmao_shared::AppError::Validation)?;
 
@@ -255,10 +264,12 @@ pub async fn create(
 /// PUT /api/helm-charts/:id
 pub async fn update(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<UpdateHelmChartRequest>,
 ) -> AppResult<Json<HelmChartResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
     let existing = sqlx::query_as::<_, (String, String, String, serde_json::Value)>(
         "SELECT name, version, description, files FROM helm_charts WHERE id = $1",
     )
@@ -342,9 +353,11 @@ pub async fn update(
 /// DELETE /api/helm-charts/:id
 pub async fn remove(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
     let result = sqlx::query("DELETE FROM helm_charts WHERE id = $1")
         .bind(id)
         .execute(&state.db)

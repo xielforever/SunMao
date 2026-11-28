@@ -4,8 +4,8 @@ import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Ca
 import { ApiOutlined, PlusOutlined } from '@ant-design/icons';
 import { getCredentials, createCredential, deleteCredential } from '../api/credentials';
 import { testGiteeConnection } from '../api/gitee';
-import { getExecutionEnvironments, createExecutionEnvironment, deleteExecutionEnvironment } from '../api/environments';
-import type { Credential, ExecutionEnvironment } from '../types';
+import { useAuth } from '../hooks/useAuth';
+import type { Credential } from '../types';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
 
@@ -15,6 +15,7 @@ const credTypeLabels: Record<string, string> = {
   swr_auth: 'SWR 认证',
   kubeconfig: 'Kubeconfig',
   ssh_key: 'SSH 密钥',
+  docker_tls: 'Docker TLS 证书',
 };
 
 const credTypeTones: Record<string, ToneName> = {
@@ -23,20 +24,20 @@ const credTypeTones: Record<string, ToneName> = {
   swr_auth: 'blue',
   kubeconfig: 'purple',
   ssh_key: 'teal',
+  docker_tls: 'green',
 };
 
 const Settings: React.FC = () => {
   const queryClient = useQueryClient();
+  const { hasGlobalPerm } = useAuth();
+  const canManage = hasGlobalPerm('credential.manage');
+
   const [modalOpen, setModalOpen] = useState(false);
   const [credType, setCredType] = useState('swr_auth');
   const [page, setPage] = useState(1);
   const [form] = Form.useForm();
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
   const [testingDraft, setTestingDraft] = useState(false);
-
-  const [envOpen, setEnvOpen] = useState(false);
-  const [envForm] = Form.useForm();
-  const [envKind, setEnvKind] = useState<'local_docker' | 'remote_docker'>('local_docker');
 
   const { data, isLoading } = useQuery({
     queryKey: ['credentials', page],
@@ -48,6 +49,7 @@ const Settings: React.FC = () => {
     onSuccess: () => {
       message.success('凭证创建成功');
       queryClient.invalidateQueries({ queryKey: ['credentials'] });
+      queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
       setModalOpen(false);
       form.resetFields();
       setCredType('swr_auth');
@@ -60,31 +62,7 @@ const Settings: React.FC = () => {
     onSuccess: () => {
       message.success('凭证已删除');
       queryClient.invalidateQueries({ queryKey: ['credentials'] });
-    },
-    onError: (e: Error) => message.error(e.message),
-  });
-
-  const { data: environments, isLoading: envLoading } = useQuery({
-    queryKey: ['execution-environments'],
-    queryFn: getExecutionEnvironments,
-  });
-
-  const createEnvMut = useMutation({
-    mutationFn: createExecutionEnvironment,
-    onSuccess: () => {
-      message.success('执行环境已登记');
-      queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
-      setEnvOpen(false);
-      envForm.resetFields();
-    },
-    onError: (e: Error) => message.error(e.message),
-  });
-
-  const deleteEnvMut = useMutation({
-    mutationFn: deleteExecutionEnvironment,
-    onSuccess: () => {
-      message.success('执行环境已删除');
-      queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
+      queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
     },
     onError: (e: Error) => message.error(e.message),
   });
@@ -114,7 +92,7 @@ const Settings: React.FC = () => {
       title: '类型',
       dataIndex: 'cred_type',
       key: 'cred_type',
-      width: 140,
+      width: 150,
       render: (t: string) => (
         <Tag bordered={false} style={tintStyle(credTypeTones[t] || 'gray')}>
           {credTypeLabels[t] || t}
@@ -128,47 +106,51 @@ const Settings: React.FC = () => {
       width: 180,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
-    {
-      title: '操作',
-      key: 'actions',
-      width: 200,
-      render: (_: unknown, record: Credential) => (
-        <Space>
-          {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
-            <Button
-              size="small"
-              icon={<ApiOutlined />}
-              loading={Boolean(testingIds[record.id])}
-              onClick={async () => {
-                setTestingIds((prev) => ({ ...prev, [record.id]: true }));
-                try {
-                  const result = await testGiteeConnection({ credential_id: record.id });
-                  if (result.ok) {
-                    message.success(result.message);
-                    queryClient.invalidateQueries({ queryKey: ['credentials'] });
-                  } else message.error(result.message);
-                } catch (e: unknown) {
-                  message.error(e instanceof Error ? e.message : '连接测试失败');
-                } finally {
-                  setTestingIds((prev) => {
-                    const next = { ...prev };
-                    delete next[record.id];
-                    return next;
-                  });
-                }
-              }}
-            >
-              测试连接
-            </Button>
-          )}
-          <Popconfirm title="确认删除该凭证？" onConfirm={() => deleteMut.mutate(record.id)}>
-            <Button size="small" danger>
-              删除
-            </Button>
-          </Popconfirm>
-        </Space>
-      ),
-    },
+    ...(canManage
+      ? [
+          {
+            title: '操作',
+            key: 'actions',
+            width: 200,
+            render: (_: unknown, record: Credential) => (
+              <Space>
+                {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
+                  <Button
+                    size="small"
+                    icon={<ApiOutlined />}
+                    loading={Boolean(testingIds[record.id])}
+                    onClick={async () => {
+                      setTestingIds((prev) => ({ ...prev, [record.id]: true }));
+                      try {
+                        const result = await testGiteeConnection({ credential_id: record.id });
+                        if (result.ok) {
+                          message.success(result.message);
+                          queryClient.invalidateQueries({ queryKey: ['credentials'] });
+                        } else message.error(result.message);
+                      } catch (e: unknown) {
+                        message.error(e instanceof Error ? e.message : '连接测试失败');
+                      } finally {
+                        setTestingIds((prev) => {
+                          const next = { ...prev };
+                          delete next[record.id];
+                          return next;
+                        });
+                      }
+                    }}
+                  >
+                    测试连接
+                  </Button>
+                )}
+                <Popconfirm title="确认删除该凭证？" onConfirm={() => deleteMut.mutate(record.id)}>
+                  <Button size="small" danger>
+                    删除
+                  </Button>
+                </Popconfirm>
+              </Space>
+            ),
+          },
+        ]
+      : []),
   ];
 
   const handleFinish = (values: Record<string, string>) => {
@@ -180,9 +162,11 @@ const Settings: React.FC = () => {
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
-          新建凭证
-        </Button>
+        {canManage && (
+          <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
+            新建凭证
+          </Button>
+        )}
       </div>
 
       <Card className="sm-glass" size="small">
@@ -206,6 +190,7 @@ const Settings: React.FC = () => {
       <Modal
         title="新建凭证"
         open={modalOpen}
+        width={620}
         onCancel={() => {
           setModalOpen(false);
           form.resetFields();
@@ -222,7 +207,9 @@ const Settings: React.FC = () => {
                   ? 'github-token'
                   : credType === 'gitee_token'
                     ? 'gitee-token'
-                    : 'swr-auth'
+                    : credType === 'docker_tls'
+                      ? 'edge-docker-tls'
+                      : 'swr-auth'
               }
             />
           </Form.Item>
@@ -286,102 +273,34 @@ const Settings: React.FC = () => {
 
           {credType === 'kubeconfig' && (
             <Form.Item name="content" label="Kubeconfig 内容" rules={[{ required: true }]}>
-              <Input.TextArea rows={6} />
+              <Input.TextArea rows={6} className="sm-mono" />
             </Form.Item>
           )}
 
           {credType === 'ssh_key' && (
             <>
               <Form.Item name="private_key" label="SSH 私钥" rules={[{ required: true }]}>
-                <Input.TextArea rows={6} placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
+                <Input.TextArea rows={6} className="sm-mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
               </Form.Item>
               <Form.Item name="passphrase" label="私钥口令（可选）">
                 <Input.Password />
               </Form.Item>
             </>
           )}
-        </Form>
-      </Modal>
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: `${tokens.space.lg}px 0 ${tokens.space.md}px` }}>
-        <h2 className="sm-page-title" style={{ margin: 0 }}>执行环境</h2>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setEnvOpen(true)}>
-          登记环境
-        </Button>
-      </div>
-      <Card className="sm-glass" size="small">
-        <Table
-          rowKey="id"
-          scroll={{ x: 'max-content' }}
-          loading={envLoading}
-          dataSource={environments}
-          pagination={false}
-          columns={[
-            { title: '名称', dataIndex: 'name', key: 'name' },
-            {
-              title: '种类',
-              dataIndex: 'kind',
-              key: 'kind',
-              render: (kind: string) => kind === 'remote_docker' ? '远程 Docker' : '本地 Docker',
-            },
-            { title: 'DOCKER_HOST', dataIndex: 'docker_host', key: 'docker_host', render: (v: string | null) => v || '本机' },
-            {
-              title: '默认',
-              dataIndex: 'is_default',
-              key: 'is_default',
-              render: (v: boolean) => v ? '是' : '',
-            },
-            {
-              title: '操作',
-              key: 'actions',
-              render: (_: unknown, record: ExecutionEnvironment) => (
-                <Popconfirm title="确认删除该执行环境？" onConfirm={() => deleteEnvMut.mutate(record.id)}>
-                  <Button size="small" danger>删除</Button>
-                </Popconfirm>
-              ),
-            },
-          ]}
-        />
-      </Card>
-      <Modal
-        title="登记 Docker 执行环境"
-        open={envOpen}
-        onCancel={() => setEnvOpen(false)}
-        onOk={() => envForm.submit()}
-        confirmLoading={createEnvMut.isPending}
-      >
-        <Form
-          form={envForm}
-          layout="vertical"
-          onFinish={(values: { name: string; kind: 'local_docker' | 'remote_docker'; docker_host?: string; is_default?: boolean }) => {
-            createEnvMut.mutate({
-              name: values.name,
-              kind: values.kind,
-              docker_host: values.docker_host,
-              is_default: values.is_default,
-            });
-          }}
-        >
-          <Form.Item name="name" label="名称" rules={[{ required: true }]}>
-            <Input placeholder="edge" />
-          </Form.Item>
-          <Form.Item name="kind" label="种类" initialValue="local_docker" rules={[{ required: true }]}>
-            <Select
-              onChange={(value) => setEnvKind(value)}
-              options={[
-                { value: 'local_docker', label: '本地 Docker' },
-                { value: 'remote_docker', label: '远程 Docker' },
-              ]}
-            />
-          </Form.Item>
-          {envKind === 'remote_docker' && (
-            <Form.Item name="docker_host" label="DOCKER_HOST" rules={[{ required: true }]}>
-              <Input placeholder="tcp://10.0.0.8:2376" />
-            </Form.Item>
+          {credType === 'docker_tls' && (
+            <>
+              <Form.Item name="ca_cert" label="CA 证书 (ca.pem)" rules={[{ required: true }]}>
+                <Input.TextArea rows={4} className="sm-mono" placeholder="-----BEGIN CERTIFICATE-----" />
+              </Form.Item>
+              <Form.Item name="client_cert" label="客户端证书 (cert.pem)" rules={[{ required: true }]}>
+                <Input.TextArea rows={4} className="sm-mono" placeholder="-----BEGIN CERTIFICATE-----" />
+              </Form.Item>
+              <Form.Item name="client_key" label="客户端私钥 (key.pem)" rules={[{ required: true }]}>
+                <Input.TextArea rows={4} className="sm-mono" placeholder="-----BEGIN RSA PRIVATE KEY-----" />
+              </Form.Item>
+            </>
           )}
-          <Form.Item name="is_default" label="作为 Docker 档的默认项" initialValue={false}>
-            <Select options={[{ value: true, label: '是' }, { value: false, label: '否' }]} />
-          </Form.Item>
         </Form>
       </Modal>
     </div>

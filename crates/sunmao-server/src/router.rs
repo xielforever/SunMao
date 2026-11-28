@@ -6,7 +6,7 @@ use crate::app_state::AppState;
 use crate::handlers;
 use crate::middleware;
 use axum::http::{header, Method};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::Router;
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
@@ -17,14 +17,23 @@ use tower_http::trace::TraceLayer;
 pub fn create_router(state: AppState) -> Router {
     // API 路由
     let api_routes = Router::new()
-        // 项目管理
+        // 认证用户与个人改密
+        .route("/auth/me", get(handlers::auth::me))
+        .route("/auth/change-password", post(handlers::auth::change_password))
+        // 用户管理与全局权限矩阵
+        .route("/users", get(handlers::users::list).post(handlers::users::create))
+        .route("/users/options", get(handlers::users::options))
+        .route("/users/{id}", put(handlers::users::update).delete(handlers::users::remove))
+        .route("/users/{id}/reset-password", post(handlers::users::reset_password))
+        // 项目管理与项目级权限矩阵
         .route("/projects", get(handlers::projects::list).post(handlers::projects::create))
         .route("/projects/{id}", get(handlers::projects::get).put(handlers::projects::update).delete(handlers::projects::remove))
+        .route("/projects/{id}/permissions", get(handlers::project_permissions::get).put(handlers::project_permissions::update))
         // Pipeline 管理
         .route("/projects/{project_id}/pipelines", get(handlers::pipelines::list).post(handlers::pipelines::create))
         .route("/pipelines/{id}", get(handlers::pipelines::get).put(handlers::pipelines::update).delete(handlers::pipelines::remove))
-                // DSL: 静态校验（编辑器实时校验，无副作用）
-                .route("/pipelines/validate", post(handlers::pipelines::validate))
+        // DSL: 静态校验（编辑器实时校验，无副作用）
+        .route("/pipelines/validate", post(handlers::pipelines::validate))
         // 构建管理
         .route("/pipelines/{pipeline_id}/builds", get(handlers::builds::list))
         .route("/pipelines/{pipeline_id}/trigger", post(handlers::builds::trigger))
@@ -34,11 +43,14 @@ pub fn create_router(state: AppState) -> Router {
         .route("/builds/{id}/approve", post(handlers::builds::approve))
         .route("/builds/{id}/reject", post(handlers::builds::reject))
         .route("/builds/{id}/logs", get(handlers::logs::stream_logs))
-        // 凭证管理
+        // 凭证与执行环境管理
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
         .route("/credentials/{id}", delete(handlers::credentials::remove))
         .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))
-        .route("/execution-environments/{id}", delete(handlers::environments::remove))
+        .route("/execution-environments/capabilities", get(handlers::environments::capabilities))
+        .route("/execution-environments/test", post(handlers::environments::test_draft))
+        .route("/execution-environments/{id}", put(handlers::environments::update).delete(handlers::environments::remove))
+        .route("/execution-environments/{id}/test", post(handlers::environments::test_existing))
         // 模板管理
         .route("/templates", get(handlers::templates::list).post(handlers::templates::create))
         .route("/templates/{id}", delete(handlers::templates::remove))

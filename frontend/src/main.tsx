@@ -1,6 +1,12 @@
 import React from 'react';
 import ReactDOM from 'react-dom/client';
+import dayjs from 'dayjs';
+import relativeTime from 'dayjs/plugin/relativeTime';
+import 'dayjs/locale/zh-cn';
 import App from './App';
+
+dayjs.extend(relativeTime);
+dayjs.locale('zh-cn');
 // Web 字体（自托管，不依赖外部 CDN）—— 后期接 CDN 见 styles/fonts.css
 // Inter：拉丁/数字（可变字重，神似 SF Pro）—— 正文/UI
 import '@fontsource-variable/inter';

@@ -1,18 +1,30 @@
 //! 待审批构建列表 API
 
 use axum::extract::State;
-use axum::Json;
+use axum::{Extension, Json};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::middleware::auth::AuthUser;
+use crate::middleware::rbac::visible_project_ids;
 use sunmao_shared::dto::PendingApprovalItem;
 use sunmao_shared::error::AppResult;
 
 /// GET /api/approvals
 ///
-/// 返回所有等待人工审批的构建列表（status='waiting'），
+/// 返回当前用户可见项目下等待人工审批的构建列表（status='waiting'），
 /// 包含项目/管道名称、等待步骤信息（step_name / prompt / approvers / waiting_since）。
-pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<PendingApprovalItem>>> {
+pub async fn list(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+) -> AppResult<Json<Vec<PendingApprovalItem>>> {
+    let visible = visible_project_ids(&state.db, auth.as_ref().map(|e| &e.0)).await?;
+    if let Some(ref ids) = visible {
+        if ids.is_empty() {
+            return Ok(Json(vec![]));
+        }
+    }
+
     // 查询等待审批的构建及关联信息
     #[derive(Debug, sqlx::FromRow)]
     struct ApprovalRow {
@@ -30,31 +42,60 @@ pub async fn list(State(state): State<AppState>) -> AppResult<Json<Vec<PendingAp
         pipeline_definition: serde_json::Value,
     }
 
-    let rows = sqlx::query_as::<_, ApprovalRow>(
-        r#"SELECT
-            b.id AS build_id,
-            b.pipeline_id,
-            p.id AS project_id,
-            b.number,
-            b.branch,
-            b.triggered_by,
-            b.created_at,
-            pl.name AS pipeline_name,
-            p.name AS project_name,
-            s.step_name,
-            s.started_at AS waiting_since,
-            pl.definition AS pipeline_definition
-           FROM builds b
-           JOIN pipelines pl ON pl.id = b.pipeline_id
-           JOIN projects p ON p.id = pl.project_id
-           JOIN build_steps s ON s.build_id = b.id
-             AND s.step_type = 'manual_approval'
-             AND s.status = 'waiting'
-           WHERE b.status = 'waiting'
-           ORDER BY s.started_at ASC"#
-    )
-    .fetch_all(&state.db)
-    .await?;
+    let rows = if let Some(ref ids) = visible {
+        sqlx::query_as::<_, ApprovalRow>(
+            r#"SELECT
+                b.id AS build_id,
+                b.pipeline_id,
+                p.id AS project_id,
+                b.number,
+                b.branch,
+                b.triggered_by,
+                b.created_at,
+                pl.name AS pipeline_name,
+                p.name AS project_name,
+                s.step_name,
+                s.started_at AS waiting_since,
+                pl.definition AS pipeline_definition
+               FROM builds b
+               JOIN pipelines pl ON pl.id = b.pipeline_id
+               JOIN projects p ON p.id = pl.project_id
+               JOIN build_steps s ON s.build_id = b.id
+                 AND s.step_type = 'manual_approval'
+                 AND s.status = 'waiting'
+               WHERE b.status = 'waiting' AND p.id = ANY($1)
+               ORDER BY s.started_at ASC"#,
+        )
+        .bind(ids)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as::<_, ApprovalRow>(
+            r#"SELECT
+                b.id AS build_id,
+                b.pipeline_id,
+                p.id AS project_id,
+                b.number,
+                b.branch,
+                b.triggered_by,
+                b.created_at,
+                pl.name AS pipeline_name,
+                p.name AS project_name,
+                s.step_name,
+                s.started_at AS waiting_since,
+                pl.definition AS pipeline_definition
+               FROM builds b
+               JOIN pipelines pl ON pl.id = b.pipeline_id
+               JOIN projects p ON p.id = pl.project_id
+               JOIN build_steps s ON s.build_id = b.id
+                 AND s.step_type = 'manual_approval'
+                 AND s.status = 'waiting'
+               WHERE b.status = 'waiting'
+               ORDER BY s.started_at ASC"#,
+        )
+        .fetch_all(&state.db)
+        .await?
+    };
 
     let items = rows.into_iter().map(|row| {
         // 从 pipeline definition 中提取 prompt 与 approvers

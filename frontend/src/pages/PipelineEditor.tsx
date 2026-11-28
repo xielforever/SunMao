@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch } from 'antd';
+import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch, AutoComplete, Tag } from 'antd';
 import {
   SaveOutlined, ArrowLeftOutlined, BookOutlined, FileTextOutlined,
   CloudUploadOutlined, EyeOutlined, CodeOutlined, PlusOutlined, DeleteOutlined,
@@ -9,6 +9,7 @@ import {
 import * as yaml from 'js-yaml';
 import { getPipeline, createPipeline, updatePipeline, validatePipelineYaml } from '../api/pipelines';
 import { getTemplates, createTemplate } from '../api/templates';
+import { getExecutionEnvironments } from '../api/environments';
 import { usePipelineEditor } from '../hooks/usePipelineEditor';
 import YamlEditor from '../components/YamlEditor';
 import PipelineCanvas from '../components/PipelineCanvas';
@@ -148,6 +149,49 @@ const PipelineEditor: React.FC = () => {
     enabled: isNew,
   });
 
+  const { data: registeredEnvs } = useQuery({
+    queryKey: ['execution-environments'],
+    queryFn: getExecutionEnvironments,
+    retry: false,
+  });
+
+  const envOptions = [
+    {
+      label: '内置档位',
+      options: [
+        { value: 'kubernetes', label: 'kubernetes（当前 K8s 集群）' },
+        { value: 'local_docker', label: 'local_docker（本机 Docker）' },
+        { value: 'host', label: 'host（宿主机直跑）' },
+      ],
+    },
+    ...(registeredEnvs && registeredEnvs.length > 0
+      ? [
+          {
+            label: '已登记执行环境',
+            options: registeredEnvs
+              .filter((e) => e.enabled !== false)
+              .map((e) => ({
+                value: e.name,
+                label: (
+                  <Space size={6}>
+                    <span>{e.name}</span>
+                    <Tag style={{ margin: 0, fontSize: 11 }}>
+                      {e.kind === 'kubernetes'
+                        ? 'K8s'
+                        : e.kind === 'remote_docker'
+                          ? `远程Docker(${e.auth_mode || 'none'})`
+                          : '本地Docker'}
+                    </Tag>
+                    {e.last_test_ok === true && <Tag color="green" style={{ margin: 0, fontSize: 11 }}>连通</Tag>}
+                    {e.last_test_ok === false && <Tag color="red" style={{ margin: 0, fontSize: 11 }}>异常</Tag>}
+                  </Space>
+                ),
+              })),
+          },
+        ]
+      : []),
+  ];
+
   const saveTemplateMut = useMutation({
     mutationFn: (values: { name: string; description?: string; category?: string }) => {
       const content = tab === 'yaml' ? yamlContent : editor.toYaml();
@@ -245,8 +289,8 @@ const PipelineEditor: React.FC = () => {
     const values = paramForm.getFieldsValue();
     if (values.params) {
       values.params.forEach((p: any) => {
-        if (p.type === 'bool' && p.default !== undefined) {
-          // keep as string for storage
+        if (p && p.type !== 'choice') {
+          delete p.options;
         }
       });
       // @ts-ignore
@@ -267,7 +311,7 @@ const PipelineEditor: React.FC = () => {
     const values = envForm.getFieldsValue();
     const env: Record<string, string> = {};
     (values.entries || []).forEach(([k, v]: [string, string]) => {
-      if (k.trim()) env[k.trim()] = v;
+      if (k && k.trim()) env[k.trim()] = v ?? '';
     });
     editor.updateMeta('env', Object.keys(env).length > 0 ? env : undefined);
     setEnvEditing(false);
@@ -301,20 +345,29 @@ const PipelineEditor: React.FC = () => {
 
       {/* Pipeline name */}
       {editor.pipelineDef && (
-        <div style={{ marginBottom: 8, flexShrink: 0 }}>
+        <div style={{ marginBottom: 8, flexShrink: 0, display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <Input
             placeholder="管道名称"
             size="small"
-            style={{ maxWidth: 400 }}
+            style={{ maxWidth: 360 }}
             value={editor.pipelineDef.name}
             onChange={(e) => editor.updateMeta('name', e.target.value)}
           />
-          <Input
-            placeholder="执行环境：留空跟随 SunMao 部署环境，或填写本地/远程 Docker 名称"
+          <AutoComplete
+            allowClear
             size="small"
-            style={{ maxWidth: 520, marginLeft: 8 }}
+            style={{ width: 460, maxWidth: '100%' }}
+            placeholder="执行环境：留空跟随 SunMao 部署环境，或选择/输入环境名"
+            options={envOptions}
             value={editor.pipelineDef.environment || ''}
-            onChange={(e) => editor.updateMeta('environment', e.target.value.trim() ? e.target.value : undefined)}
+            filterOption={(input, option) =>
+              Boolean(
+                option &&
+                  'value' in option &&
+                  String(option.value ?? '').toLowerCase().includes(input.toLowerCase()),
+              )
+            }
+            onChange={(val) => editor.updateMeta('environment', val?.trim() ? val : undefined)}
           />
         </div>
       )}
@@ -379,7 +432,17 @@ const PipelineEditor: React.FC = () => {
         </div>
       ) : (
         /* YAML Tab: Full Monaco editor */
-        <div style={{ flex: 1, overflow: 'hidden', borderRadius: tokens.radius, border: `1px solid ${palette.glassBorder}` }}>
+        <div
+          style={{
+            flex: 1,
+            minHeight: 400,
+            display: 'flex',
+            flexDirection: 'column',
+            overflow: 'hidden',
+            borderRadius: tokens.radius,
+            border: `1px solid ${palette.glassBorder}`,
+          }}
+        >
           <YamlEditor
             value={yamlContent}
             onChange={(v) => setYamlContent(v || '')}
@@ -489,8 +552,17 @@ const PipelineEditor: React.FC = () => {
                       <Form.Item {...rest} name={[name, 'description']} style={{ marginBottom: 0 }}>
                         <Input placeholder="参数说明" size="small" />
                       </Form.Item>
-                      <Form.Item {...rest} name={[name, 'options']} style={{ marginBottom: 0 }}>
-                        <Select mode="tags" size="small" placeholder="choice 选项（逗号分隔）" tokenSeparators={[',']} />
+                      <Form.Item
+                        noStyle
+                        shouldUpdate={(prev, cur) => prev?.params?.[name]?.type !== cur?.params?.[name]?.type}
+                      >
+                        {({ getFieldValue }) =>
+                          getFieldValue(['params', name, 'type']) === 'choice' ? (
+                            <Form.Item {...rest} name={[name, 'options']} style={{ marginBottom: 0 }}>
+                              <Select mode="tags" size="small" placeholder="choice 选项（逗号分隔）" tokenSeparators={[',']} />
+                            </Form.Item>
+                          ) : null
+                        }
                       </Form.Item>
                     </Space>
                   </Card>
@@ -505,21 +577,39 @@ const PipelineEditor: React.FC = () => {
       </Modal>
 
       {/* Env Editor Modal */}
-      <Modal title="环境变量" open={envEditing} onCancel={() => setEnvEditing(false)} onOk={saveEnv} width={500}>
+      <Modal title="环境变量" open={envEditing} onCancel={() => setEnvEditing(false)} onOk={saveEnv} width={760}>
         <Form form={envForm} layout="vertical" initialValues={{ entries: [] }}>
           <Form.List name="entries">
             {(fields, { add, remove }) => (
               <div>
                 {fields.map(({ key, name, ...rest }) => (
-                  <Space key={key} style={{ marginBottom: 6, width: '100%' }}>
-                    <Form.Item {...rest} name={[name, 0]} rules={[{ required: true }]} style={{ marginBottom: 0, width: 140 }}>
-                      <Input placeholder="KEY" size="small" />
+                  <div
+                    key={key}
+                    style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}
+                  >
+                    <Form.Item
+                      {...rest}
+                      name={[name, 0]}
+                      rules={[{ required: true }]}
+                      style={{ marginBottom: 0, flex: '0 0 35%' }}
+                    >
+                      <Input placeholder="KEY" size="small" className="sm-mono" />
                     </Form.Item>
-                    <Form.Item {...rest} name={[name, 1]} style={{ marginBottom: 0, width: 240 }}>
-                      <Input placeholder="value" size="small" />
+                    <Form.Item
+                      {...rest}
+                      name={[name, 1]}
+                      style={{ marginBottom: 0, flex: 1, minWidth: 0 }}
+                    >
+                      <Input placeholder="value" size="small" className="sm-mono" />
                     </Form.Item>
-                    <Button size="small" icon={<DeleteOutlined />} danger onClick={() => remove(name)} />
-                  </Space>
+                    <Button
+                      size="small"
+                      icon={<DeleteOutlined />}
+                      danger
+                      style={{ flex: 'none' }}
+                      onClick={() => remove(name)}
+                    />
+                  </div>
                 ))}
                 <Button type="dashed" onClick={() => add() as any} icon={<PlusOutlined />} block>
                   添加变量

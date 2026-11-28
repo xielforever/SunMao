@@ -124,6 +124,9 @@ pub fn encrypt_sensitive_fields(
                 || key_lower.contains("token")
                 || key_lower.contains("secret")
                 || key_lower.contains("private_key")
+                || key_lower.contains("client_key")
+                || key_lower.contains("tls_key")
+                || key_lower.contains("key_pem")
                 || key_lower.contains("passphrase")
                 || key_lower.contains("kubeconfig")
             {
@@ -166,6 +169,21 @@ mod tests {
 
     fn test_key() -> [u8; 32] {
         [42u8; 32]
+    }
+
+    #[test]
+    fn test_encrypt_decrypt_docker_tls_client_key() {
+        let key = test_key();
+        let mut data = serde_json::json!({
+            "ca_cert": "CA-CERT",
+            "client_cert": "CLIENT-CERT",
+            "client_key": "SUPER-SECRET-KEY",
+        });
+        encrypt_sensitive_fields(&mut data, &key).unwrap();
+        assert_eq!(data["ca_cert"], "CA-CERT");
+        assert!(data["client_key"].as_str().unwrap().starts_with("enc:"));
+        decrypt_sensitive_fields(&mut data, &key).unwrap();
+        assert_eq!(data["client_key"], "SUPER-SECRET-KEY");
     }
 
     #[test]

@@ -167,7 +167,7 @@ export const antdTheme: ThemeConfig = {
     colorBorderSecondary: palette.border,
     colorBgLayout: palette.bgLayout,
     colorBgContainer: palette.bgContainer,
-    colorBgElevated: palette.bgElevated,
+    colorBgElevated: '#ffffff',
 
     fontFamily: tokens.fontFamily,
     fontSize: 14,
@@ -241,8 +241,12 @@ export const antdTheme: ThemeConfig = {
     },
     Modal: {
       borderRadiusLG: tokens.radiusLg,
-      contentBg: palette.glassBgStrong,
-      headerBg: 'transparent',
+      contentBg: '#ffffff',
+      headerBg: '#ffffff',
+    },
+    Tooltip: {
+      colorBgSpotlight: 'rgba(29, 29, 31, 0.92)',
+      colorTextLightSolid: '#ffffff',
     },
   },
 };

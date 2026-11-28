@@ -1,21 +1,64 @@
 import React from 'react';
-import { useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Space, message, Popconfirm, Descriptions, Card, Modal, Form, Input, Select, Switch, Typography } from 'antd';
-import { PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  App,
+  AutoComplete,
+  Button,
+  Card,
+  Dropdown,
+  Empty,
+  Form,
+  Grid,
+  Input,
+  Modal,
+  Select,
+  Space,
+  Spin,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+  Tooltip,
+  Typography,
+  message,
+} from 'antd';
+import type { MenuProps } from 'antd';
+import { EditOutlined, MoreOutlined, PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { getProject } from '../api/projects';
 import { getPipelines, triggerBuild, deletePipeline } from '../api/pipelines';
 import { getBranches } from '../api/gitee';
+import { getProjectPermissions } from '../api/users';
+import { useAuth } from '../hooks/useAuth';
+import ProjectFormModal from '../components/ProjectFormModal';
+import ProjectPermissionsPanel from '../components/ProjectPermissionsPanel';
+import LastBuildCell from '../components/LastBuildCell';
 import { tokens } from '../theme';
 import type { Pipeline, ParamDef } from '../types';
 import dayjs from 'dayjs';
+
+const RUNNING_STATUSES = new Set(['running', 'pending', 'waiting']);
+const ALL_PROJECT_PERMS = [
+  'project.read',
+  'project.configure',
+  'project.delete',
+  'pipeline.manage',
+  'build.trigger',
+  'build.cancel',
+  'build.approve',
+];
 
 const PipelineDetail: React.FC = () => {
   const { projectId } = useParams<{ projectId: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { modal } = App.useApp();
+  const { isAdmin } = useAuth();
+  const screens = Grid.useBreakpoint();
   const [triggerForm] = Form.useForm();
   const [triggerTarget, setTriggerTarget] = React.useState<Pipeline | null>(null);
+  const [editProjectOpen, setEditProjectOpen] = React.useState(false);
+  const [keyword, setKeyword] = React.useState('');
   const [page, setPage] = React.useState(1);
 
   const { data: project } = useQuery({
@@ -24,14 +67,32 @@ const PipelineDetail: React.FC = () => {
     enabled: !!projectId,
   });
 
+  const { data: permsData, isError: permsError } = useQuery({
+    queryKey: ['project-permissions', projectId],
+    queryFn: () => getProjectPermissions(projectId!),
+    enabled: !!projectId,
+    retry: false,
+  });
+
+  const myPerms = permsData?.my_permissions ?? (permsError || isAdmin ? ALL_PROJECT_PERMS : ['project.read']);
+  const canConfigure = myPerms.includes('project.configure');
+  const canManagePipeline = myPerms.includes('pipeline.manage');
+  const canTriggerBuild = myPerms.includes('build.trigger');
+
   const { data: pipelinesData, isLoading } = useQuery({
     queryKey: ['pipelines', projectId, page],
     queryFn: () => getPipelines(projectId!, page),
     enabled: !!projectId,
+    refetchInterval: (q) =>
+      q.state.data?.items?.some((p) => RUNNING_STATUSES.has(p.last_build?.status ?? '')) ? 10_000 : false,
   });
 
-  // 远端分支列表
-  const { data: branches } = useQuery({
+  // 远端分支列表（GitHub / Gitee）
+  const {
+    data: branches,
+    isLoading: branchesLoading,
+    isError: branchesError,
+  } = useQuery({
     queryKey: ['gitee-branches', project?.repo_url, project?.credential_id],
     queryFn: () => getBranches(project!.repo_url, project?.credential_id),
     enabled: !!project?.repo_url && /github\.com|gitee\.com/i.test(project.repo_url),
@@ -48,7 +109,7 @@ const PipelineDetail: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
-  // 点击触发：有参数声明则弹表单，否则直接弹（都会显示分支选择）
+  // 点击触发：初始化默认参数与默认分支
   const onTrigger = (pipeline: Pipeline) => {
     triggerForm.resetFields();
     const initial: Record<string, string> = {};
@@ -62,18 +123,19 @@ const PipelineDetail: React.FC = () => {
     setTriggerTarget(pipeline);
   };
 
-  const submitTrigger = async () => {
+  const submitTrigger = async (values?: Record<string, unknown>) => {
     if (!triggerTarget) return;
-    const values = await triggerForm.validateFields();
+    const formValues = values ?? (await triggerForm.validateFields());
     const params: Record<string, string> = {};
-    for (const [k, v] of Object.entries(values)) {
+    for (const [k, v] of Object.entries(formValues)) {
       if (k === 'branch') continue;
       if (v === undefined || v === null) continue;
       params[k] = typeof v === 'boolean' ? String(v) : String(v);
     }
+    const branch = String(formValues.branch ?? '').trim() || project?.default_branch || 'master';
     triggerMut.mutate({
       pipelineId: triggerTarget.id,
-      branch: values.branch || project?.default_branch || 'master',
+      branch,
       params,
     });
   };
@@ -87,6 +149,7 @@ const PipelineDetail: React.FC = () => {
           name={p.name}
           label={p.name}
           tooltip={p.description}
+          extra={p.description}
           valuePropName="checked"
           getValueFromEvent={(checked: boolean) => String(checked)}
           getValueProps={(v) => ({ checked: v === 'true' || v === true })}
@@ -102,6 +165,7 @@ const PipelineDetail: React.FC = () => {
           name={p.name}
           label={p.name}
           tooltip={p.description}
+          extra={p.description}
           rules={p.required ? [{ required: true, message: `${p.name} 必填` }] : undefined}
         >
           <Select options={(p.options ?? []).map((o) => ({ label: o, value: o }))} allowClear={!p.required} />
@@ -114,9 +178,10 @@ const PipelineDetail: React.FC = () => {
         name={p.name}
         label={p.name}
         tooltip={p.description}
+        extra={p.description}
         rules={p.required ? [{ required: true, message: `${p.name} 必填` }] : undefined}
       >
-        <Input placeholder={p.default} />
+        <Input placeholder={p.default ?? '留空使用流水线默认'} />
       </Form.Item>
     );
   };
@@ -130,136 +195,329 @@ const PipelineDetail: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  const confirmDelete = (pipeline: Pipeline) => {
+    modal.confirm({
+      title: `删除管道「${pipeline.name}」？`,
+      content: '删除后该管道的构建历史将无法再从此处访问，此操作不可撤销。',
+      okText: '删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => deleteMut.mutateAsync(pipeline.id),
+    });
+  };
+
+  const noWrapCell = () => ({ style: { whiteSpace: 'nowrap' as const } });
+
+  const showEditInline = screens.md !== false;
+
   const columns = [
     {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
       render: (name: string, record: Pipeline) => (
-        <Typography.Link onClick={() => navigate(`/pipelines/${record.id}/edit`)}>{name}</Typography.Link>
+        <Link to={`/pipelines/${record.id}/builds`} style={{ fontWeight: 500 }}>
+          {name}
+        </Link>
       ),
+    },
+    {
+      title: '最近构建',
+      key: 'last_build',
+      width: 180,
+      render: (_: unknown, record: Pipeline) => <LastBuildCell build={record.last_build} />,
     },
     {
       title: '版本',
       dataIndex: 'version',
       key: 'version',
-      width: 60,
+      width: 70,
+      onHeaderCell: noWrapCell,
+      onCell: noWrapCell,
       render: (v: number) => <span className="sm-mono">{v}</span>,
     },
     {
-      title: '步骤数',
+      title: '步骤',
       key: 'steps',
-      width: 60,
+      width: 70,
+      onHeaderCell: noWrapCell,
+      onCell: noWrapCell,
       render: (_: unknown, record: Pipeline) => record.definition?.steps?.length ?? 0,
     },
     {
       title: '更新时间',
       dataIndex: 'updated_at',
       key: 'updated_at',
-      width: 150,
+      width: 160,
+      onHeaderCell: noWrapCell,
+      onCell: noWrapCell,
       render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
     },
     {
       title: '操作',
       key: 'actions',
-      width: 260,
-      render: (_: unknown, record: Pipeline) => (
-        <Space>
-          <Button
-            size="small"
-            type="primary"
-            icon={<PlayCircleOutlined />}
-            onClick={() => onTrigger(record)}
-            loading={triggerMut.isPending}
-          >
-            触发构建
-          </Button>
-          <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/builds`)}>
-            历史
-          </Button>
-          <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/edit`)}>
-            编辑
-          </Button>
-          <Popconfirm title="确认删除该管道？" onConfirm={() => deleteMut.mutate(record.id)}>
-            <Button size="small" danger>
-              删除
+      fixed: 'right' as const,
+      width: showEditInline ? 240 : 190,
+      render: (_: unknown, record: Pipeline) => {
+        const moreItems: MenuProps['items'] = [
+          ...(!showEditInline && canManagePipeline
+            ? [
+                {
+                  key: 'edit',
+                  label: '编辑',
+                  onClick: () => navigate(`/pipelines/${record.id}/edit`),
+                },
+              ]
+            : []),
+          ...(canManagePipeline
+            ? [
+                {
+                  key: 'delete',
+                  label: '删除',
+                  danger: true,
+                  onClick: () => confirmDelete(record),
+                },
+              ]
+            : []),
+        ];
+
+        return (
+          <Space size="small">
+            {canTriggerBuild && (
+              <Button
+                size="small"
+                type="primary"
+                icon={<PlayCircleOutlined />}
+                onClick={() => onTrigger(record)}
+              >
+                触发构建
+              </Button>
+            )}
+            <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/builds`)}>
+              历史
             </Button>
-          </Popconfirm>
-        </Space>
-      ),
+            {showEditInline && canManagePipeline && (
+              <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/edit`)}>
+                编辑
+              </Button>
+            )}
+            {moreItems.length > 0 && (
+              <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
+                <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+              </Dropdown>
+            )}
+          </Space>
+        );
+      },
     },
   ];
+
+  const trimmedKeyword = keyword.trim().toLowerCase();
+  const filteredPipelines = (pipelinesData?.items ?? []).filter((p) =>
+    trimmedKeyword ? p.name.toLowerCase().includes(trimmedKeyword) : true
+  );
+
+  const branchOptions = (branches ?? []).map((b: { name?: string } | string) => {
+    const name = typeof b === 'string' ? b : b.name || '';
+    return { value: name, label: name };
+  });
 
   return (
     <div>
       {project && (
         <Card size="small" className="sm-glass" style={{ marginBottom: tokens.space.md }}>
-          <Descriptions column={3} size="small">
-            <Descriptions.Item label="项目">{project.name}</Descriptions.Item>
-            <Descriptions.Item label="仓库">{project.repo_url}</Descriptions.Item>
-            <Descriptions.Item label="分支">{project.default_branch}</Descriptions.Item>
-          </Descriptions>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              justifyContent: 'space-between',
+              alignItems: 'flex-start',
+              gap: 12,
+            }}
+          >
+            <div style={{ minWidth: 0, flex: '1 1 240px' }}>
+              <h2 className="sm-page-title" style={{ margin: 0 }}>
+                {project.name}
+              </h2>
+              {project.description && (
+                <Typography.Text type="secondary" style={{ display: 'block', marginTop: 4 }}>
+                  {project.description}
+                </Typography.Text>
+              )}
+            </div>
+            {canConfigure && (
+              <Button icon={<EditOutlined />} onClick={() => setEditProjectOpen(true)}>
+                编辑项目
+              </Button>
+            )}
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              alignItems: 'center',
+              gap: 12,
+              marginTop: tokens.space.sm,
+            }}
+          >
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0, maxWidth: '100%' }}>
+              <Typography.Text type="secondary" style={{ flex: 'none' }}>
+                仓库
+              </Typography.Text>
+              <Tooltip title={project.repo_url}>
+                <Typography.Link
+                  href={project.repo_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  copyable={{ text: project.repo_url }}
+                  ellipsis
+                  style={{ maxWidth: '100%' }}
+                >
+                  {project.repo_url}
+                </Typography.Link>
+              </Tooltip>
+            </div>
+            <Space size={4} style={{ flex: 'none' }}>
+              <Typography.Text type="secondary">默认分支</Typography.Text>
+              <Tag style={{ margin: 0 }}>{project.default_branch}</Tag>
+            </Space>
+            {project.credential_id && (
+              <Tag color="blue" style={{ margin: 0 }}>
+                已关联凭证
+              </Tag>
+            )}
+          </div>
         </Card>
       )}
 
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
-        <h2 className="sm-page-title" style={{ margin: 0 }}>管道列表</h2>
-        <Button
-          type="primary"
-          icon={<PlusOutlined />}
-          onClick={() => navigate(`/projects/${projectId}/pipelines/new`)}
-        >
-          新建管道
-        </Button>
-      </div>
+      {(() => {
+        const pipelinesSection = (
+          <>
+            <div
+              style={{
+                display: 'flex',
+                flexWrap: 'wrap',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 12,
+                marginBottom: tokens.space.md,
+              }}
+            >
+              <Space wrap size="middle">
+                {!canConfigure && (
+                  <h3 className="sm-heading" style={{ margin: 0 }}>
+                    管道列表
+                  </h3>
+                )}
+                <Input.Search
+                  allowClear
+                  placeholder="搜索管道"
+                  value={keyword}
+                  onChange={(e) => setKeyword(e.target.value)}
+                  style={{ width: 220 }}
+                />
+              </Space>
+              {canManagePipeline && (
+                <Button
+                  type="primary"
+                  icon={<PlusOutlined />}
+                  onClick={() => navigate(`/projects/${projectId}/pipelines/new`)}
+                >
+                  新建管道
+                </Button>
+              )}
+            </div>
 
-      <Card className="sm-glass" size="small">
-        <Table
-          rowKey="id"
-          scroll={{ x: 'max-content' }}
-          columns={columns}
-          dataSource={pipelinesData?.items}
-          loading={isLoading}
-          pagination={{
-            current: page,
-            pageSize: 20,
-            total: pipelinesData?.total ?? 0,
-            onChange: (p) => setPage(p),
-            showTotal: (t) => `共 ${t} 条`,
-          }}
-        />
-      </Card>
+            <Card className="sm-glass" size="small">
+              <Table
+                rowKey="id"
+                scroll={{ x: 'max-content' }}
+                columns={columns}
+                dataSource={filteredPipelines}
+                loading={isLoading}
+                locale={{
+                  emptyText: trimmedKeyword ? (
+                    <Empty description="没有匹配的管道" />
+                  ) : (
+                    <Empty description="还没有管道">
+                      {canManagePipeline && (
+                        <Button
+                          type="primary"
+                          icon={<PlusOutlined />}
+                          onClick={() => navigate(`/projects/${projectId}/pipelines/new`)}
+                        >
+                          新建管道
+                        </Button>
+                      )}
+                    </Empty>
+                  ),
+                }}
+                pagination={{
+                  current: page,
+                  pageSize: 20,
+                  total: pipelinesData?.total ?? 0,
+                  onChange: (p) => setPage(p),
+                  showTotal: (t) => `共 ${t} 条`,
+                }}
+              />
+            </Card>
+          </>
+        );
 
-      {/* 触发构建 Modal — 含分支选择 */}
+        if (!canConfigure || !projectId) {
+          return pipelinesSection;
+        }
+        return (
+          <Tabs
+            defaultActiveKey="pipelines"
+            items={[
+              { key: 'pipelines', label: '管道列表', children: pipelinesSection },
+              {
+                key: 'permissions',
+                label: '权限矩阵',
+                children: <ProjectPermissionsPanel projectId={projectId} />,
+              },
+            ]}
+          />
+        );
+      })()}
+
+      <ProjectFormModal
+        open={editProjectOpen}
+        project={project}
+        onClose={() => setEditProjectOpen(false)}
+      />
+
+      {/* 触发构建 Modal — 含分支选择与参数说明 */}
       <Modal
         title={`触发构建：${triggerTarget?.name ?? ''}`}
         open={!!triggerTarget}
-        onOk={submitTrigger}
+        onOk={() => triggerForm.submit()}
         onCancel={() => setTriggerTarget(null)}
         confirmLoading={triggerMut.isPending}
         okText="触发"
         cancelText="取消"
         destroyOnClose
       >
-        <Form form={triggerForm} layout="vertical">
+        <Form form={triggerForm} layout="vertical" onFinish={submitTrigger}>
           <Form.Item
             name="branch"
             label="分支"
-            rules={[{ required: true, message: '请选择分支' }]}
+            rules={[{ required: true, message: '请选择或输入分支' }]}
+            extra={branchesError ? '无法获取远端分支，可直接输入分支名' : undefined}
           >
-            <Select
-              showSearch
+            <AutoComplete
+              allowClear
               placeholder="选择或输入分支"
-              defaultActiveFirstOption={false}
+              options={branchOptions}
               filterOption={(input, option) =>
-                (option?.value as string ?? '').toLowerCase().includes(input.toLowerCase())
+                (option?.value ?? '').toString().toLowerCase().includes(input.toLowerCase())
               }
-              mode="tags"
-              maxCount={1}
-              options={(branches ?? []).map((b: any) => ({ value: b.name || b, label: b.name || b }))}
+              notFoundContent={branchesLoading ? <Spin size="small" /> : undefined}
             />
           </Form.Item>
           {(triggerTarget?.definition?.params ?? []).map(renderParamField)}
+          <button type="submit" hidden />
         </Form>
       </Modal>
     </div>

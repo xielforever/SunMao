@@ -41,6 +41,8 @@ RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     git \
+    openssh-client \
+    docker.io \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -s /bin/false sunmao
 

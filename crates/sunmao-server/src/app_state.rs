@@ -237,6 +237,8 @@ impl AppState {
 
         tracing::info!("Database migrations applied");
 
+        bootstrap_default_admin(&pool, &cfg.auth).await?;
+
         let event_bus_capacity = cfg.executor.event_bus_capacity;
 
         Ok(Self {
@@ -262,6 +264,45 @@ impl AppState {
     pub fn current_config_status(&self) -> ConfigRuntimeStatus {
         self.config_manager.status()
     }
+}
+
+/// 当 `users` 表为空时，将配置中的管理员账号作为首个 `is_admin = true` 用户写入数据库
+async fn bootstrap_default_admin(
+    pool: &PgPool,
+    auth: &sunmao_shared::config::AuthConfig,
+) -> anyhow::Result<()> {
+    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+        .fetch_one(pool)
+        .await?;
+    if count > 0 {
+        return Ok(());
+    }
+
+    let username = if auth.admin_username.trim().is_empty() {
+        "admin"
+    } else {
+        auth.admin_username.trim()
+    };
+    let password_hash = crate::middleware::auth::hash_password(&auth.admin_password)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let all_global: Vec<String> = sunmao_shared::dto::GLOBAL_PERMISSIONS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    sqlx::query(
+        "INSERT INTO users (username, display_name, password_hash, is_admin, global_permissions) \
+         VALUES ($1, $2, $3, true, $4) ON CONFLICT (username) DO NOTHING",
+    )
+    .bind(username)
+    .bind("管理员")
+    .bind(&password_hash)
+    .bind(&all_global)
+    .execute(pool)
+    .await?;
+
+    info!(username = %username, "Bootstrapped initial admin user into users table");
+    Ok(())
 }
 
 #[cfg(test)]

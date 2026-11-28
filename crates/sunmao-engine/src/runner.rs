@@ -604,6 +604,7 @@ impl PipelineRunner {
                         | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
                 ) {
                     log.append(&format!("[docker] build {destination}\n"));
+                    let auth_ctx = self.load_docker_auth_context(&choice).await?;
                     let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
@@ -622,17 +623,17 @@ impl PipelineRunner {
                         &destination,
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
-                    let built = crate::clients::docker::run_planned(&build, log).await?;
+                    let built = crate::clients::docker::run_planned(&build, auth_ctx.as_ref(), log).await?;
                     finish_shell_output(built, "docker build", log)?;
                     if let Some(registry) = crate::clients::docker::registry_of_image(&destination) {
                         if let Some((username, password)) = self.load_registry_login(&credential).await? {
                             let login = crate::clients::docker::plan_docker_login(&choice, registry, &username)
                                 .map_err(|err| anyhow::anyhow!(err))?;
-                            let logged = crate::clients::docker::run_with_secret_stdin(&login, &password, log).await?;
+                            let logged = crate::clients::docker::run_with_secret_stdin(&login, auth_ctx.as_ref(), &password, log).await?;
                             finish_shell_output(logged, "docker login", log)?;
                         }
                     }
-                    let pushed = crate::clients::docker::run_planned(&push, log).await?;
+                    let pushed = crate::clients::docker::run_planned(&push, auth_ctx.as_ref(), log).await?;
                     return finish_shell_output(pushed, "docker push", log);
                 }
                 if matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
@@ -641,9 +642,28 @@ impl PipelineRunner {
                     ));
                 }
 
-                let kube = self.kube.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Kubernetes client not available for Kaniko build")
-                })?;
+                let (ext_cred_id, ext_namespace, env_name) = match &choice {
+                    crate::clients::docker::RuntimeChoice::Kubernetes {
+                        name,
+                        credential_id,
+                        namespace,
+                    } => (credential_id.clone(), namespace.clone(), name.clone()),
+                    _ => (None, None, None),
+                };
+
+                let ext_kube;
+                let kube = if let Some(ref cid) = ext_cred_id {
+                    log.append(&format!(
+                        "[kaniko] execution environment: external kubernetes {}\n",
+                        env_name.as_deref().unwrap_or(cid)
+                    ));
+                    ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                    &ext_kube
+                } else {
+                    self.kube.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("Kubernetes client not available for Kaniko build")
+                    })?
+                };
 
                 // Look up credential and create K8s secret
                 let swr_secret = match self.lookup_and_create_swr_secret(kube, &credential).await {
@@ -671,6 +691,12 @@ impl PipelineRunner {
                 };
 
                 let workspace_host_path = if *workspace && git_repo.is_none() {
+                    if ext_cred_id.is_some() {
+                        return Err(anyhow::anyhow!(
+                            "External Kubernetes environment '{}' cannot mount local workspace hostPath; disable workspace:true or use a git URL context",
+                            env_name.as_deref().unwrap_or("kubernetes")
+                        ));
+                    }
                     Some(format!("{}/{}", self.executor_config.work_dir, build_id))
                 } else {
                     None
@@ -687,7 +713,7 @@ impl PipelineRunner {
                     context: context.clone(),
                     destination: destination.clone(),
                     kaniko_image: self.executor_config.kaniko_image.clone(),
-                    namespace: self.executor_config.build_namespace.clone(),
+                    namespace: ext_namespace.unwrap_or_else(|| self.executor_config.build_namespace.clone()),
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "2".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "4Gi".to_string()),
                     requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
@@ -702,7 +728,7 @@ impl PipelineRunner {
                 };
 
                 let kaniko_result = steps::kaniko_build::execute(kube, &params, log).await;
-                let named_cluster = requested.is_some_and(|name| name == "kubernetes" || name == "cluster");
+                let named_cluster = requested.is_some() || ext_cred_id.is_some();
                 if kaniko_result.is_ok() || !capabilities.local_docker || named_cluster {
                     return kaniko_result;
                 }
@@ -726,17 +752,17 @@ impl PipelineRunner {
                         &destination,
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
-                    let built = crate::clients::docker::run_planned(&build, log).await?;
+                    let built = crate::clients::docker::run_planned(&build, None, log).await?;
                     finish_shell_output(built, "docker build", log)?;
                     if let Some(registry) = crate::clients::docker::registry_of_image(&destination) {
                         if let Some((username, password)) = self.load_registry_login(&credential).await? {
                             let login = crate::clients::docker::plan_docker_login(&fallback, registry, &username)
                                 .map_err(|err| anyhow::anyhow!(err))?;
-                            let logged = crate::clients::docker::run_with_secret_stdin(&login, &password, log).await?;
+                            let logged = crate::clients::docker::run_with_secret_stdin(&login, None, &password, log).await?;
                             finish_shell_output(logged, "docker login", log)?;
                         }
                     }
-                    let pushed = crate::clients::docker::run_planned(&push, log).await?;
+                    let pushed = crate::clients::docker::run_planned(&push, None, log).await?;
                     return finish_shell_output(pushed, "docker push", log);
             }
             StepDef::RenderTemplate { name: _, template, output, vars, .. } => {
@@ -821,8 +847,9 @@ impl PipelineRunner {
                     .map_err(|err| anyhow::anyhow!(err))?;
                 let plan = crate::clients::docker::plan_container_run(&choice, &image, &container_name)
                     .map_err(|err| anyhow::anyhow!(err))?;
+                let auth_ctx = self.load_docker_auth_context(&choice).await?;
                 log.append(&format!("[container_deploy] starting {container_name} from {image}\n"));
-                let output = crate::clients::docker::run_planned(&plan, log).await?;
+                let output = crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?;
                 return finish_shell_output(output, "container", log);
             }
             StepDef::Deploy { name: _, namespace, deployment, image_overrides, .. } => {
@@ -949,9 +976,20 @@ impl PipelineRunner {
                 };
                 let choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
-                match &choice {
-                    crate::clients::docker::RuntimeChoice::Kubernetes => {
-                        log.append("[shell] execution environment: current kubernetes cluster\n");
+                let (ext_cred_id, ext_namespace, env_name) = match &choice {
+                    crate::clients::docker::RuntimeChoice::Kubernetes {
+                        name,
+                        credential_id,
+                        namespace,
+                    } => {
+                        if let Some(ref env_name) = name {
+                            log.append(&format!(
+                                "[shell] execution environment: external kubernetes {env_name}\n"
+                            ));
+                        } else {
+                            log.append("[shell] execution environment: current kubernetes cluster\n");
+                        }
+                        (credential_id.clone(), namespace.clone(), name.clone())
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker => {
                         log.append("[shell] execution environment: local docker\n");
@@ -963,13 +1001,14 @@ impl PipelineRunner {
                         )
                         .map_err(|err| anyhow::anyhow!(err))?;
                         return finish_shell_output(
-                            crate::clients::docker::run_planned(&plan, log).await?,
+                            crate::clients::docker::run_planned(&plan, None, log).await?,
                             "local docker",
                             log,
                         );
                     }
                     crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
                         log.append(&format!("[shell] execution environment: remote docker {name}\n"));
+                        let auth_ctx = self.load_docker_auth_context(&choice).await?;
                         let plan = crate::clients::docker::plan_shell_run(
                             &choice,
                             &image,
@@ -978,7 +1017,7 @@ impl PipelineRunner {
                         )
                         .map_err(|err| anyhow::anyhow!(err))?;
                         return finish_shell_output(
-                            crate::clients::docker::run_planned(&plan, log).await?,
+                            crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?,
                             name,
                             log,
                         );
@@ -999,15 +1038,27 @@ impl PipelineRunner {
                         })?;
                         return finish_shell_output(output, "host", log);
                     }
+                };
+                if ext_cred_id.is_some() && workspace_host_path.is_some() {
+                    return Err(anyhow::anyhow!(
+                        "External Kubernetes environment '{}' cannot mount local workspace hostPath; disable workspace:true",
+                        env_name.as_deref().unwrap_or("kubernetes")
+                    ));
                 }
-                let kube = self.kube.as_ref().ok_or_else(|| {
-                    anyhow::anyhow!("Kubernetes was selected, but the client is not available")
-                })?;
+                let ext_kube;
+                let kube = if let Some(ref cid) = ext_cred_id {
+                    ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                    &ext_kube
+                } else {
+                    self.kube.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("Kubernetes was selected, but the client is not available")
+                    })?
+                };
                 let params = steps::shell::ShellParams {
                     build_id,
                     script: script.clone(),
                     image: image.clone(),
-                    namespace: self.executor_config.build_namespace.clone(),
+                    namespace: ext_namespace.unwrap_or_else(|| self.executor_config.build_namespace.clone()),
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "1".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "2Gi".to_string()),
                     requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
@@ -1022,7 +1073,7 @@ impl PipelineRunner {
                     node_name: if workspace_host_path.is_some() { pod_node_name() } else { None },
                 };
                 let kube_result = steps::shell::execute(kube, &params, log).await;
-                let named_cluster = requested.is_some_and(|name| name == "kubernetes" || name == "cluster");
+                let named_cluster = requested.is_some() || ext_cred_id.is_some();
                 if kube_result.is_err() && capabilities.local_docker && !named_cluster {
                     log.append("[shell] kubernetes failed, falling back to local docker\n");
                     let fallback = crate::clients::docker::RuntimeChoice::LocalDocker;
@@ -1033,7 +1084,7 @@ impl PipelineRunner {
                         workspace_host_path.as_deref(),
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
-                    let output = crate::clients::docker::run_planned(&plan, log).await?;
+                    let output = crate::clients::docker::run_planned(&plan, None, log).await?;
                     return finish_shell_output(output, "local docker", log);
                 }
                 kube_result?;
@@ -1266,17 +1317,38 @@ impl PipelineRunner {
                         .map_err(|err| anyhow::anyhow!(err))?;
 
                 match &choice {
-                    crate::clients::docker::RuntimeChoice::Kubernetes => {
-                        let kube = self.kube.as_ref().ok_or_else(|| {
-                            anyhow::anyhow!("Kubernetes client not available for helm_deploy")
-                        })?;
-                        log.append("[helm_deploy] execution environment: temporary kubernetes pod\n");
+                    crate::clients::docker::RuntimeChoice::Kubernetes {
+                        name,
+                        credential_id,
+                        ..
+                    } => {
+                        if credential_id.is_some() && params.workspace_host_path.is_some() {
+                            return Err(anyhow::anyhow!(
+                                "External Kubernetes environment '{}' cannot mount local workspace hostPath for helm_deploy",
+                                name.as_deref().unwrap_or("kubernetes")
+                            ));
+                        }
+                        let ext_kube;
+                        let kube = if let Some(ref cid) = credential_id {
+                            log.append(&format!(
+                                "[helm_deploy] execution environment: external kubernetes {}\n",
+                                name.as_deref().unwrap_or(cid)
+                            ));
+                            ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                            &ext_kube
+                        } else {
+                            log.append("[helm_deploy] execution environment: temporary kubernetes pod\n");
+                            self.kube.as_ref().ok_or_else(|| {
+                                anyhow::anyhow!("Kubernetes client not available for helm_deploy")
+                            })?
+                        };
                         steps::helm_deploy::execute_in_kubernetes(kube, &params, log).await?;
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker
                     | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => {
+                        let auth_ctx = self.load_docker_auth_context(&choice).await?;
                         log.append("[helm_deploy] execution environment: temporary docker container\n");
-                        steps::helm_deploy::execute_in_docker(&choice, &params, log).await?;
+                        steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
                     }
                     crate::clients::docker::RuntimeChoice::Host => {
                         log.append("[helm_deploy] execution environment: host helm cli\n");
@@ -1548,25 +1620,131 @@ impl PipelineRunner {
     async fn load_execution_environments(
         &self,
     ) -> anyhow::Result<Vec<crate::clients::docker::ExecutionEnvironment>> {
-        let rows: Vec<(String, String, Option<String>, bool)> = sqlx::query_as(
-            "SELECT name, kind, docker_host, is_default FROM execution_environments",
-        )
-        .fetch_all(&self.db)
-        .await
-        .map_err(|err| anyhow::anyhow!("failed to load execution environments: {err}"))?;
+        let rows: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, bool, bool)> =
+            sqlx::query_as(
+                "SELECT name, kind, docker_host, auth_mode, credential_id::text, k8s_namespace, enabled, is_default \
+                 FROM execution_environments",
+            )
+            .fetch_all(&self.db)
+            .await
+            .map_err(|err| anyhow::anyhow!("failed to load execution environments: {err}"))?;
 
         rows.into_iter()
-            .map(|(name, kind, docker_host, is_default)| {
-                let kind = crate::clients::docker::parse_kind(&kind)
-                    .map_err(|err| anyhow::anyhow!(err))?;
-                Ok(crate::clients::docker::ExecutionEnvironment {
-                    name,
-                    kind,
-                    docker_host,
-                    is_default,
-                })
-            })
+            .map(
+                |(name, kind, docker_host, auth_mode, credential_id, k8s_namespace, enabled, is_default)| {
+                    let kind = crate::clients::docker::parse_kind(&kind)
+                        .map_err(|err| anyhow::anyhow!(err))?;
+                    let auth_mode = crate::clients::docker::parse_auth_mode(&auth_mode)
+                        .map_err(|err| anyhow::anyhow!(err))?;
+                    Ok(crate::clients::docker::ExecutionEnvironment {
+                        name,
+                        kind,
+                        docker_host,
+                        auth_mode,
+                        credential_id,
+                        k8s_namespace,
+                        enabled,
+                        is_default,
+                    })
+                },
+            )
             .collect()
+    }
+
+    /// 根据 RuntimeChoice 加载远程 Docker 的临时认证上下文（mTLS 或 SSH）
+    async fn load_docker_auth_context(
+        &self,
+        choice: &crate::clients::docker::RuntimeChoice,
+    ) -> anyhow::Result<Option<crate::clients::docker::DockerAuthContext>> {
+        let crate::clients::docker::RuntimeChoice::RemoteDocker {
+            auth_mode,
+            credential_id,
+            ..
+        } = choice
+        else {
+            return Ok(None);
+        };
+        if matches!(auth_mode, crate::clients::docker::DockerAuthMode::None) {
+            return Ok(None);
+        }
+        let cid_str = credential_id
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("remote docker auth requires credential_id"))?;
+        let cid = Uuid::parse_str(cid_str)
+            .map_err(|e| anyhow::anyhow!("invalid credential_id '{cid_str}': {e}"))?;
+        let row: (serde_json::Value,) =
+            sqlx::query_as("SELECT data FROM credentials WHERE id = $1")
+                .bind(cid)
+                .fetch_one(&self.db)
+                .await
+                .map_err(|e| anyhow::anyhow!("Docker credential '{cid}' not found: {e}"))?;
+        let mut data = row.0;
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt Docker credential '{cid}': {e}"))?;
+        }
+        let material = match auth_mode {
+            crate::clients::docker::DockerAuthMode::Tls => {
+                let ca_cert = data["ca_cert"].as_str().unwrap_or_default().to_string();
+                let client_cert = data["client_cert"].as_str().unwrap_or_default().to_string();
+                let client_key = data["client_key"]
+                    .as_str()
+                    .or_else(|| data["client_private_key"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if ca_cert.trim().is_empty()
+                    || client_cert.trim().is_empty()
+                    || client_key.trim().is_empty()
+                {
+                    return Err(anyhow::anyhow!(
+                        "docker_tls credential '{cid}' must contain ca_cert, client_cert and client_key"
+                    ));
+                }
+                crate::clients::docker::DockerAuthMaterial::Tls {
+                    ca_cert,
+                    client_cert,
+                    client_key,
+                }
+            }
+            crate::clients::docker::DockerAuthMode::Ssh => {
+                let private_key = data["private_key"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("ssh_key credential '{cid}' missing private_key"))?
+                    .to_string();
+                let passphrase = data["passphrase"].as_str().map(str::to_string);
+                crate::clients::docker::DockerAuthMaterial::Ssh {
+                    private_key,
+                    passphrase,
+                }
+            }
+            crate::clients::docker::DockerAuthMode::None => return Ok(None),
+        };
+        Ok(Some(crate::clients::docker::DockerAuthContext::from_material(
+            material,
+        )?))
+    }
+
+    /// 按 credential_id 加载 kubeconfig 并创建外部 KubeClient
+    async fn load_kube_client_by_credential_id(&self, cid_str: &str) -> anyhow::Result<KubeClient> {
+        let cid = Uuid::parse_str(cid_str)
+            .map_err(|e| anyhow::anyhow!("invalid kubeconfig credential_id '{cid_str}': {e}"))?;
+        let row: (serde_json::Value,) =
+            sqlx::query_as("SELECT data FROM credentials WHERE id = $1")
+                .bind(cid)
+                .fetch_one(&self.db)
+                .await
+                .map_err(|e| anyhow::anyhow!("Kubeconfig credential '{cid}' not found: {e}"))?;
+        let mut data = row.0;
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key).map_err(|e| {
+                anyhow::anyhow!("Failed to decrypt kubeconfig credential '{cid}': {e}")
+            })?;
+        }
+        let content = data["content"]
+            .as_str()
+            .or_else(|| data["kubeconfig"].as_str())
+            .ok_or_else(|| anyhow::anyhow!("Missing content in kubeconfig credential '{cid}'"))?;
+        KubeClient::from_kubeconfig_yaml(content).await
     }
 
     /// 从 DB 查找 ssh_key 凭证并解密取出私钥

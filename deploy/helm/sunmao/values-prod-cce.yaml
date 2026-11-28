@@ -28,6 +28,8 @@ server:
       memory: 2Gi
 
 frontend:
+  # 可与 server.replicaCount 独立扩缩容
+  replicaCount: 1
   image:
     pullPolicy: IfNotPresent
 

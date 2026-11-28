@@ -4,6 +4,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sqlx::FromRow;
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -86,6 +87,7 @@ pub struct ProjectResponse {
     pub repo_url: String,
     pub default_branch: String,
     pub credential_id: Option<Uuid>,
+    pub inherit_global_permissions: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -99,6 +101,7 @@ impl From<crate::models::Project> for ProjectResponse {
             repo_url: p.repo_url,
             default_branch: p.default_branch,
             credential_id: p.credential_id,
+            inherit_global_permissions: p.inherit_global_permissions,
             created_at: p.created_at,
             updated_at: p.updated_at,
         }
@@ -122,6 +125,20 @@ pub struct UpdatePipelineRequest {
     pub definition_yaml: Option<String>,
 }
 
+/// 管道列表中携带的最近一次构建摘要
+#[derive(Debug, Clone, Serialize, FromRow)]
+pub struct LastBuildSummary {
+    #[serde(skip)]
+    pub pipeline_id: Uuid,
+    pub id: Uuid,
+    pub number: i32,
+    pub status: String,
+    pub branch: String,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<DateTime<Utc>>,
+}
+
 /// Pipeline 响应
 #[derive(Debug, Serialize)]
 pub struct PipelineResponse {
@@ -132,6 +149,9 @@ pub struct PipelineResponse {
     pub version: i32,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    /// 列表接口返回最近构建（Some(None) 序列化为 null）；详情/创建/更新为 None 不序列化
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_build: Option<Option<LastBuildSummary>>,
 }
 
 impl From<crate::models::Pipeline> for PipelineResponse {
@@ -144,6 +164,7 @@ impl From<crate::models::Pipeline> for PipelineResponse {
             version: p.version,
             created_at: p.created_at,
             updated_at: p.updated_at,
+            last_build: None,
         }
     }
 }
@@ -373,9 +394,67 @@ pub struct CredentialResponse {
 pub struct CreateExecutionEnvironmentRequest {
     pub name: String,
     pub kind: String,
+    #[serde(default)]
+    pub description: String,
     pub docker_host: Option<String>,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    pub credential_id: Option<Uuid>,
+    pub k8s_namespace: Option<String>,
+    #[serde(default = "default_env_enabled")]
+    pub enabled: bool,
     #[serde(default)]
     pub is_default: bool,
+}
+
+fn default_auth_mode() -> String {
+    "none".to_string()
+}
+
+fn default_env_enabled() -> bool {
+    true
+}
+
+/// 更新执行环境
+#[derive(Debug, Deserialize)]
+pub struct UpdateExecutionEnvironmentRequest {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub description: Option<String>,
+    pub docker_host: Option<String>,
+    pub auth_mode: Option<String>,
+    pub credential_id: Option<Uuid>,
+    pub k8s_namespace: Option<String>,
+    pub enabled: Option<bool>,
+    pub is_default: Option<bool>,
+}
+
+/// 测试执行环境连通性请求（支持保存前草稿测试）
+#[derive(Debug, Deserialize)]
+pub struct TestExecutionEnvironmentRequest {
+    pub kind: String,
+    pub docker_host: Option<String>,
+    #[serde(default = "default_auth_mode")]
+    pub auth_mode: String,
+    pub credential_id: Option<Uuid>,
+    pub k8s_namespace: Option<String>,
+}
+
+/// 测试执行环境连通性响应
+#[derive(Debug, Serialize)]
+pub struct TestExecutionEnvironmentResponse {
+    pub ok: bool,
+    pub message: String,
+    pub version: Option<String>,
+}
+
+/// SunMao 当前宿主执行能力探测结果
+#[derive(Debug, Serialize)]
+pub struct ExecutionCapabilitiesResponse {
+    pub kubernetes: bool,
+    pub local_docker: bool,
+    pub effective_default: String,
+    pub default_tier_description: String,
 }
 
 /// 执行环境响应
@@ -384,9 +463,19 @@ pub struct ExecutionEnvironmentResponse {
     pub id: Uuid,
     pub name: String,
     pub kind: String,
+    pub description: String,
     pub docker_host: Option<String>,
+    pub auth_mode: String,
+    pub credential_id: Option<Uuid>,
+    pub credential_name: Option<String>,
+    pub k8s_namespace: Option<String>,
+    pub enabled: bool,
     pub is_default: bool,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse {
@@ -395,11 +484,162 @@ impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse 
             id: row.id,
             name: row.name,
             kind: row.kind,
+            description: row.description,
             docker_host: row.docker_host,
+            auth_mode: row.auth_mode,
+            credential_id: row.credential_id,
+            credential_name: None,
+            k8s_namespace: row.k8s_namespace,
+            enabled: row.enabled,
             is_default: row.is_default,
+            last_tested_at: row.last_tested_at,
+            last_test_ok: row.last_test_ok,
+            last_test_message: row.last_test_message,
             created_at: row.created_at,
+            updated_at: row.updated_at,
         }
     }
+}
+
+// ─── Users & Permissions (Jenkins Matrix) ──────────────
+
+pub const GLOBAL_PERMISSIONS: &[&str] = &[
+    "overall.read",
+    "user.manage",
+    "audit.read",
+    "project.create",
+    "project.read_all",
+    "project.manage_all",
+    "credential.read",
+    "credential.manage",
+    "environment.read",
+    "environment.manage",
+    "template.read",
+    "template.manage",
+];
+
+pub const PROJECT_PERMISSIONS: &[&str] = &[
+    "project.read",
+    "project.configure",
+    "project.delete",
+    "pipeline.manage",
+    "build.trigger",
+    "build.cancel",
+    "build.approve",
+];
+
+#[derive(Debug, Serialize)]
+pub struct UserResponse {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub is_admin: bool,
+    pub global_permissions: Vec<String>,
+    pub is_active: bool,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<crate::models::User> for UserResponse {
+    fn from(u: crate::models::User) -> Self {
+        Self {
+            id: u.id,
+            username: u.username,
+            display_name: u.display_name,
+            email: u.email,
+            is_admin: u.is_admin,
+            global_permissions: u.global_permissions,
+            is_active: u.is_active,
+            last_login_at: u.last_login_at,
+            created_at: u.created_at,
+            updated_at: u.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct UserOptionResponse {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CurrentUserResponse {
+    pub id: Option<Uuid>,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub is_admin: bool,
+    pub global_permissions: Vec<String>,
+    pub auth_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateUserRequest {
+    pub username: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub global_permissions: Vec<String>,
+    #[serde(default = "default_env_enabled")]
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateUserRequest {
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub is_admin: Option<bool>,
+    pub global_permissions: Option<Vec<String>>,
+    pub is_active: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ResetPasswordRequest {
+    pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub old_password: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectPermissionEntry {
+    pub user_id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub is_admin: bool,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProjectPermissionsResponse {
+    pub project_id: Uuid,
+    pub inherit_global_permissions: bool,
+    pub my_permissions: Vec<String>,
+    pub entries: Vec<ProjectPermissionEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProjectPermissionInput {
+    pub user_id: Uuid,
+    pub permissions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateProjectPermissionsRequest {
+    pub inherit_global_permissions: bool,
+    pub entries: Vec<ProjectPermissionInput>,
 }
 
 impl From<crate::models::Credential> for CredentialResponse {

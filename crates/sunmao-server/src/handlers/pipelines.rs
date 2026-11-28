@@ -3,12 +3,17 @@
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
-use sunmao_shared::dto::{CreatePipelineRequest, ListResponse, PaginationParams, PipelineResponse, UpdatePipelineRequest};
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::{require_pipeline, require_project};
+use sunmao_shared::dto::{
+    CreatePipelineRequest, LastBuildSummary, ListResponse, PaginationParams, PipelineResponse,
+    UpdatePipelineRequest,
+};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Pipeline;
 use sunmao_shared::pipeline::PipelineDef;
@@ -16,9 +21,12 @@ use sunmao_shared::pipeline::PipelineDef;
 /// GET /api/projects/:project_id/pipelines
 pub async fn list(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     Query(pagination): Query<PaginationParams>,
 ) -> AppResult<Json<ListResponse<PipelineResponse>>> {
+    require_project(&state.db, auth.as_ref().map(|e| &e.0), project_id, "project.read").await?;
+
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM pipelines WHERE project_id = $1")
         .bind(project_id)
         .fetch_one(&state.db)
@@ -33,7 +41,30 @@ pub async fn list(
     .fetch_all(&state.db)
     .await?;
 
-    let items = rows.into_iter().map(PipelineResponse::from).collect();
+    let ids: Vec<Uuid> = rows.iter().map(|p| p.id).collect();
+    let last: Vec<LastBuildSummary> = if ids.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_as::<_, LastBuildSummary>(
+            "SELECT DISTINCT ON (pipeline_id) pipeline_id, id, number, status, branch, created_at, started_at, finished_at \
+             FROM builds WHERE pipeline_id = ANY($1) ORDER BY pipeline_id, created_at DESC, number DESC",
+        )
+        .bind(&ids)
+        .fetch_all(&state.db)
+        .await?
+    };
+
+    let mut map: HashMap<Uuid, LastBuildSummary> =
+        last.into_iter().map(|b| (b.pipeline_id, b)).collect();
+    let items = rows
+        .into_iter()
+        .map(|p| {
+            let id = p.id;
+            let mut resp = PipelineResponse::from(p);
+            resp.last_build = Some(map.remove(&id));
+            resp
+        })
+        .collect();
 
     Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
 }
@@ -41,8 +72,11 @@ pub async fn list(
 /// GET /api/pipelines/:id
 pub async fn get(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<PipelineResponse>> {
+    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), id, "project.read").await?;
+
     let pipeline = sqlx::query_as::<_, Pipeline>(
         "SELECT id, project_id, name, definition, version, created_at, updated_at FROM pipelines WHERE id = $1"
     )
@@ -57,10 +91,12 @@ pub async fn get(
 /// POST /api/projects/:project_id/pipelines
 pub async fn create(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(project_id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreatePipelineRequest>,
 ) -> AppResult<(StatusCode, Json<PipelineResponse>)> {
+    require_project(&state.db, auth.as_ref().map(|e| &e.0), project_id, "pipeline.manage").await?;
     if req.name.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("name is required".into()));
     }
@@ -113,10 +149,12 @@ pub async fn create(
 /// PUT /api/pipelines/:id
 pub async fn update(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<UpdatePipelineRequest>,
 ) -> AppResult<Json<PipelineResponse>> {
+    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), id, "pipeline.manage").await?;
     // 解析新 YAML（如果提供）
     let definition: Option<serde_json::Value> = match &req.definition_yaml {
         Some(yaml) if !yaml.trim().is_empty() => {
@@ -158,9 +196,11 @@ pub async fn update(
 /// DELETE /api/pipelines/:id
 pub async fn remove(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
+    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), id, "pipeline.manage").await?;
     let result = sqlx::query("DELETE FROM pipelines WHERE id = $1")
         .bind(id)
         .execute(&state.db)

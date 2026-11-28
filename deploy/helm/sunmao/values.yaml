@@ -32,6 +32,10 @@ server:
       memory: 1Gi
 
 frontend:
+  enabled: true
+  replicaCount: 1
+  # 后端上游地址；留空默认指向 http://<fullname>-server:<service.apiPort>
+  apiUpstream: ""
   image:
     repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend
     tag: latest

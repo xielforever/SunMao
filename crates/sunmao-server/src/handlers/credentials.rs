@@ -7,7 +7,8 @@ use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
-use crate::middleware::auth::Claims;
+use crate::middleware::auth::{AuthUser, Claims};
+use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{CreateCredentialRequest, CredentialResponse, ListResponse, PaginationParams};
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Credential;
@@ -15,8 +16,11 @@ use sunmao_shared::models::Credential;
 /// GET /api/credentials
 pub async fn list(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Query(pagination): Query<PaginationParams>,
 ) -> AppResult<Json<ListResponse<CredentialResponse>>> {
+    require_global(auth.as_ref().map(|e| &e.0), "credential.read")?;
+
     let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM credentials")
         .fetch_one(&state.db)
         .await?;
@@ -138,9 +142,11 @@ async fn backfill_missing_account_urls(state: &AppState, rows: &mut [Credential]
 /// POST /api/credentials
 pub async fn create(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreateCredentialRequest>,
 ) -> AppResult<(StatusCode, Json<CredentialResponse>)> {
+    require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
     if req.name.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("name is required".into()));
     }
@@ -232,13 +238,26 @@ pub async fn create(
 /// DELETE /api/credentials/:id
 pub async fn remove(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
+    require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+
     let result = sqlx::query("DELETE FROM credentials WHERE id = $1")
         .bind(id)
         .execute(&state.db)
-        .await?;
+        .await
+        .map_err(|e| {
+            if let Some(db_err) = e.as_database_error() {
+                if db_err.code().as_deref() == Some("23503") {
+                    return sunmao_shared::AppError::Conflict(
+                        "该凭证正在被执行环境或其他资源引用，无法删除".into(),
+                    );
+                }
+            }
+            sunmao_shared::AppError::from(e)
+        })?;
 
     if result.rows_affected() == 0 {
         return Err(sunmao_shared::AppError::NotFound(format!("credential {} not found", id)));

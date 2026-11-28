@@ -9,6 +9,15 @@ use std::collections::HashMap;
 pub enum EnvKind {
     LocalDocker,
     RemoteDocker,
+    Kubernetes,
+}
+
+/// 远程 Docker 认证模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DockerAuthMode {
+    None,
+    Tls,
+    Ssh,
 }
 
 /// 已登记的执行环境。
@@ -17,6 +26,10 @@ pub struct ExecutionEnvironment {
     pub name: String,
     pub kind: EnvKind,
     pub docker_host: Option<String>,
+    pub auth_mode: DockerAuthMode,
+    pub credential_id: Option<String>,
+    pub k8s_namespace: Option<String>,
+    pub enabled: bool,
     pub is_default: bool,
 }
 
@@ -32,7 +45,18 @@ pub fn parse_kind(kind: &str) -> Result<EnvKind, String> {
     match kind {
         "local_docker" => Ok(EnvKind::LocalDocker),
         "remote_docker" => Ok(EnvKind::RemoteDocker),
+        "kubernetes" => Ok(EnvKind::Kubernetes),
         other => Err(format!("unknown execution environment kind: {other}")),
+    }
+}
+
+/// 解析数据库里的 auth_mode 文本。
+pub fn parse_auth_mode(mode: &str) -> Result<DockerAuthMode, String> {
+    match mode {
+        "none" | "" | "kubeconfig" => Ok(DockerAuthMode::None),
+        "tls" => Ok(DockerAuthMode::Tls),
+        "ssh" => Ok(DockerAuthMode::Ssh),
+        other => Err(format!("unknown execution environment auth_mode: {other}")),
     }
 }
 
@@ -46,9 +70,18 @@ pub struct DeploymentCapabilities {
 /// 一步实际使用的执行位置。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuntimeChoice {
-    Kubernetes,
+    Kubernetes {
+        name: Option<String>,
+        credential_id: Option<String>,
+        namespace: Option<String>,
+    },
     LocalDocker,
-    RemoteDocker { name: String, docker_host: String },
+    RemoteDocker {
+        name: String,
+        docker_host: String,
+        auth_mode: DockerAuthMode,
+        credential_id: Option<String>,
+    },
     Host,
 }
 
@@ -61,10 +94,17 @@ pub fn select_runtime(
     let requested = requested.map(str::trim).filter(|name| !name.is_empty());
     if let Some(name) = requested {
         if let Some(env) = environments.iter().find(|env| env.name == name) {
+            if !env.enabled {
+                return Err(format!("execution environment '{name}' is disabled"));
+            }
             return runtime_from_registered(env);
         }
         return match name {
-            "kubernetes" | "cluster" if capabilities.kubernetes => Ok(RuntimeChoice::Kubernetes),
+            "kubernetes" | "cluster" if capabilities.kubernetes => Ok(RuntimeChoice::Kubernetes {
+                name: None,
+                credential_id: None,
+                namespace: None,
+            }),
             "host" => Ok(RuntimeChoice::Host),
             "local" | "local_docker" if capabilities.local_docker => Ok(RuntimeChoice::LocalDocker),
             _ => Err(format!("execution environment '{name}' not found")),
@@ -72,10 +112,26 @@ pub fn select_runtime(
     }
 
     if capabilities.kubernetes {
-        return Ok(RuntimeChoice::Kubernetes);
+        return Ok(RuntimeChoice::Kubernetes {
+            name: None,
+            credential_id: None,
+            namespace: None,
+        });
+    }
+    if let Some(default_k8s) = environments
+        .iter()
+        .find(|env| env.enabled && env.is_default && env.kind == EnvKind::Kubernetes)
+    {
+        return runtime_from_registered(default_k8s);
     }
     if capabilities.local_docker {
         return Ok(RuntimeChoice::LocalDocker);
+    }
+    if let Some(default_docker) = environments
+        .iter()
+        .find(|env| env.enabled && env.is_default && env.kind != EnvKind::Kubernetes)
+    {
+        return runtime_from_registered(default_docker);
     }
     Ok(RuntimeChoice::Host)
 }
@@ -99,6 +155,27 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
             Ok(RuntimeChoice::RemoteDocker {
                 name: env.name.clone(),
                 docker_host,
+                auth_mode: env.auth_mode,
+                credential_id: env.credential_id.clone(),
+            })
+        }
+        EnvKind::Kubernetes => {
+            let cred_id = env
+                .credential_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "kubernetes execution environment '{}' has no kubeconfig credential",
+                        env.name
+                    )
+                })?
+                .to_string();
+            Ok(RuntimeChoice::Kubernetes {
+                name: Some(env.name.clone()),
+                credential_id: Some(cred_id),
+                namespace: env.k8s_namespace.clone(),
             })
         }
     }
@@ -114,7 +191,7 @@ pub fn plan_shell_run(
     let docker_host = match choice {
         RuntimeChoice::LocalDocker => None,
         RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
             return Err("docker plan requested for a non-docker runtime".to_string());
         }
     };
@@ -145,7 +222,7 @@ pub fn plan_container_run(
     let docker_host = match choice {
         RuntimeChoice::LocalDocker => None,
         RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
             return Err("container deploy requires the docker tier".to_string());
         }
     };
@@ -171,7 +248,7 @@ pub fn plan_image_build(
     let docker_host = match choice {
         RuntimeChoice::LocalDocker => None,
         RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
             return Err("image build requires the docker tier or kubernetes".to_string());
         }
     };
@@ -202,7 +279,7 @@ pub fn plan_docker_login(
     let docker_host = match choice {
         RuntimeChoice::LocalDocker => None,
         RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes | RuntimeChoice::Host => {
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
             return Err("docker login requires the docker tier".to_string());
         }
     };
@@ -421,6 +498,10 @@ mod tests {
             name: name.to_string(),
             kind: EnvKind::LocalDocker,
             docker_host: None,
+            auth_mode: DockerAuthMode::None,
+            credential_id: None,
+            k8s_namespace: None,
+            enabled: true,
             is_default: default,
         }
     }
@@ -430,7 +511,24 @@ mod tests {
             name: name.to_string(),
             kind: EnvKind::RemoteDocker,
             docker_host: Some("tcp://10.0.0.8:2376".to_string()),
+            auth_mode: DockerAuthMode::Tls,
+            credential_id: Some("cred-tls".to_string()),
+            k8s_namespace: None,
+            enabled: true,
             is_default: false,
+        }
+    }
+
+    fn kube(name: &str, default: bool) -> ExecutionEnvironment {
+        ExecutionEnvironment {
+            name: name.to_string(),
+            kind: EnvKind::Kubernetes,
+            docker_host: None,
+            auth_mode: DockerAuthMode::None,
+            credential_id: Some("cred-kube".to_string()),
+            k8s_namespace: Some("ext-ns".to_string()),
+            enabled: true,
+            is_default: default,
         }
     }
 
@@ -449,7 +547,36 @@ mod tests {
     fn cluster_wins_when_both_exist_and_unnamed() {
         let envs = vec![local("lab", true), remote("edge")];
         let choice = select_runtime(None, &envs, caps(true, true)).unwrap();
-        assert_eq!(choice, RuntimeChoice::Kubernetes);
+        assert_eq!(
+            choice,
+            RuntimeChoice::Kubernetes {
+                name: None,
+                credential_id: None,
+                namespace: None,
+            }
+        );
+    }
+
+    #[test]
+    fn named_k8s_and_disabled_env_behave_properly() {
+        let mut disabled = remote("disabled-edge");
+        disabled.enabled = false;
+        let envs = vec![kube("ext-cluster", true), disabled];
+        let k8s_choice = select_runtime(Some("ext-cluster"), &envs, caps(true, true)).unwrap();
+        assert_eq!(
+            k8s_choice,
+            RuntimeChoice::Kubernetes {
+                name: Some("ext-cluster".to_string()),
+                credential_id: Some("cred-kube".to_string()),
+                namespace: Some("ext-ns".to_string()),
+            }
+        );
+        let err = select_runtime(Some("disabled-edge"), &envs, caps(true, true)).unwrap_err();
+        assert!(err.contains("disabled"));
+
+        // 无本地集群时，使用默认已登记外部 K8s
+        let fallback_k8s = select_runtime(None, &envs, caps(false, false)).unwrap();
+        assert_eq!(fallback_k8s, k8s_choice);
     }
 
     #[test]

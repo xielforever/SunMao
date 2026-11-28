@@ -3,6 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Form, Input, Button, Card, message, Typography } from 'antd';
 import { UserOutlined, LockOutlined, RocketOutlined } from '@ant-design/icons';
 import client from '../api/client';
+import { useAuthContext } from '../contexts/AuthContext';
 import { palette, tokens } from '../theme';
 
 interface LoginForm {
@@ -13,6 +14,7 @@ interface LoginForm {
 const Login: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
+  const { setSession } = useAuthContext();
   const [loading, setLoading] = useState(false);
 
   // 登录后回到原始页面
@@ -22,8 +24,7 @@ const Login: React.FC = () => {
     setLoading(true);
     try {
       const { data } = await client.post('/auth/login', values);
-      localStorage.setItem('sunmao_token', data.token);
-      localStorage.setItem('sunmao_user', data.username);
+      setSession(data.token, data.username);
       message.success('登录成功');
       navigate(from, { replace: true });
     } catch (e: unknown) {

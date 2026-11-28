@@ -1,11 +1,19 @@
-SunMao 已通过 Helm 部署完成！
+SunMao 已通过 Helm 部署完成（前后端已拆分为独立 Deployment / Service）！
 
 1. 查看 Pod 状态：
    kubectl get pods -n {{ .Release.Namespace }}
 
-2. 本机端口映射访问（前端 + /api 代理）：
-   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sunmao.fullname" . }} 3000:{{ .Values.service.webPort }} 8088:{{ .Values.service.apiPort }}
+2. 本机端口映射访问：
+   {{- if .Values.frontend.enabled }}
+   # 前端界面（含 /api、/healthz、/readyz 代理到 {{ include "sunmao.serverFullname" . }}:{{ .Values.service.apiPort }}）：
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sunmao.frontendFullname" . }} 3000:{{ .Values.service.webPort }}
+   {{- end }}
+
+   # 后端 API 直连：
+   kubectl port-forward -n {{ .Release.Namespace }} svc/{{ include "sunmao.serverFullname" . }} 8088:{{ .Values.service.apiPort }}
 
    访问地址：
+   {{- if .Values.frontend.enabled }}
    - 前端界面：http://localhost:3000
+   {{- end }}
    - 后端直连：http://localhost:8088/healthz

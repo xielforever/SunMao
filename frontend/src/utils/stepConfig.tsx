@@ -432,8 +432,11 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
 /** 获取步骤的概要摘要文本（用于卡片显示） */
 export function getStepSummary(step: StepDef): string {
   switch (step.type) {
-    case 'git_clone':
-      return step.url ? step.url.split('/').pop() || step.url : '?';
+    case 'git_clone': {
+      const repo = step.url ? (step.url.split('/').pop() || step.url) : '项目默认仓库';
+      const ref = step.branch ? ` @ ${step.branch}` : '（跟随触发分支）';
+      return `${repo}${ref}`;
+    }
     case 'kaniko_build':
       return step.destination || '?';
     case 'deploy':

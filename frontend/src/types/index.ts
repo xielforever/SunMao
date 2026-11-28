@@ -12,8 +12,19 @@ export interface Project {
   repo_url: string;
   default_branch: string;
   credential_id: string | null;
+  inherit_global_permissions?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface LastBuildSummary {
+  id: string;
+  number: number;
+  status: BuildStatus;
+  branch: string;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
 }
 
 export interface Pipeline {
@@ -24,6 +35,7 @@ export interface Pipeline {
   version: number;
   created_at: string;
   updated_at: string;
+  last_build?: LastBuildSummary | null;
 }
 
 export interface PipelineDef {
@@ -180,13 +192,106 @@ export interface Credential {
   created_at: string;
 }
 
+export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';
+export type ExecutionEnvAuthMode = 'none' | 'tls' | 'ssh' | 'kubeconfig';
+
 export interface ExecutionEnvironment {
   id: string;
   name: string;
-  kind: 'local_docker' | 'remote_docker';
+  kind: ExecutionEnvKind;
+  description?: string;
   docker_host?: string | null;
+  auth_mode?: ExecutionEnvAuthMode;
+  credential_id?: string | null;
+  credential_name?: string | null;
+  k8s_namespace?: string | null;
+  enabled?: boolean;
   is_default: boolean;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface ExecutionCapabilities {
+  kubernetes: boolean;
+  local_docker: boolean;
+  effective_default: string;
+  default_tier_description: string;
+}
+
+export interface TestExecutionEnvResult {
+  ok: boolean;
+  message: string;
+  version?: string | null;
+}
+
+export type GlobalPermission =
+  | 'overall.read'
+  | 'user.manage'
+  | 'audit.read'
+  | 'project.create'
+  | 'project.read_all'
+  | 'project.manage_all'
+  | 'credential.read'
+  | 'credential.manage'
+  | 'environment.read'
+  | 'environment.manage'
+  | 'template.read'
+  | 'template.manage';
+
+export type ProjectPermission =
+  | 'project.read'
+  | 'project.configure'
+  | 'project.delete'
+  | 'pipeline.manage'
+  | 'build.trigger'
+  | 'build.cancel'
+  | 'build.approve';
+
+export interface UserItem {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  is_admin: boolean;
+  global_permissions: string[];
+  is_active: boolean;
+  last_login_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserOption {
+  id: string;
+  username: string;
+  display_name: string;
+}
+
+export interface CurrentUser {
+  id: string | null;
+  username: string;
+  display_name: string;
+  email: string;
+  is_admin: boolean;
+  global_permissions: string[];
+  auth_enabled: boolean;
+}
+
+export interface ProjectPermissionEntry {
+  user_id: string;
+  username: string;
+  display_name: string;
+  is_admin: boolean;
+  permissions: string[];
+}
+
+export interface ProjectPermissionsData {
+  project_id: string;
+  inherit_global_permissions: boolean;
+  my_permissions: string[];
+  entries: ProjectPermissionEntry[];
 }
 
 export interface Template {

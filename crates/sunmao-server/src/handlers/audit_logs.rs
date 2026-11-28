@@ -1,11 +1,13 @@
 //! 审计日志查询 API
 
 use axum::extract::{Query, State};
-use axum::Json;
+use axum::{Extension, Json};
 use serde::Serialize;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::middleware::auth::AuthUser;
+use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{AuditLogQuery, ListResponse};
 use sunmao_shared::error::AppResult;
 
@@ -22,8 +24,10 @@ pub struct AuditLogResponse {
 /// GET /api/audit-logs
 pub async fn list(
     State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
     Query(query): Query<AuditLogQuery>,
 ) -> AppResult<Json<ListResponse<AuditLogResponse>>> {
+    require_global(auth.as_ref().map(|e| &e.0), "audit.read")?;
     let mut count_qb = sqlx::QueryBuilder::new(
         "SELECT COUNT(*) FROM audit_logs"
     );

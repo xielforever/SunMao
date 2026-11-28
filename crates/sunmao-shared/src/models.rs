@@ -16,7 +16,40 @@ pub struct Project {
     pub repo_url: String,
     pub default_branch: String,
     pub credential_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    pub inherit_global_permissions: bool,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 平台本地用户
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct User {
+    pub id: Uuid,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    #[serde(skip_serializing)]
+    pub password_hash: String,
+    pub is_admin: bool,
+    pub global_permissions: Vec<String>,
+    pub is_active: bool,
+    pub token_version: i32,
+    pub last_login_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 项目级权限矩阵条目
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ProjectPermission {
+    pub project_id: Uuid,
+    pub user_id: Uuid,
+    pub permissions: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }
 
@@ -123,9 +156,18 @@ pub struct ExecutionEnvironment {
     pub id: Uuid,
     pub name: String,
     pub kind: String,
+    pub description: String,
     pub docker_host: Option<String>,
+    pub auth_mode: String,
+    pub credential_id: Option<Uuid>,
+    pub k8s_namespace: Option<String>,
+    pub enabled: bool,
     pub is_default: bool,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 impl std::str::FromStr for BuildStatus {

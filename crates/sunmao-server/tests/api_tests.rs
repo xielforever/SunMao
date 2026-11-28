@@ -316,6 +316,12 @@ async fn test_build_trigger_and_list() {
     assert_eq!(body["total"], 2);
     assert!(body["items"].as_array().unwrap().len() == 2);
 
+    // 管道列表应附带最近一次构建摘要
+    let (status, body) = get(&app, &format!("/api/projects/{}/pipelines", project_id)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["items"][0]["last_build"]["number"].as_i64().is_some());
+    assert!(body["items"][0]["last_build"]["status"].is_string());
+
     // 获取单个构建
     let (status, body) = get(&app, &format!("/api/builds/{}", build_id)).await;
     assert_eq!(status, StatusCode::OK);

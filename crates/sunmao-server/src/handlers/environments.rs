@@ -150,16 +150,21 @@ async fn verify_credential_type(
     cred_id: Uuid,
     expected_type: &str,
 ) -> AppResult<()> {
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT cred_type FROM credentials WHERE id = $1")
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT cred_type, scope FROM credentials WHERE id = $1")
             .bind(cred_id)
             .fetch_optional(db)
             .await?;
-    let Some((cred_type,)) = row else {
+    let Some((cred_type, scope)) = row else {
         return Err(AppError::Validation(format!(
             "关联凭证 {cred_id} 不存在"
         )));
     };
+    if scope != "global" {
+        return Err(AppError::Forbidden(
+            "执行环境只能绑定全局作用域（global）凭证".into(),
+        ));
+    }
     if cred_type != expected_type {
         return Err(AppError::Validation(format!(
             "凭证类型不匹配：期望 '{expected_type}'，实际为 '{cred_type}'"

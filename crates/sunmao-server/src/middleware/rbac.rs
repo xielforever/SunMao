@@ -18,8 +18,19 @@ pub fn is_valid_project_perm(perm: &str) -> bool {
     PROJECT_PERMISSIONS.contains(&perm)
 }
 
-/// 判定用户是否具备指定全局权限（含隐含读权限与超级管理员放行）
+/// 判断当前请求凭据（JWT 或 PAT scopes）是否允许指定权限标识
+pub fn token_allows(user: &AuthUser, perm: &str) -> bool {
+    match &user.token_scopes {
+        None => true,
+        Some(scopes) => scopes.iter().any(|s| s == "*" || s == perm),
+    }
+}
+
+/// 判定用户是否具备指定全局权限（含隐含读权限、超级管理员放行与 PAT 作用域交集约束）
 pub fn has_global_perm(user: &AuthUser, perm: &str) -> bool {
+    if !token_allows(user, perm) {
+        return false;
+    }
     if user.is_admin {
         return true;
     }
@@ -45,7 +56,11 @@ pub fn compute_effective_project_perms(
     explicit: &[String],
 ) -> Vec<String> {
     if user.is_admin || (inherit_global && has_global_perm(user, "project.manage_all")) {
-        return PROJECT_PERMISSIONS.iter().map(|s| (*s).to_string()).collect();
+        return PROJECT_PERMISSIONS
+            .iter()
+            .filter(|p| token_allows(user, p))
+            .map(|s| (*s).to_string())
+            .collect();
     }
 
     let mut set: BTreeSet<String> = explicit
@@ -64,7 +79,9 @@ pub fn compute_effective_project_perms(
         set.insert("project.read".to_string());
     }
 
-    set.into_iter().collect()
+    set.into_iter()
+        .filter(|p| token_allows(user, p))
+        .collect()
 }
 
 /// 校验全局权限；当 `auth` 为 `None`（即 `auth.enabled = false` 开发模式）时放行
@@ -103,7 +120,11 @@ pub async fn effective_project_perms(
     };
 
     if user.is_admin {
-        return Ok(PROJECT_PERMISSIONS.iter().map(|s| (*s).to_string()).collect());
+        return Ok(PROJECT_PERMISSIONS
+            .iter()
+            .filter(|p| token_allows(user, p))
+            .map(|s| (*s).to_string())
+            .collect());
     }
 
     let explicit: Option<Vec<String>> = sqlx::query_scalar(
@@ -224,6 +245,7 @@ mod tests {
             is_admin,
             global_permissions: global_permissions.iter().map(|s| (*s).to_string()).collect(),
             token_version: 1,
+            token_scopes: None,
         }
     }
 
@@ -262,5 +284,23 @@ mod tests {
             PROJECT_PERMISSIONS.len()
         );
         assert!(compute_effective_project_perms(&manager, false, &[]).is_empty());
+    }
+
+    #[test]
+    fn test_pat_scope_intersection_restricts_admin_and_regular_user() {
+        let mut scoped_admin = make_user(true, &[]);
+        scoped_admin.token_scopes = Some(vec!["build.trigger".to_string(), "project.read".to_string()]);
+        assert!(!has_global_perm(&scoped_admin, "user.manage"));
+        assert!(!has_global_perm(&scoped_admin, "overall.read"));
+        let perms = compute_effective_project_perms(&scoped_admin, true, &[]);
+        assert_eq!(perms, vec!["project.read".to_string(), "build.trigger".to_string()]);
+
+        let mut scoped_dev = make_user(false, &["credential.manage"]);
+        scoped_dev.token_scopes = Some(vec!["credential.read".to_string()]);
+        assert!(has_global_perm(&scoped_dev, "credential.read"));
+        assert!(!has_global_perm(&scoped_dev, "credential.manage"));
+        // 用户自身没有 user.manage，即使 PAT scopes 写上也不能越权获得
+        scoped_dev.token_scopes = Some(vec!["user.manage".to_string()]);
+        assert!(!has_global_perm(&scoped_dev, "user.manage"));
     }
 }

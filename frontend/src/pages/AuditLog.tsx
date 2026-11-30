@@ -1,23 +1,29 @@
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Tag, Space, Select, Input, Card } from 'antd';
-import { getAuditLogs } from '../api/audit';
+import { Table, Tag, Space, Select, Input, Card, Button, message } from 'antd';
+import { DownloadOutlined } from '@ant-design/icons';
+import { getAuditLogs, exportAuditLogs } from '../api/audit';
 import type { AuditLogFilters } from '../api/audit';
 import { tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
 
-const ACTION_OPTIONS = ['create_project', 'update_project', 'delete_project',
+const ACTION_OPTIONS = [
+  'login_success', 'login_failed', 'change_password',
+  'create_project', 'update_project', 'delete_project',
   'create_pipeline', 'update_pipeline', 'delete_pipeline',
   'trigger_build', 'cancel_build', 'retry_build',
   'approve_build', 'reject_build',
-  'create_credential', 'delete_credential',
-  'create_template', 'delete_template'];
+  'create_credential', 'update_credential_scope', 'use_credential', 'delete_credential',
+  'create_template', 'delete_template',
+];
 
-const RESOURCE_OPTIONS = ['project', 'pipeline', 'build', 'credential', 'template'];
+const RESOURCE_OPTIONS = ['auth', 'user', 'project', 'pipeline', 'build', 'credential', 'template', 'helm_chart', 'execution_environment'];
 
 const actionTones: Record<string, ToneName> = {
+  login: 'teal',
   create: 'green',
   update: 'blue',
+  use: 'purple',
   delete: 'red',
   trigger: 'orange',
   cancel: 'gray',
@@ -26,6 +32,7 @@ const actionTones: Record<string, ToneName> = {
 };
 
 const getActionTone = (action: string): ToneName => {
+  if (action === 'login_failed') return 'red';
   const prefix = action.split('_')[0] || action;
   return actionTones[prefix] || 'gray';
 };
@@ -35,6 +42,7 @@ const AuditLogPage: React.FC = () => {
   const [usernameFilter, setUsernameFilter] = useState<string | undefined>();
   const [actionFilter, setActionFilter] = useState<string | undefined>();
   const [resourceFilter, setResourceFilter] = useState<string | undefined>();
+  const [exporting, setExporting] = useState<'csv' | 'json' | null>(null);
 
   const filters: AuditLogFilters = {
     page,
@@ -49,40 +57,92 @@ const AuditLogPage: React.FC = () => {
     queryFn: () => getAuditLogs(filters),
   });
 
+  const handleExport = async (format: 'csv' | 'json') => {
+    setExporting(format);
+    try {
+      const blob = await exportAuditLogs(format, {
+        username: usernameFilter,
+        action: actionFilter,
+        resource: resourceFilter,
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `audit-logs.${format}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '导出审计日志失败');
+    } finally {
+      setExporting(null);
+    }
+  };
+
   const columns = [
     {
       title: '操作',
       dataIndex: 'action',
       key: 'action',
-      width: 140,
+      width: 170,
       render: (action: string) => (
         <Tag bordered={false} style={tintStyle(getActionTone(action))}>
           {action}
         </Tag>
       ),
     },
-    { title: '资源', dataIndex: 'resource', key: 'resource', width: 100 },
+    { title: '资源', dataIndex: 'resource', key: 'resource', width: 130 },
     {
       title: '资源 ID',
       dataIndex: 'resource_id',
       key: 'resource_id',
+      width: 150,
+      ellipsis: true,
+      render: (v: string | null) => v ? <span className="sm-mono" title={v}>{v.slice(0, 8)}...</span> : '-',
+    },
+    { title: '操作人', dataIndex: 'username', key: 'username', width: 110 },
+    {
+      title: '来源 IP',
+      dataIndex: 'client_ip',
+      key: 'client_ip',
+      width: 140,
+      render: (ip: string | undefined) => (ip ? <span className="sm-mono">{ip}</span> : '-'),
+    },
+    {
+      title: '详情',
+      dataIndex: 'detail',
+      key: 'detail',
       width: 260,
       ellipsis: true,
-      render: (v: string | null) => v ? <><span className="sm-mono">{v.slice(0, 8)}</span>...</> : '-',
+      render: (detail: Record<string, unknown> | undefined) => {
+        if (!detail || Object.keys(detail).length === 0) return '-';
+        const text = JSON.stringify(detail);
+        return <span className="sm-mono" title={text}>{text}</span>;
+      },
     },
-    { title: '操作人', dataIndex: 'username', key: 'username', width: 100 },
     {
       title: '时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 180,
+      width: 175,
       render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm:ss'),
     },
   ];
 
   return (
     <div>
-      <h2 className="sm-page-title" style={{ marginBottom: tokens.space.md }}>操作审计日志</h2>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+        <h2 className="sm-page-title" style={{ margin: 0 }}>操作审计日志</h2>
+        <Space>
+          <Button icon={<DownloadOutlined />} loading={exporting === 'csv'} onClick={() => handleExport('csv')}>
+            导出 CSV
+          </Button>
+          <Button icon={<DownloadOutlined />} loading={exporting === 'json'} onClick={() => handleExport('json')}>
+            导出 JSON
+          </Button>
+        </Space>
+      </div>
 
       {/* 过滤栏 */}
       <Space style={{ marginBottom: tokens.space.md }} wrap>
@@ -96,7 +156,8 @@ const AuditLogPage: React.FC = () => {
         <Select
           placeholder="按操作过滤"
           allowClear
-          style={{ width: 180 }}
+          showSearch
+          style={{ width: 200 }}
           value={actionFilter}
           onChange={(v) => { setActionFilter(v); setPage(1); }}
           options={ACTION_OPTIONS.map((a) => ({ value: a, label: a }))}
@@ -104,7 +165,7 @@ const AuditLogPage: React.FC = () => {
         <Select
           placeholder="按资源过滤"
           allowClear
-          style={{ width: 140 }}
+          style={{ width: 170 }}
           value={resourceFilter}
           onChange={(v) => { setResourceFilter(v); setPage(1); }}
           options={RESOURCE_OPTIONS.map((r) => ({ value: r, label: r }))}

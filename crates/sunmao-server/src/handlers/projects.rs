@@ -99,6 +99,30 @@ pub async fn get(
     Ok(Json(ProjectResponse::from(project)))
 }
 
+async fn verify_project_credential_scope(
+    db: &sqlx::PgPool,
+    cred_id: Uuid,
+    target_project_id: Option<Uuid>,
+) -> AppResult<()> {
+    let row: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT scope, project_id FROM credentials WHERE id = $1")
+            .bind(cred_id)
+            .fetch_optional(db)
+            .await?;
+    let Some((scope, cred_pid)) = row else {
+        return Err(sunmao_shared::AppError::Validation(format!(
+            "credential {cred_id} not found"
+        )));
+    };
+    let allowed = scope == "global" || (target_project_id.is_some() && cred_pid == target_project_id);
+    if !allowed {
+        return Err(sunmao_shared::AppError::Forbidden(
+            "cannot bind a credential scoped to another project".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// POST /api/projects
 pub async fn create(
     State(state): State<AppState>,
@@ -113,6 +137,9 @@ pub async fn create(
     }
     if req.repo_url.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("repo_url is required".into()));
+    }
+    if let Some(cid) = req.credential_id {
+        verify_project_credential_scope(&state.db, cid, None).await?;
     }
 
     let mut tx = state.db.begin().await?;
@@ -170,6 +197,9 @@ pub async fn update(
     Json(req): Json<UpdateProjectRequest>,
 ) -> AppResult<Json<ProjectResponse>> {
     require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.configure").await?;
+    if let Some(cid) = req.credential_id {
+        verify_project_credential_scope(&state.db, cid, Some(id)).await?;
+    }
 
     let project = sqlx::query_as::<_, Project>(
         r#"UPDATE projects SET

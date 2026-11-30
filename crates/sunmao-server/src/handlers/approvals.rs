@@ -39,6 +39,7 @@ pub async fn list(
         project_name: String,
         step_name: String,
         waiting_since: Option<chrono::DateTime<chrono::Utc>>,
+        step_metadata: Option<serde_json::Value>,
         pipeline_definition: serde_json::Value,
     }
 
@@ -56,6 +57,7 @@ pub async fn list(
                 p.name AS project_name,
                 s.step_name,
                 s.started_at AS waiting_since,
+                s.metadata AS step_metadata,
                 pl.definition AS pipeline_definition
                FROM builds b
                JOIN pipelines pl ON pl.id = b.pipeline_id
@@ -83,6 +85,7 @@ pub async fn list(
                 p.name AS project_name,
                 s.step_name,
                 s.started_at AS waiting_since,
+                s.metadata AS step_metadata,
                 pl.definition AS pipeline_definition
                FROM builds b
                JOIN pipelines pl ON pl.id = b.pipeline_id
@@ -98,8 +101,32 @@ pub async fn list(
     };
 
     let items = rows.into_iter().map(|row| {
-        // 从 pipeline definition 中提取 prompt 与 approvers
-        let (prompt, approvers) = extract_step_info(&row.pipeline_definition, &row.step_name);
+        // 从 pipeline definition 中提取 prompt、approvers 与 timeout_secs
+        let (def_prompt, approvers, def_timeout) =
+            extract_step_info(&row.pipeline_definition, &row.step_name);
+
+        let meta_prompt = row
+            .step_metadata
+            .as_ref()
+            .and_then(|m| m.get("prompt"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let timeout_secs = row
+            .step_metadata
+            .as_ref()
+            .and_then(|m| m.get("timeout_secs"))
+            .and_then(|v| v.as_u64())
+            .or(def_timeout);
+        let approval_deadline = row
+            .step_metadata
+            .as_ref()
+            .and_then(|m| m.get("approval_deadline"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&chrono::Utc))
+            .or_else(|| {
+                crate::worker::compute_approval_deadline(row.waiting_since, timeout_secs)
+            });
 
         PendingApprovalItem {
             id: row.build_id,
@@ -112,23 +139,25 @@ pub async fn list(
             pipeline_name: row.pipeline_name,
             project_name: row.project_name,
             step_name: row.step_name,
-            prompt,
+            prompt: meta_prompt.or(def_prompt),
             approvers,
             waiting_since: row.waiting_since,
+            timeout_secs,
+            approval_deadline,
         }
     }).collect();
 
     Ok(Json(items))
 }
 
-/// 从 Pipeline definition JSON 中提取指定 manual_approval 步骤的 prompt 与 approvers
+/// 从 Pipeline definition JSON 中提取指定 manual_approval 步骤的 prompt、approvers 与 timeout_secs
 fn extract_step_info(
     definition: &serde_json::Value,
     step_name: &str,
-) -> (Option<String>, Option<Vec<String>>) {
+) -> (Option<String>, Option<Vec<String>>, Option<u64>) {
     let steps = match definition.get("steps").and_then(|s| s.as_array()) {
         Some(s) => s,
-        None => return (None, None),
+        None => return (None, None, None),
     };
 
     for step in steps {
@@ -147,8 +176,9 @@ fn extract_step_info(
                     .filter_map(|v| v.as_str().map(|s| s.to_string()))
                     .collect()
             });
-        return (prompt, approvers);
+        let timeout_secs = step.get("timeout_secs").and_then(|v| v.as_u64());
+        return (prompt, approvers, timeout_secs);
     }
 
-    (None, None)
+    (None, None, None)
 }

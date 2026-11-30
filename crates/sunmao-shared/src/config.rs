@@ -30,6 +30,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub gitee: GiteeConfig,
 
+    /// GitHub 集成配置
+    #[serde(default)]
+    pub github: GithubConfig,
+
     /// 华为云 SWR 配置
     #[serde(default)]
     pub swr: SwrConfig,
@@ -57,6 +61,10 @@ pub struct ServerConfig {
     /// CORS 允许的源
     #[serde(default = "default_cors_origins")]
     pub cors_origins: Vec<String>,
+
+    /// 外部可访问的控制台基础 URL（用于 Commit Status target_url，如 https://ci.example.com）
+    #[serde(default)]
+    pub public_url: String,
 }
 
 impl Default for ServerConfig {
@@ -65,6 +73,7 @@ impl Default for ServerConfig {
             host: default_host(),
             port: default_port(),
             cors_origins: default_cors_origins(),
+            public_url: String::new(),
         }
     }
 }
@@ -289,18 +298,26 @@ fn default_gitee_api_base() -> String {
     "https://gitee.com/api/v5".to_string()
 }
 
-/// 华为云 SWR 配置
+/// GitHub 集成配置
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GithubConfig {
+    /// Webhook HMAC-SHA256 验证密钥（留空时回退复用 gitee.webhook_secret）
+    #[serde(default)]
+    pub webhook_secret: String,
+}
+
+/// 容器仓库（兼容华为云 SWR 等扩展配置，默认留空）
 #[derive(Debug, Clone, Deserialize)]
 pub struct SwrConfig {
-    /// SWR 区域
-    #[serde(default = "default_swr_region")]
+    /// 仓库区域（可选）
+    #[serde(default)]
     pub region: String,
 
-    /// SWR 仓库地址
-    #[serde(default = "default_swr_registry")]
+    /// 仓库地址（可选）
+    #[serde(default)]
     pub registry: String,
 
-    /// SWR 组织名
+    /// 组织/命名空间名（可选）
     #[serde(default)]
     pub organization: String,
 }
@@ -308,19 +325,11 @@ pub struct SwrConfig {
 impl Default for SwrConfig {
     fn default() -> Self {
         Self {
-            region: default_swr_region(),
-            registry: default_swr_registry(),
+            region: String::new(),
+            registry: String::new(),
             organization: String::new(),
         }
     }
-}
-
-fn default_swr_region() -> String {
-    "cn-east-2".to_string()
-}
-
-fn default_swr_registry() -> String {
-    "swr.cn-east-2.myhuaweicloud.com".to_string()
 }
 
 /// 认证配置
@@ -636,6 +645,14 @@ impl AppConfig {
         if let Ok(secret) = std::env::var("SUNMAO_WEBHOOK_SECRET") {
             config.gitee.webhook_secret = secret;
         }
+        if let Ok(secret) = std::env::var("SUNMAO_GITHUB_WEBHOOK_SECRET") {
+            config.github.webhook_secret = secret;
+        }
+        if let Ok(url) = std::env::var("SUNMAO_PUBLIC_URL") {
+            if !url.trim().is_empty() {
+                config.server.public_url = url.trim().to_string();
+            }
+        }
 
         // Nacos 覆盖
         if let Ok(enabled) = std::env::var("NACOS_ENABLED") {
@@ -791,6 +808,7 @@ impl Default for AppConfig {
             database: DatabaseConfig::default(),
             executor: ExecutorConfig::default(),
             gitee: GiteeConfig::default(),
+            github: GithubConfig::default(),
             swr: SwrConfig::default(),
             auth: AuthConfig::default(),
             nacos: NacosConfig::default(),

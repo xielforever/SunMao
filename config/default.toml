@@ -13,8 +13,9 @@ min_connections = 2
 
 [executor]
 work_dir = "/tmp/sunmao-builds"
-kaniko_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2"
-git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
+kaniko_image = "gcr.io/kaniko-project/executor:v1.23.2"
+git_image = "alpine/git:latest"
+helm_image = "alpine/helm:3.17.3"
 build_namespace = "sunmao-builds"
 max_concurrent = 3
 
@@ -22,9 +23,9 @@ max_concurrent = 3
 api_base = "https://gitee.com/api/v5"
 
 [swr]
-region = "cn-east-2"
-registry = "swr.cn-east-2.myhuaweicloud.com"
-organization = "dx_x2era"
+region = ""
+registry = ""
+organization = ""
 
 [auth]
 enabled = false

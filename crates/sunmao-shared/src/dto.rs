@@ -215,6 +215,7 @@ pub struct BuildStepResponse {
     pub step_type: String,
     pub step_order: i16,
     pub status: String,
+    pub metadata: serde_json::Value,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
 }
@@ -227,6 +228,7 @@ impl From<crate::models::BuildStep> for BuildStepResponse {
             step_type: s.step_type,
             step_order: s.step_order,
             status: s.status,
+            metadata: s.metadata,
             started_at: s.started_at,
             finished_at: s.finished_at,
         }
@@ -366,6 +368,82 @@ pub struct PendingApprovalItem {
     pub prompt: Option<String>,
     pub approvers: Option<Vec<String>>,
     pub waiting_since: Option<DateTime<Utc>>,
+    pub timeout_secs: Option<u64>,
+    pub approval_deadline: Option<DateTime<Utc>>,
+}
+
+// ─── Schedules ──────────────────────────────────────────
+
+/// 创建定时调度请求
+#[derive(Debug, Deserialize)]
+pub struct CreateScheduleRequest {
+    pub name: String,
+    pub cron_expr: String,
+    #[serde(default = "default_schedule_timezone")]
+    pub timezone: String,
+    #[serde(default)]
+    pub branch: String,
+    #[serde(default)]
+    pub params: HashMap<String, String>,
+    #[serde(default = "default_env_enabled")]
+    pub enabled: bool,
+}
+
+fn default_schedule_timezone() -> String {
+    "UTC".to_string()
+}
+
+/// 更新定时调度请求
+#[derive(Debug, Deserialize)]
+pub struct UpdateScheduleRequest {
+    pub name: Option<String>,
+    pub cron_expr: Option<String>,
+    pub timezone: Option<String>,
+    pub branch: Option<String>,
+    pub params: Option<HashMap<String, String>>,
+    pub enabled: Option<bool>,
+}
+
+/// 定时调度响应
+#[derive(Debug, Serialize)]
+pub struct ScheduleResponse {
+    pub id: Uuid,
+    pub pipeline_id: Uuid,
+    pub pipeline_name: Option<String>,
+    pub name: String,
+    pub cron_expr: String,
+    pub timezone: String,
+    pub branch: String,
+    pub params: serde_json::Value,
+    pub enabled: bool,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_build_id: Option<Uuid>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<crate::models::PipelineSchedule> for ScheduleResponse {
+    fn from(s: crate::models::PipelineSchedule) -> Self {
+        Self {
+            id: s.id,
+            pipeline_id: s.pipeline_id,
+            pipeline_name: None,
+            name: s.name,
+            cron_expr: s.cron_expr,
+            timezone: s.timezone,
+            branch: s.branch,
+            params: s.params,
+            enabled: s.enabled,
+            next_run_at: s.next_run_at,
+            last_run_at: s.last_run_at,
+            last_build_id: s.last_build_id,
+            created_by: s.created_by,
+            created_at: s.created_at,
+            updated_at: s.updated_at,
+        }
+    }
 }
 
 // ─── Credentials ────────────────────────────────────────
@@ -376,6 +454,41 @@ pub struct CreateCredentialRequest {
     pub name: String,
     pub cred_type: String,
     pub data: serde_json::Value,
+    /// 作用域：`global`（默认）或 `project`
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 当 scope = "project" 时必填
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+}
+
+/// 调整凭证作用域请求（仅全局凭证管理员）
+#[derive(Debug, Deserialize)]
+pub struct UpdateCredentialScopeRequest {
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+}
+
+/// 凭证列表查询参数
+#[derive(Debug, Deserialize)]
+pub struct CredentialQuery {
+    #[serde(default = "default_page")]
+    pub page: i64,
+    #[serde(default = "default_page_size")]
+    pub page_size: i64,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+}
+
+impl CredentialQuery {
+    pub fn offset(&self) -> i64 {
+        (self.page.max(1) - 1) * self.limit()
+    }
+
+    pub fn limit(&self) -> i64 {
+        self.page_size.clamp(1, 100)
+    }
 }
 
 /// 凭证响应（不暴露 data 字段）
@@ -386,6 +499,9 @@ pub struct CredentialResponse {
     pub cred_type: String,
     /// 代码托管账号地址，例如 `https://github.com/xielforever`。不含令牌。
     pub account_url: Option<String>,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -659,7 +775,53 @@ impl From<crate::models::Credential> for CredentialResponse {
             name: c.name,
             cred_type: c.cred_type,
             account_url,
+            scope: c.scope,
+            project_id: c.project_id,
+            project_name: None,
             created_at: c.created_at,
         }
     }
+}
+
+// ─── Personal Access Tokens (PAT) ───────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct CreateApiTokenRequest {
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    pub expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ApiTokenResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<crate::models::ApiToken> for ApiTokenResponse {
+    fn from(t: crate::models::ApiToken) -> Self {
+        Self {
+            id: t.id,
+            name: t.name,
+            token_prefix: t.token_prefix,
+            scopes: t.scopes,
+            expires_at: t.expires_at,
+            last_used_at: t.last_used_at,
+            revoked_at: t.revoked_at,
+            created_at: t.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreateApiTokenResponse {
+    pub token: String,
+    pub item: ApiTokenResponse,
 }

@@ -3,7 +3,7 @@
 //! 创建 Kaniko Pod 执行 daemonless 镜像构建并推送到 SWR。
 //! 降级路径：Kaniko → Buildah → 远程 Docker (bollard)
 
-use crate::clients::kubernetes::{build_kaniko_pod, KubeClient, PodPhase};
+use crate::clients::kubernetes::{attach_build_id_label, build_kaniko_pod, KubeClient, PodPhase};
 use crate::log_capture::LogCapture;
 use tracing::warn;
 use uuid::Uuid;
@@ -123,7 +123,7 @@ pub async fn execute(
     ];
 
     // 创建 Pod
-    let pod = build_kaniko_pod(
+    let mut pod = build_kaniko_pod(
         &pod_name,
         &params.namespace,
         &params.kaniko_image,
@@ -140,6 +140,7 @@ pub async fn execute(
         params.workspace_host_path.as_deref(),
         params.node_name.as_deref(),
     );
+    attach_build_id_label(&mut pod, params.build_id);
 
     kube.create_pod(&params.namespace, &pod).await.map_err(|e| {
         anyhow::anyhow!("Failed to create Kaniko pod: {}", e)

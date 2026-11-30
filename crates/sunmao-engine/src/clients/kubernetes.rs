@@ -96,6 +96,49 @@ impl KubeClient {
         Ok(cleaned)
     }
 
+    /// 精确清理意外重启遗留终态构建所关联的孤儿 Pod 与临时 Secret
+    pub async fn cleanup_orphaned_build_resources(
+        &self,
+        namespace: &str,
+        build_ids: &[uuid::Uuid],
+    ) -> anyhow::Result<(u32, u32)> {
+        use k8s_openapi::api::core::v1::Secret;
+
+        if build_ids.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let lp = ListParams::default().labels("app.kubernetes.io/managed-by=sunmao");
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
+
+        let mut pods_deleted = 0u32;
+        for pod in pods.list(&lp).await?.items {
+            let name = pod.metadata.name.as_deref().unwrap_or_default();
+            if resource_matches_build_ids(name, pod.metadata.labels.as_ref(), build_ids) {
+                if let Err(e) = self.delete_pod(namespace, name).await {
+                    debug!(namespace, name, error = %e, "Failed to cleanup orphaned pod");
+                } else {
+                    pods_deleted += 1;
+                }
+            }
+        }
+
+        let mut secrets_deleted = 0u32;
+        for sec in secrets.list(&lp).await?.items {
+            let name = sec.metadata.name.as_deref().unwrap_or_default();
+            if resource_matches_build_ids(name, sec.metadata.labels.as_ref(), build_ids) {
+                if let Err(e) = self.delete_secret(namespace, name).await {
+                    debug!(namespace, name, error = %e, "Failed to cleanup orphaned secret");
+                } else {
+                    secrets_deleted += 1;
+                }
+            }
+        }
+
+        Ok((pods_deleted, secrets_deleted))
+    }
+
     /// 创建 Pod
     pub async fn create_pod(&self, namespace: &str, pod: &Pod) -> anyhow::Result<Pod> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), namespace);
@@ -230,11 +273,23 @@ impl KubeClient {
         Ok(())
     }
 
-    /// 创建临时 Opaque Secret（供临时 Helm Pod 挂载 kubeconfig、敏感 values 与仓库凭据）
+    /// 创建临时 Opaque Secret（供临时 Helm/Shell Pod 挂载 kubeconfig、敏感 values 与仓库凭据）
     pub async fn create_opaque_secret(
         &self,
         namespace: &str,
         name: &str,
+        entries: BTreeMap<String, Vec<u8>>,
+    ) -> anyhow::Result<()> {
+        self.create_opaque_secret_for_build(namespace, name, None, entries)
+            .await
+    }
+
+    /// 创建关联指定 `build_id` 的临时 Opaque Secret（便于服务重启自愈时精准清理）
+    pub async fn create_opaque_secret_for_build(
+        &self,
+        namespace: &str,
+        name: &str,
+        build_id: Option<uuid::Uuid>,
         entries: BTreeMap<String, Vec<u8>>,
     ) -> anyhow::Result<()> {
         use k8s_openapi::api::core::v1::Secret;
@@ -246,14 +301,19 @@ impl KubeClient {
             .map(|(k, v)| (k, ByteString(v)))
             .collect();
 
+        let mut labels = BTreeMap::from([
+            ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+            ("sunmao.dev/component".to_string(), "helm-deploy".to_string()),
+        ]);
+        if let Some(bid) = build_id {
+            labels.insert("sunmao.dev/build-id".to_string(), bid.to_string());
+        }
+
         let secret = Secret {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
                 namespace: Some(namespace.to_string()),
-                labels: Some(BTreeMap::from([
-                    ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
-                    ("sunmao.dev/component".to_string(), "helm-deploy".to_string()),
-                ])),
+                labels: Some(labels),
                 ..Default::default()
             },
             type_: Some("Opaque".to_string()),
@@ -849,9 +909,73 @@ pub fn build_helm_pod(
     }
 }
 
+/// 为临时 Pod 附加 `sunmao.dev/build-id` 标签，便于服务重启后精准清理孤儿资源
+pub fn attach_build_id_label(pod: &mut Pod, build_id: uuid::Uuid) {
+    let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
+    labels.insert("sunmao.dev/build-id".to_string(), build_id.to_string());
+}
+
+/// 判断托管 Pod/Secret 是否属于指定终态构建集合（优先标签精确匹配，其次短前缀兜底）
+pub fn resource_matches_build_ids(
+    name: &str,
+    labels: Option<&BTreeMap<String, String>>,
+    build_ids: &[uuid::Uuid],
+) -> bool {
+    if build_ids.is_empty() {
+        return false;
+    }
+    if let Some(label_bid) = labels.and_then(|m| m.get("sunmao.dev/build-id")) {
+        return build_ids.iter().any(|bid| bid.to_string() == *label_bid);
+    }
+    build_ids.iter().any(|bid| {
+        let full = bid.to_string();
+        let short8 = &full[..8];
+        name.contains(&format!("-{short8}-"))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attach_build_id_label_and_resource_matching() {
+        let b1 = uuid::Uuid::new_v4();
+        let b2 = uuid::Uuid::new_v4();
+        let mut pod = build_shell_pod(
+            "shell-test",
+            "sunmao",
+            "alpine:3.19",
+            "echo hi",
+            "1",
+            "2Gi",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        attach_build_id_label(&mut pod, b1);
+        assert!(resource_matches_build_ids(
+            "unrelated-name",
+            pod.metadata.labels.as_ref(),
+            &[b1]
+        ));
+        assert!(!resource_matches_build_ids(
+            "unrelated-name",
+            pod.metadata.labels.as_ref(),
+            &[b2]
+        ));
+        // 无标签旧资源通过 8 位短前缀回退匹配
+        let short1 = &b1.to_string()[..8];
+        assert!(resource_matches_build_ids(
+            &format!("helm-sec-{short1}-abc123"),
+            None,
+            &[b1]
+        ));
+        assert!(!resource_matches_build_ids("helm-sec-deadbeef-abc123", None, &[b1]));
+    }
 
     #[test]
     fn resolve_pod_requests_splits_high_limits_and_respects_explicit_values() {

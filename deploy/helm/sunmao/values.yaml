@@ -1,25 +1,24 @@
-# SunMao Helm Chart 默认配置
-# 敏感凭据（SWR 密码、数据库口令、JWT/加密密钥、管理员密码等）请通过 --set 或独立的加密 values 文件传入，勿提交到 Git。
+# SunMao Helm Chart 默认配置（通用开源标准配置）
+# 敏感凭据（镜像仓库密码、数据库口令、JWT/加密密钥、管理员密码等）请通过 --set 或独立的加密 values 文件传入，勿提交到 Git。
+# 华为云 CCE + SWR + Nacos 3 生产部署请配合 -f deploy/helm/sunmao/values-prod-cce.yaml 使用。
 
 nameOverride: ""
 fullnameOverride: ""
 
-imagePullSecrets:
-  - name: swr-pull-secret
+imagePullSecrets: []
 
-# SWR 镜像拉取 Secret 配置
+# 私有镜像仓库拉取 Secret 配置（按需开启）
 swrPullSecret:
-  # 若集群中已预先创建对应 Secret，可设为 false
-  create: true
-  name: swr-pull-secret
-  registry: swr.cn-east-2.myhuaweicloud.com
+  create: false
+  name: registry-pull-secret
+  registry: ""
   username: ""
   password: ""
 
 server:
   replicaCount: 1
   image:
-    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-server
+    repository: ghcr.io/xielforever/sunmao-server
     tag: latest
     pullPolicy: IfNotPresent
   port: 8080
@@ -37,7 +36,7 @@ frontend:
   # 后端上游地址；留空默认指向 http://<fullname>-server:<service.apiPort>
   apiUpstream: ""
   image:
-    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend
+    repository: ghcr.io/xielforever/sunmao-frontend
     tag: latest
     pullPolicy: IfNotPresent
   port: 80
@@ -57,18 +56,18 @@ config:
     workDir: /tmp/sunmao-builds
     # 若多节点生产部署需要共享工作区 PVC（RWX），填写已有 PVC 名称；留空则使用 hostPath + SUNMAO_NODE_NAME 单节点亲和
     workspacePvcClaim: ""
-    kanikoImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2
-    gitImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest
+    kanikoImage: gcr.io/kaniko-project/executor:v1.23.2
+    gitImage: alpine/git:latest
     # 留空时默认使用当前 Helm Release 所在的命名空间 (.Release.Namespace)
     buildNamespace: ""
     maxConcurrent: 3
-    imagePullSecret: swr-pull-secret
+    imagePullSecret: ""
   gitee:
     apiBase: https://gitee.com/api/v5
   swr:
-    region: cn-east-2
-    registry: swr.cn-east-2.myhuaweicloud.com
-    organization: dx_x2era
+    region: ""
+    registry: ""
+    organization: ""
   auth:
     enabled: true
     tokenExpirySecs: 86400
@@ -86,7 +85,7 @@ config:
     # true 时进入 Nacos 全量配置托管模式：ConfigMap 仅保留 Nacos bootstrap，
     # 不再通过 K8s Secret/Env 注入 DATABASE_URL、SUNMAO_AUTH_* 等会覆盖 Nacos 的变量
     manageAllConfig: false
-    serverAddr: infra-core-nacos-headless.infra.svc.cluster.local:8848
+    serverAddr: nacos:8848
     # 留空默认按 serverAddr 端口 + 1000（即 9848）
     grpcPort: ""
     namespace: sunmao
@@ -108,14 +107,14 @@ postgres:
   external:
     # 可直接填写完整 url；若留空则由 host/port/database/username/password/sslMode 拼接
     url: ""
-    host: infra-core-postgres-headless.infra.svc.cluster.local
+    host: postgres
     port: 5432
     database: sunmao
     username: sunmao
     password: ""
     sslMode: disable
   image:
-    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/postgres
+    repository: postgres
     tag: 17-alpine
     pullPolicy: IfNotPresent
   port: 5432
@@ -125,10 +124,10 @@ postgres:
   password: ""
   existingSecret: ""
   secretName: sunmao-db-secret
-  # 持久化开关：false 使用 emptyDir 临时存储（开发演示）；true 使用 StatefulSet + PVC
+  # 持久化开关：false 使用 emptyDir 临时存储（仅开发演示）；生产请开启 true 使用 StatefulSet + PVC
   persistence:
     enabled: false
-    storageClassName: csi-disk
+    storageClassName: standard
     size: 20Gi
   resources:
     requests:

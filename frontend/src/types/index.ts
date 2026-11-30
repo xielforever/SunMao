@@ -38,14 +38,39 @@ export interface Pipeline {
   last_build?: LastBuildSummary | null;
 }
 
+export interface PrTriggerConfig {
+  enabled?: boolean;
+  target_branches?: string[];
+}
+
+export interface TriggerConfig {
+  branches?: string[];
+  branches_ignore?: string[];
+  tags?: string[];
+  pull_request?: PrTriggerConfig;
+  paths?: string[];
+  report_commit_status?: boolean;
+}
+
+export interface PostHooksDef {
+  always?: StepDef[];
+  on_success?: StepDef[];
+  on_failure?: StepDef[];
+}
+
 export interface PipelineDef {
   name: string;
   description?: string;
+  triggers?: TriggerConfig;
   params?: ParamDef[];
   env?: Record<string, string>;
   /** 点名执行环境。留空则跟随 SunMao 自己的部署环境。 */
   environment?: string;
+  /** 流水线总超时秒数（可选） */
+  timeout_secs?: number;
   steps: StepDef[];
+  /** 后置钩子（always / on_success / on_failure） */
+  post?: PostHooksDef;
 }
 
 export type ParamType = 'string' | 'bool' | 'choice';
@@ -59,12 +84,16 @@ export interface ParamDef {
   description?: string;
 }
 
+export type NotificationChannel = 'auto' | 'feishu' | 'dingtalk' | 'wecom' | 'slack' | 'generic';
+
 // 所有 step 共有的可选字段
 export interface StepCommon {
   when?: string;
   continue_on_error?: boolean;
   workspace?: boolean;
   parallel_group?: string;
+  retries?: number;
+  retry_delay_secs?: number;
 }
 
 export interface ResourceDef {
@@ -110,11 +139,28 @@ export type StepDef =
   | ({ type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
   | ({ type: 'health_check'; name: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
-  | ({ type: 'notification'; name: string; url: string; payload?: string } & StepCommon)
+  | ({
+      type: 'notification';
+      name: string;
+      url: string;
+      channel?: NotificationChannel;
+      title?: string;
+      message?: string;
+      secret?: string;
+      payload?: string;
+    } & StepCommon)
   | ({ type: 'http_request'; name: string; url: string; method?: string; headers?: Record<string, string>; body?: string; expect_status?: number } & StepCommon)
   | ({ type: 'wait'; name: string; duration_secs: number } & StepCommon)
   | ({ type: 'shell'; name: string; script: string; image?: string; kubeconfig_credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
-  | ({ type: 'manual_approval'; name: string; prompt?: string; approvers?: string[] } & StepCommon)
+  | ({
+      type: 'manual_approval';
+      name: string;
+      prompt?: string;
+      approvers?: string[];
+      timeout_secs?: number;
+      notify_url?: string;
+      notify_channel?: NotificationChannel;
+    } & StepCommon)
   | ({ type: 'ssh_deploy'; name: string; credential: string; user: string; hosts: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon)
     // DSL: 模板渲染（取代 sed -i 变量替换）
     | ({ type: 'render_template'; name: string; template: string; output: string; vars?: Record<string, string> } & StepCommon)
@@ -123,7 +169,21 @@ export type StepDef =
     | ({ type: 'print'; name: string; message: string } & StepCommon)
     | ({ type: 'if'; name: string; condition: string; then_steps?: StepDef[]; else_steps?: StepDef[] } & StepCommon)
     | ({ type: 'while'; name: string; condition: string; steps?: StepDef[] } & StepCommon)
-    | ({ type: 'container_deploy'; name: string; image: string; container_name?: string } & StepCommon)
+    | ({
+        type: 'container_deploy';
+        name: string;
+        image: string;
+        container_name?: string;
+        ports?: string[];
+        env?: Record<string, string>;
+        volumes?: string[];
+        network?: string;
+        restart_policy?: 'no' | 'on-failure' | 'always' | 'unless-stopped';
+        pull_policy?: 'always' | 'if_not_present' | 'never';
+        registry_credential?: string;
+        extra_args?: string[];
+        health_check_secs?: number;
+      } & StepCommon)
     | ({
         type: 'helm_deploy';
         name: string;
@@ -179,9 +239,27 @@ export interface BuildStep {
   step_order: number;
   status: string;
   log_output: string;
-  metadata: Record<string, unknown>;
+  metadata?: Record<string, any> | null;
   started_at: string | null;
   finished_at: string | null;
+}
+
+export interface PipelineSchedule {
+  id: string;
+  pipeline_id: string;
+  pipeline_name?: string | null;
+  name: string;
+  cron_expr: string;
+  timezone: string;
+  branch: string;
+  params: Record<string, string>;
+  enabled: boolean;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  last_build_id: string | null;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export interface Credential {
@@ -189,6 +267,9 @@ export interface Credential {
   name: string;
   cred_type: string;
   account_url?: string | null;
+  scope?: 'global' | 'project';
+  project_id?: string | null;
+  project_name?: string | null;
   created_at: string;
 }
 
@@ -319,6 +400,8 @@ export interface AuditLogItem {
   resource: string;
   resource_id: string | null;
   username: string;
+  client_ip?: string;
+  detail?: Record<string, unknown>;
   created_at: string;
 }
 
@@ -361,6 +444,30 @@ export interface PendingApproval {
   prompt: string | null;
   approvers: string[] | null;
   waiting_since: string | null;
+  timeout_secs?: number | null;
+  approval_deadline?: string | null;
+}
+
+export interface ApiToken {
+  id: string;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  expires_at: string | null;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface CreateApiTokenRequest {
+  name: string;
+  scopes?: string[];
+  expires_in_days?: number | null;
+}
+
+export interface CreateApiTokenResponse {
+  token: string;
+  item: ApiToken;
 }
 
 export interface BranchInfo {

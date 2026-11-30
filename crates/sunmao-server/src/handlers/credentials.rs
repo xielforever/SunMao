@@ -6,38 +6,184 @@ use axum::{Extension, Json};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::middleware::audit::log_audit;
+use crate::middleware::audit::{log_audit, log_audit_full};
 use crate::middleware::auth::{AuthUser, Claims};
-use crate::middleware::rbac::require_global;
-use sunmao_shared::dto::{CreateCredentialRequest, CredentialResponse, ListResponse, PaginationParams};
-use sunmao_shared::error::AppResult;
+use crate::middleware::rbac::{
+    effective_project_perms, has_global_perm, require_global, visible_project_ids,
+};
+use sunmao_shared::dto::{
+    CreateCredentialRequest, CredentialQuery, CredentialResponse, ListResponse,
+    UpdateCredentialScopeRequest,
+};
+use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::Credential;
+
+fn normalize_scope(scope: Option<&str>, project_id: Option<Uuid>) -> AppResult<(String, Option<Uuid>)> {
+    let s = scope
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("global")
+        .to_ascii_lowercase();
+    match s.as_str() {
+        "global" => {
+            if project_id.is_some() {
+                return Err(AppError::Validation(
+                    "global credential cannot specify project_id".into(),
+                ));
+            }
+            Ok(("global".to_string(), None))
+        }
+        "project" => {
+            let pid = project_id.ok_or_else(|| {
+                AppError::Validation("project-scoped credential requires project_id".into())
+            })?;
+            Ok(("project".to_string(), Some(pid)))
+        }
+        _ => Err(AppError::Validation("scope must be 'global' or 'project'".into())),
+    }
+}
+
+async fn require_project_credential_manage(
+    db: &sqlx::PgPool,
+    auth: Option<&AuthUser>,
+    project_id: Uuid,
+) -> AppResult<()> {
+    let Some(user) = auth else {
+        return Ok(());
+    };
+    if has_global_perm(user, "credential.manage") {
+        // 仍校验项目是否存在
+        let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
+            .bind(project_id)
+            .fetch_optional(db)
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::NotFound(format!("project {project_id} not found")));
+        }
+        return Ok(());
+    }
+    let perms = effective_project_perms(db, Some(user), project_id).await?;
+    if perms.iter().any(|p| p == "project.configure" || p == "pipeline.manage") {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(format!(
+            "missing permission to manage credentials for project {project_id}"
+        )))
+    }
+}
 
 /// GET /api/credentials
 pub async fn list(
     State(state): State<AppState>,
     auth: Option<Extension<AuthUser>>,
-    Query(pagination): Query<PaginationParams>,
+    Query(query): Query<CredentialQuery>,
 ) -> AppResult<Json<ListResponse<CredentialResponse>>> {
-    require_global(auth.as_ref().map(|e| &e.0), "credential.read")?;
+    let user_ref = auth.as_ref().map(|e| &e.0);
+    let (allow_global, visible_projects): (bool, Option<Vec<Uuid>>) = match user_ref {
+        None => (true, None),
+        Some(u) if u.is_admin => (true, None),
+        Some(u) => {
+            let can_global = has_global_perm(u, "credential.read");
+            let visible = visible_project_ids(&state.db, Some(u))
+                .await?
+                .unwrap_or_default();
+            if !can_global && visible.is_empty() {
+                return Err(AppError::Forbidden("missing permission 'credential.read'".into()));
+            }
+            (can_global, Some(visible))
+        }
+    };
 
-    let total: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM credentials")
-        .fetch_one(&state.db)
+    if let Some(ref s) = query.scope {
+        if !matches!(s.trim(), "global" | "project") {
+            return Err(AppError::Validation("scope filter must be 'global' or 'project'".into()));
+        }
+    }
+
+    let push_filters = |qb: &mut sqlx::QueryBuilder<'_, sqlx::Postgres>| {
+        qb.push(" WHERE 1=1");
+        if let Some(ref visible) = visible_projects {
+            if allow_global {
+                qb.push(" AND (c.scope = 'global' OR (c.scope = 'project' AND c.project_id = ANY(");
+                qb.push_bind(visible.clone());
+                qb.push(")))");
+            } else {
+                qb.push(" AND c.scope = 'project' AND c.project_id = ANY(");
+                qb.push_bind(visible.clone());
+                qb.push(")");
+            }
+        }
+        if let Some(ref s) = query.scope {
+            qb.push(" AND c.scope = ");
+            qb.push_bind(s.trim().to_string());
+        }
+        if let Some(pid) = query.project_id {
+            qb.push(" AND c.project_id = ");
+            qb.push_bind(pid);
+        }
+    };
+
+    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM credentials c");
+    push_filters(&mut count_qb);
+    let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.db).await?;
+
+    let mut qb = sqlx::QueryBuilder::new(
+        "SELECT c.id, c.name, c.cred_type, c.data, c.scope, c.project_id, c.created_at, p.name AS project_name \
+         FROM credentials c LEFT JOIN projects p ON p.id = c.project_id",
+    );
+    push_filters(&mut qb);
+    qb.push(" ORDER BY c.created_at DESC LIMIT ");
+    qb.push_bind(query.limit());
+    qb.push(" OFFSET ");
+    qb.push_bind(query.offset());
+
+    let raw_rows = qb
+        .build_query_as::<(
+            Uuid,
+            String,
+            String,
+            serde_json::Value,
+            String,
+            Option<Uuid>,
+            chrono::DateTime<chrono::Utc>,
+            Option<String>,
+        )>()
+        .fetch_all(&state.db)
         .await?;
 
-    let mut rows = sqlx::query_as::<_, Credential>(
-        "SELECT id, name, cred_type, data, created_at FROM credentials ORDER BY created_at DESC LIMIT $1 OFFSET $2"
-    )
-    .bind(pagination.limit())
-    .bind(pagination.offset())
-    .fetch_all(&state.db)
-    .await?;
+    let mut project_names = Vec::with_capacity(raw_rows.len());
+    let mut rows = Vec::with_capacity(raw_rows.len());
+    for (id, name, cred_type, data, scope, project_id, created_at, project_name) in raw_rows {
+        project_names.push(project_name);
+        rows.push(Credential {
+            id,
+            name,
+            cred_type,
+            data,
+            scope,
+            project_id,
+            created_at,
+        });
+    }
 
     backfill_missing_account_urls(&state, &mut rows).await;
 
-    let items = rows.into_iter().map(CredentialResponse::from).collect();
+    let items = rows
+        .into_iter()
+        .zip(project_names)
+        .map(|(c, pname)| {
+            let mut resp = CredentialResponse::from(c);
+            resp.project_name = pname;
+            resp
+        })
+        .collect();
 
-    Ok(Json(ListResponse { items, total: total.0, page: pagination.page, page_size: pagination.limit() }))
+    Ok(Json(ListResponse {
+        items,
+        total,
+        page: query.page,
+        page_size: query.limit(),
+    }))
 }
 
 /// 为早期创建、尚未记录 `account_url` 的 GitHub/Gitee 凭证做一次懒回填（最多并发 5 条，单条超时 5s）。
@@ -146,7 +292,13 @@ pub async fn create(
     claims: Option<Extension<Claims>>,
     Json(req): Json<CreateCredentialRequest>,
 ) -> AppResult<(StatusCode, Json<CredentialResponse>)> {
-    require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    let (scope, project_id) = normalize_scope(req.scope.as_deref(), req.project_id)?;
+    if scope == "global" {
+        require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    } else if let Some(pid) = project_id {
+        require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
+    }
+
     if req.name.trim().is_empty() {
         return Err(sunmao_shared::AppError::Validation("name is required".into()));
     }
@@ -207,20 +359,22 @@ pub async fn create(
     }
 
     let credential = sqlx::query_as::<_, Credential>(
-        r#"INSERT INTO credentials (name, cred_type, data)
-           VALUES ($1, $2, $3)
-           RETURNING id, name, cred_type, data, created_at"#
+        r#"INSERT INTO credentials (name, cred_type, data, scope, project_id)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, name, cred_type, data, scope, project_id, created_at"#
     )
-    .bind(&req.name)
+    .bind(req.name.trim())
     .bind(&cred_type)
     .bind(&data)
+    .bind(&scope)
+    .bind(project_id)
     .fetch_one(&state.db)
     .await
     .map_err(|e| {
         if let Some(db_err) = e.as_database_error() {
             if db_err.code().as_deref() == Some("23505") {
                 return sunmao_shared::AppError::Conflict(format!(
-                    "credential name '{}' already exists",
+                    "credential name '{}' already exists in this scope",
                     req.name
                 ));
             }
@@ -228,11 +382,99 @@ pub async fn create(
         sunmao_shared::AppError::from(e)
     })?;
 
+    let project_name: Option<String> = if let Some(pid) = credential.project_id {
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&state.db)
+            .await?
+    } else {
+        None
+    };
+
     // 审计日志
     let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
-    log_audit(&state, "create_credential", "credential", Some(&credential.id.to_string()), &username).await;
+    log_audit_full(
+        &state,
+        "create_credential",
+        "credential",
+        Some(&credential.id.to_string()),
+        &username,
+        "",
+        serde_json::json!({ "name": credential.name, "scope": credential.scope, "project_id": credential.project_id }),
+    )
+    .await;
 
-    Ok((StatusCode::CREATED, Json(CredentialResponse::from(credential))))
+    let mut resp = CredentialResponse::from(credential);
+    resp.project_name = project_name;
+    Ok((StatusCode::CREATED, Json(resp)))
+}
+
+/// PUT /api/credentials/:id/scope
+pub async fn update_scope(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
+    Json(req): Json<UpdateCredentialScopeRequest>,
+) -> AppResult<Json<CredentialResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    let (scope, project_id) = normalize_scope(Some(&req.scope), req.project_id)?;
+
+    if let Some(pid) = project_id {
+        let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&state.db)
+            .await?;
+        if exists.is_none() {
+            return Err(AppError::NotFound(format!("project {pid} not found")));
+        }
+    }
+
+    let credential = sqlx::query_as::<_, Credential>(
+        r#"UPDATE credentials
+           SET scope = $2, project_id = $3
+           WHERE id = $1
+           RETURNING id, name, cred_type, data, scope, project_id, created_at"#,
+    )
+    .bind(id)
+    .bind(&scope)
+    .bind(project_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| {
+        if let Some(db_err) = e.as_database_error() {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::Conflict("target scope already has a credential with the same name".into());
+            }
+        }
+        AppError::from(e)
+    })?
+    .ok_or_else(|| AppError::NotFound(format!("credential {} not found", id)))?;
+
+    let project_name: Option<String> = if let Some(pid) = credential.project_id {
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&state.db)
+            .await?
+    } else {
+        None
+    };
+
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit_full(
+        &state,
+        "update_credential_scope",
+        "credential",
+        Some(&credential.id.to_string()),
+        &username,
+        "",
+        serde_json::json!({ "scope": credential.scope, "project_id": credential.project_id }),
+    )
+    .await;
+
+    let mut resp = CredentialResponse::from(credential);
+    resp.project_name = project_name;
+    Ok(Json(resp))
 }
 
 /// DELETE /api/credentials/:id
@@ -242,7 +484,21 @@ pub async fn remove(
     Path(id): Path<Uuid>,
     claims: Option<Extension<Claims>>,
 ) -> AppResult<StatusCode> {
-    require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    let existing: Option<(String, Option<Uuid>)> =
+        sqlx::query_as("SELECT scope, project_id FROM credentials WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+
+    let Some((scope, project_id)) = existing else {
+        return Err(sunmao_shared::AppError::NotFound(format!("credential {} not found", id)));
+    };
+
+    if scope == "global" {
+        require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    } else if let Some(pid) = project_id {
+        require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
+    }
 
     let result = sqlx::query("DELETE FROM credentials WHERE id = $1")
         .bind(id)

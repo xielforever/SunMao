@@ -1,5 +1,11 @@
 SunMao 已通过 Helm 部署完成（前后端已拆分为独立 Deployment / Service）！
 
+{{- if and .Values.postgres.enabled (not .Values.postgres.persistence.enabled) }}
+⚠️ [WARNING] 当前内置 PostgreSQL 未开启持久化（postgres.persistence.enabled=false），正使用 emptyDir 临时卷！
+   Pod 重启或重建将导致全部项目、流水线、构建记录与凭证丢失。
+   生产环境请务必设置：--set postgres.persistence.enabled=true（或设置 postgres.enabled=false 接入外部 PostgreSQL 17）。
+{{- end }}
+
 1. 查看 Pod 状态：
    kubectl get pods -n {{ .Release.Namespace }}
 

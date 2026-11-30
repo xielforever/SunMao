@@ -37,10 +37,13 @@ export interface StepDoc {
 export const TOP_LEVEL_FIELDS: FieldDoc[] = [
   { name: 'name', type: 'string', required: true, desc: 'Pipeline 名称' },
   { name: 'description', type: 'string', required: false, desc: 'Pipeline 描述' },
+  { name: 'triggers', type: 'TriggerConfig', required: false, desc: '声明式 Webhook 触发规则（branches / branches_ignore / tags / pull_request / paths / report_commit_status）；省略时仅触发默认分支 Push' },
   { name: 'params', type: 'ParamDef[]', required: false, desc: '构建参数声明，触发时校验并注入为环境变量' },
   { name: 'env', type: 'map<string,string>', required: false, desc: '全局环境变量，可在字段中用 ${KEY} 引用' },
   { name: 'environment', type: 'string', required: false, desc: '点名执行环境。留空则跟随 SunMao 部署环境：有集群用当前集群，只有 Docker 用本机 Docker，都没有用主机。本地/远程 Docker 只在没有集群或点名时使用' },
+  { name: 'timeout_secs', type: 'integer', required: false, desc: '流水线主流程总超时秒数（>= 1）；超时后中止主步骤并触发 post.on_failure / post.always' },
   { name: 'steps', type: 'StepDef[]', required: true, desc: '步骤列表，按顺序执行；同 parallel_group 的相邻步骤并行' },
+  { name: 'post', type: 'PostHooksDef', required: false, desc: '后置钩子：支持 on_success / on_failure / always 三组收尾步骤（禁止包含 manual_approval）' },
 ];
 
 /** 构建参数字段 */
@@ -70,6 +73,8 @@ export const COMMON_FIELDS: FieldDoc[] = [
   { name: 'continue_on_error', type: 'bool', required: false, desc: '为 true 时该步骤失败不中止流水线', default: 'false' },
   { name: 'workspace', type: 'bool', required: false, desc: '为 true 时挂载 per-build 共享工作目录，用于产物跨步骤流转', default: 'false' },
   { name: 'parallel_group', type: 'string', required: false, desc: '相同分组名的相邻步骤并行执行（manual_approval 不可用）' },
+  { name: 'retries', type: 'integer', required: false, desc: '步骤失败重试次数（0-5）', default: '0' },
+  { name: 'retry_delay_secs', type: 'integer', required: false, desc: '每次重试前的等待秒数（1-300）', default: '5' },
 ];
 
 /** 变量替换与注入顺序说明 */
@@ -172,16 +177,23 @@ export const STEP_DOCS: StepDoc[] = [
     type: 'notification',
     title: '通知',
     stage: '阶段一',
-    summary: '向 URL 发送 POST webhook 通知（默认空 JSON body）。',
+    summary: '向 Webhook 发送 IM 卡片或自定义 JSON 通知；auto 模式自动识别飞书、钉钉、企微、Slack。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'url', type: 'string', required: true, desc: 'webhook 地址' },
-      { name: 'payload', type: 'string', required: false, desc: 'POST body（默认 {}）' },
+      { name: 'channel', type: 'auto | feishu | dingtalk | wecom | slack | generic', required: false, desc: '通知渠道（默认 auto 按域名识别）', default: 'auto' },
+      { name: 'title', type: 'string', required: false, desc: '卡片标题（支持 ${VAR}）' },
+      { name: 'message', type: 'string', required: false, desc: '卡片正文（Markdown，支持 ${VAR}）' },
+      { name: 'secret', type: 'string', required: false, desc: '加签密钥（支持飞书/钉钉 HMAC-SHA256 加签）' },
+      { name: 'payload', type: 'string', required: false, desc: 'generic 渠道自定义 JSON body（默认 {}）' },
     ],
     example: `- type: notification
-  name: notify-done
-  url: https://hooks.example.com/done
-  payload: '{"status":"ok"}'`,
+  name: notify-feishu
+  url: https://open.feishu.cn/open-apis/bot/v2/hook/xxx
+  channel: auto
+  title: "构建完成 #\${BUILD_NUMBER}"
+  message: "状态: **\${BUILD_STATUS}**"
+  secret: "\${FEISHU_SIGN_SECRET}"`,
   },
   {
     type: 'http_request',
@@ -245,11 +257,17 @@ export const STEP_DOCS: StepDoc[] = [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'prompt', type: 'string', required: false, desc: '审批提示语' },
       { name: 'approvers', type: 'string[]', required: false, desc: '可批准人列表；为空则任意登录用户可批' },
+      { name: 'timeout_secs', type: 'number', required: false, desc: '审批超时秒数（>= 1）；超时自动置为 failed（留空不超时）' },
+      { name: 'notify_url', type: 'string', required: false, desc: '挂起时发送审批提醒卡片的 Webhook URL（留空回退流水线通知地址）' },
+      { name: 'notify_channel', type: 'auto | feishu | dingtalk | wecom | slack | generic', required: false, desc: '审批提醒通知渠道', default: 'auto' },
     ],
     example: `- type: manual_approval
   name: approve-prod
   prompt: "确认部署到生产环境？"
   approvers: [alice, bob]
+  timeout_secs: 1800
+  notify_url: "https://oapi.dingtalk.com/robot/send?access_token=xxx"
+  notify_channel: auto
   when: '\${TARGET_ENV} == "prod"'`,
   },
   {
@@ -383,16 +401,30 @@ export const STEP_DOCS: StepDoc[] = [
     type: 'container_deploy',
     title: '容器部署',
     stage: '部署',
-    summary: '在 Docker 档把镜像启动为容器。远程 Docker 需流水线点名对应环境。',
+    summary: '在 Docker 档（本地或远程 Docker）幂等部署容器：按策略拉取镜像、自动清理同名旧容器、注入端口/环境变量/卷并校验运行状态。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'image', type: 'string', required: true, desc: '要启动的镜像' },
       { name: 'container_name', type: 'string', required: false, desc: '容器名，默认 sunmao-<步骤名>' },
+      { name: 'ports', type: 'string[]', required: false, desc: '端口映射列表，如 ["8080:80"]' },
+      { name: 'env', type: 'map<string,string>', required: false, desc: '容器环境变量（支持 ${VAR}）' },
+      { name: 'volumes', type: 'string[]', required: false, desc: '挂载卷列表，如 ["/data:/app/data:ro"]' },
+      { name: 'network', type: 'string', required: false, desc: '指定 Docker 网络名' },
+      { name: 'restart_policy', type: 'unless-stopped | always | on-failure | no', required: false, desc: '容器重启策略', default: 'unless-stopped' },
+      { name: 'pull_policy', type: 'always | if_not_present | never', required: false, desc: '镜像拉取策略', default: 'always' },
+      { name: 'registry_credential', type: 'string', required: false, desc: '私有镜像仓库凭证名' },
+      { name: 'health_check_secs', type: 'number', required: false, desc: '启动后等待校验 Running 的秒数', default: '3' },
     ],
     example: `- type: container_deploy
   name: deploy-container
   image: \${IMAGE}
-  container_name: app`,
+  container_name: app
+  ports:
+    - "8080:80"
+  env:
+    APP_ENV: production
+  restart_policy: unless-stopped
+  pull_policy: always`,
   },
   {
     type: 'helm_deploy',
@@ -617,5 +649,39 @@ steps:
       image.tag: "latest"
     set_secrets:
       app.token: "cred:demo-secret.token"`,
+  },
+  {
+    title: 'Webhook 过滤 + 超时 + 步骤重试 + post 收尾',
+    yaml: `name: guarded-ci
+triggers:
+  branches: ["main", "release/*"]
+  branches_ignore: ["release/legacy-*"]
+  tags: ["v*"]
+  pull_request:
+    enabled: true
+    target_branches: ["main"]
+  paths: ["backend/**", "frontend/**"]
+  report_commit_status: true
+timeout_secs: 1800
+steps:
+  - type: git_clone
+    name: clone
+    url: https://gitee.com/org/repo.git
+    workspace: true
+    retries: 2
+    retry_delay_secs: 5
+  - type: shell
+    name: test
+    workspace: true
+    script: cargo test --workspace
+post:
+  on_failure:
+    - type: notification
+      name: alert
+      url: https://hooks.example.com/ci-fail
+  always:
+    - type: print
+      name: summary
+      message: "build \${BUILD_NUMBER} finished with status=\${BUILD_STATUS}"`,
   },
 ];

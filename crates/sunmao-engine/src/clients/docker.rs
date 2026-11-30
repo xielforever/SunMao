@@ -86,11 +86,17 @@ impl DockerAuthContext {
                 set_private_file_mode(&key_path);
 
                 let known_hosts = ssh_dir.join("known_hosts");
-                let config_content = format!(
-                    "Host *\n  IdentityFile {}\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile {}\n",
+                let passphrase = passphrase
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty());
+                let mut config_content = format!(
+                    "Host *\n  IdentityFile \"{}\"\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n  UserKnownHostsFile \"{}\"\n  LogLevel ERROR\n",
                     key_path.display(),
                     known_hosts.display()
                 );
+                if passphrase.is_none() {
+                    config_content.push_str("  BatchMode yes\n");
+                }
                 let cfg_path = ssh_dir.join("config");
                 std::fs::write(&cfg_path, config_content)?;
                 set_private_file_mode(&cfg_path);
@@ -105,7 +111,32 @@ impl DockerAuthContext {
                     temp_dir.to_string_lossy().to_string(),
                 ));
 
-                if let Some(pass) = passphrase.filter(|p| !p.is_empty()) {
+                // OpenSSH on Linux reads pw_dir (~/.ssh/config) from /etc/passwd instead of $HOME,
+                // so prepend a tiny ssh wrapper on PATH that explicitly passes `-F <cfg_path>`.
+                #[cfg(unix)]
+                {
+                    let bin_dir = temp_dir.join("bin");
+                    std::fs::create_dir_all(&bin_dir)?;
+                    set_private_dir_mode(&bin_dir);
+                    let current_path = std::env::var("PATH").unwrap_or_default();
+                    let real_ssh = resolve_real_ssh_binary(&current_path);
+                    let wrapper_path = bin_dir.join("ssh");
+                    let wrapper_script = format!(
+                        "#!/bin/sh\nexec {} -F {} \"$@\"\n",
+                        shell_single_quote(&real_ssh),
+                        shell_single_quote(&cfg_path.to_string_lossy())
+                    );
+                    std::fs::write(&wrapper_path, wrapper_script)?;
+                    set_executable_private_mode(&wrapper_path);
+                    let new_path = if current_path.is_empty() {
+                        bin_dir.to_string_lossy().to_string()
+                    } else {
+                        format!("{}:{}", bin_dir.display(), current_path)
+                    };
+                    env_vars.push(("PATH".to_string(), new_path));
+                }
+
+                if let Some(pass) = passphrase {
                     let askpass = temp_dir.join("askpass.sh");
                     let escaped = pass.replace('\'', "'\\''");
                     std::fs::write(&askpass, format!("#!/bin/sh\nprintf '%s\\n' '{escaped}'\n"))?;
@@ -171,6 +202,22 @@ fn set_executable_private_mode(path: &std::path::Path) {
 
 #[cfg(not(unix))]
 fn set_executable_private_mode(_path: &std::path::Path) {}
+
+#[cfg(unix)]
+fn resolve_real_ssh_binary(current_path: &str) -> String {
+    for dir in std::env::split_paths(current_path) {
+        let candidate = dir.join("ssh");
+        if candidate.is_file() {
+            return candidate.to_string_lossy().to_string();
+        }
+    }
+    "/usr/bin/ssh".to_string()
+}
+
+#[cfg(unix)]
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
 
 /// 执行已经计划好的 docker 命令，并把选择的环境写进日志。
 pub async fn run_planned(
@@ -324,8 +371,45 @@ mod tests {
             .expect("ssh context");
             dir_path = ctx.temp_dir().to_path_buf();
             assert!(dir_path.join(".ssh").join("id_key").exists());
-            assert!(dir_path.join(".ssh").join("config").exists());
+            let cfg_path = dir_path.join(".ssh").join("config");
+            assert!(cfg_path.exists());
+            let cfg = std::fs::read_to_string(&cfg_path).unwrap();
+            assert!(cfg.contains("StrictHostKeyChecking accept-new"));
+            assert!(cfg.contains("IdentitiesOnly yes"));
+            assert!(cfg.contains("LogLevel ERROR"));
+            assert!(!cfg.contains("BatchMode yes"));
             assert!(dir_path.join("askpass.sh").exists());
+            #[cfg(unix)]
+            {
+                let wrapper = std::fs::read_to_string(dir_path.join("bin").join("ssh")).unwrap();
+                assert!(wrapper.contains("-F"));
+                assert!(wrapper.contains(&cfg_path.to_string_lossy().to_string()));
+                let bin_prefix = format!("{}:", dir_path.join("bin").display());
+                assert!(ctx
+                    .env_vars()
+                    .iter()
+                    .any(|(k, v)| k == "PATH" && (v.starts_with(&bin_prefix) || v == &dir_path.join("bin").to_string_lossy())));
+            }
+        }
+        assert!(!dir_path.exists());
+    }
+
+    #[test]
+    fn test_docker_auth_context_ssh_without_passphrase_enables_batch_mode() {
+        let dir_path;
+        {
+            let ctx = DockerAuthContext::from_material(DockerAuthMaterial::Ssh {
+                private_key: "PRIVATE-KEY".to_string(),
+                passphrase: None,
+            })
+            .expect("ssh context without passphrase");
+            dir_path = ctx.temp_dir().to_path_buf();
+            let cfg = std::fs::read_to_string(dir_path.join(".ssh").join("config")).unwrap();
+            assert!(cfg.contains("BatchMode yes"));
+            assert!(cfg.contains("StrictHostKeyChecking accept-new"));
+            assert!(cfg.contains("IdentitiesOnly yes"));
+            assert!(cfg.contains("LogLevel ERROR"));
+            assert!(!dir_path.join("askpass.sh").exists());
         }
         assert!(!dir_path.exists());
     }

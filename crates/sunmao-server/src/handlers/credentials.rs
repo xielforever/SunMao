@@ -12,8 +12,8 @@ use crate::middleware::rbac::{
     effective_project_perms, has_global_perm, require_global, visible_project_ids,
 };
 use sunmao_shared::dto::{
-    CreateCredentialRequest, CredentialQuery, CredentialResponse, ListResponse,
-    UpdateCredentialScopeRequest,
+    CreateCredentialRequest, CredentialQuery, CredentialResponse, GenerateSshKeyRequest,
+    GenerateSshKeyResponse, ListResponse, UpdateCredentialScopeRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::Credential;
@@ -524,4 +524,249 @@ pub async fn remove(
     log_audit(&state, "delete_credential", "credential", Some(&id.to_string()), &username).await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn sanitize_ssh_comment(raw: &str, fallback_name: &str) -> String {
+    let base = {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            format!("sunmao-{}", fallback_name.trim())
+        } else {
+            trimmed.to_string()
+        }
+    };
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '@' | '/' | '-') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(96)
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "sunmao".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn build_ssh_install_command(public_key: &str) -> String {
+    let normalized = public_key.lines().next().unwrap_or(public_key).trim();
+    let escaped = normalized.replace('\'', "'\\''");
+    format!(
+        "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '{escaped}' ~/.ssh/authorized_keys || echo '{escaped}' >> ~/.ssh/authorized_keys)"
+    )
+}
+
+struct TempDirGuard(std::path::PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn set_private_dir_mode(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_private_dir_mode(_path: &std::path::Path) {}
+
+async fn generate_ed25519_keypair(comment: &str) -> AppResult<(String, String)> {
+    let temp_dir = std::env::temp_dir().join(format!("sunmao-ssh-keygen-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir)
+        .map_err(|e| AppError::Internal(format!("创建临时密钥目录失败：{e}")))?;
+    set_private_dir_mode(&temp_dir);
+    let _guard = TempDirGuard(temp_dir.clone());
+
+    let key_path = temp_dir.join("id_ed25519");
+    let pub_path = temp_dir.join("id_ed25519.pub");
+    let key_path_str = key_path
+        .to_str()
+        .ok_or_else(|| AppError::Internal("临时密钥路径包含非 UTF-8 字符".into()))?;
+
+    let mut cmd = tokio::process::Command::new("ssh-keygen");
+    cmd.args(["-t", "ed25519", "-N", "", "-C", comment, "-f", key_path_str])
+        .stdin(std::process::Stdio::null());
+
+    let output = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| AppError::Internal("ssh-keygen 执行超时".into()))?
+        .map_err(|e| AppError::Internal(format!("无法启动 ssh-keygen（请确认服务端已安装 openssh-client）：{e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Internal(format!(
+            "ssh-keygen 生成密钥失败（exit {:?}）：{}",
+            output.status.code(),
+            stderr.trim()
+        )));
+    }
+
+    let private_key = std::fs::read_to_string(&key_path)
+        .map_err(|e| AppError::Internal(format!("读取生成私钥失败：{e}")))?;
+    let public_key = std::fs::read_to_string(&pub_path)
+        .map_err(|e| AppError::Internal(format!("读取生成公钥失败：{e}")))?
+        .trim()
+        .to_string();
+
+    if !private_key.contains("BEGIN OPENSSH PRIVATE KEY") || !public_key.starts_with("ssh-ed25519 ") {
+        return Err(AppError::Internal("生成的 SSH 密钥格式异常".into()));
+    }
+
+    Ok((private_key, public_key))
+}
+
+/// POST /api/credentials/generate-ssh-key
+pub async fn generate_ssh_key(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    claims: Option<Extension<Claims>>,
+    Json(req): Json<GenerateSshKeyRequest>,
+) -> AppResult<(StatusCode, Json<GenerateSshKeyResponse>)> {
+    let (scope, project_id) = normalize_scope(req.scope.as_deref(), req.project_id)?;
+    if scope == "global" {
+        require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    } else if let Some(pid) = project_id {
+        require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
+    }
+
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AppError::Validation("name is required".into()));
+    }
+
+    let comment = sanitize_ssh_comment(req.comment.as_deref().unwrap_or(""), name);
+    let (private_key, public_key) = generate_ed25519_keypair(&comment).await?;
+
+    let mut data = serde_json::json!({
+        "private_key": private_key,
+        "public_key": public_key,
+    });
+    let cfg = state.current_config();
+    if let Some(key) = cfg.auth.resolved_encryption_key() {
+        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
+            .map_err(|e| AppError::Internal(format!("encryption error: {e}")))?;
+    }
+
+    let credential = sqlx::query_as::<_, Credential>(
+        r#"INSERT INTO credentials (name, cred_type, data, scope, project_id)
+           VALUES ($1, 'ssh_key', $2, $3, $4)
+           RETURNING id, name, cred_type, data, scope, project_id, created_at"#,
+    )
+    .bind(name)
+    .bind(&data)
+    .bind(&scope)
+    .bind(project_id)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if let Some(db_err) = e.as_database_error() {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::Conflict(format!(
+                    "credential name '{name}' already exists in this scope"
+                ));
+            }
+        }
+        AppError::from(e)
+    })?;
+
+    let project_name: Option<String> = if let Some(pid) = credential.project_id {
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&state.db)
+            .await?
+    } else {
+        None
+    };
+
+    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    log_audit_full(
+        &state,
+        "generate_ssh_key_credential",
+        "credential",
+        Some(&credential.id.to_string()),
+        &username,
+        "",
+        serde_json::json!({ "name": credential.name, "scope": credential.scope, "project_id": credential.project_id }),
+    )
+    .await;
+
+    let install_command = build_ssh_install_command(&public_key);
+    let mut resp = CredentialResponse::from(credential);
+    resp.project_name = project_name;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(GenerateSshKeyResponse {
+            credential: resp,
+            public_key,
+            install_command,
+        }),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_ssh_comment_strips_unsafe_chars() {
+        assert_eq!(sanitize_ssh_comment("", "edge docker"), "sunmao-edge-docker");
+        assert_eq!(
+            sanitize_ssh_comment("ops@host; rm -rf /", "edge"),
+            "ops@host--rm--rf-/"
+        );
+        assert_eq!(sanitize_ssh_comment("!!!", "###"), "sunmao");
+    }
+
+    #[test]
+    fn test_build_ssh_install_command_is_idempotent_and_quoted() {
+        let pub_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey sunmao-edge";
+        let cmd = build_ssh_install_command(pub_key);
+        assert!(cmd.contains("mkdir -p ~/.ssh && chmod 700 ~/.ssh"));
+        assert!(cmd.contains("chmod 600 ~/.ssh/authorized_keys"));
+        assert!(cmd.contains("grep -qxF 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey sunmao-edge'"));
+        assert!(cmd.contains("|| echo 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey sunmao-edge' >> ~/.ssh/authorized_keys"));
+
+        let quoted = build_ssh_install_command("ssh-ed25519 AAAA o'brien\nextra");
+        assert!(quoted.contains("o'\\''brien"));
+        assert!(!quoted.contains("extra"));
+    }
+
+    #[tokio::test]
+    async fn test_generate_ed25519_keypair_and_encrypt_keeps_public_key_plain() {
+        let (priv_key, pub_key) = generate_ed25519_keypair("sunmao-test").await.unwrap();
+        assert!(priv_key.contains("BEGIN OPENSSH PRIVATE KEY"));
+        assert!(pub_key.starts_with("ssh-ed25519 "));
+        assert!(pub_key.ends_with("sunmao-test"));
+
+        let enc_key = [7u8; 32];
+        let mut data = serde_json::json!({
+            "private_key": priv_key,
+            "public_key": pub_key,
+        });
+        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &enc_key).unwrap();
+        assert!(data["private_key"].as_str().unwrap().starts_with("enc:"));
+        assert_eq!(data["public_key"].as_str().unwrap(), pub_key);
+
+        let cred = Credential {
+            id: Uuid::new_v4(),
+            name: "edge-ssh".to_string(),
+            cred_type: "ssh_key".to_string(),
+            data,
+            scope: "global".to_string(),
+            project_id: None,
+            created_at: chrono::Utc::now(),
+        };
+        let resp = CredentialResponse::from(cred);
+        assert_eq!(resp.public_key.as_deref(), Some(pub_key.as_str()));
+    }
 }

@@ -1,5 +1,5 @@
 import client from './client';
-import type { Credential, PaginatedResponse } from '../types';
+import type { Credential, GenerateSshKeyResponse, PaginatedResponse } from '../types';
 
 export async function getCredentials(
   page = 1,
@@ -20,6 +20,16 @@ export async function createCredential(payload: {
   project_id?: string;
 }): Promise<Credential> {
   const { data } = await client.post('/credentials', payload);
+  return data;
+}
+
+export async function generateSshKeyCredential(payload: {
+  name: string;
+  scope?: 'global' | 'project';
+  project_id?: string;
+  comment?: string;
+}): Promise<GenerateSshKeyResponse> {
+  const { data } = await client.post('/credentials/generate-ssh-key', payload);
   return data;
 }
 

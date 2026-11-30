@@ -267,10 +267,17 @@ export interface Credential {
   name: string;
   cred_type: string;
   account_url?: string | null;
+  public_key?: string | null;
   scope?: 'global' | 'project';
   project_id?: string | null;
   project_name?: string | null;
   created_at: string;
+}
+
+export interface GenerateSshKeyResponse {
+  credential: Credential;
+  public_key: string;
+  install_command: string;
 }
 
 export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';

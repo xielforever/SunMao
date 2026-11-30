@@ -1,9 +1,15 @@
 import React, { useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tabs } from 'antd';
-import { ApiOutlined, PlusOutlined, EditOutlined } from '@ant-design/icons';
-import { getCredentials, createCredential, updateCredentialScope, deleteCredential } from '../api/credentials';
+import { Alert, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tabs } from 'antd';
+import { ApiOutlined, CopyOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  createCredential,
+  deleteCredential,
+  generateSshKeyCredential,
+  getCredentials,
+  updateCredentialScope,
+} from '../api/credentials';
 import { getProjects } from '../api/projects';
 import { testGiteeConnection } from '../api/gitee';
 import { useAuth } from '../hooks/useAuth';
@@ -11,6 +17,21 @@ import ApiTokensPanel from '../components/ApiTokensPanel';
 import type { Credential } from '../types';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
+
+function buildSshInstallCommand(publicKey: string): string {
+  const normalized = publicKey.split(/\r?\n/)[0].trim();
+  const escaped = normalized.replace(/'/g, "'\\''");
+  return `mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -qxF '${escaped}' ~/.ssh/authorized_keys || echo '${escaped}' >> ~/.ssh/authorized_keys)`;
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success(`已复制${label}`);
+  } catch {
+    message.warning(`自动复制失败，请手动全选复制${label}`);
+  }
+}
 
 const credTypeLabels: Record<string, string> = {
   github_token: 'GitHub Token',
@@ -40,6 +61,12 @@ const Settings: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [scopeModalCred, setScopeModalCred] = useState<Credential | null>(null);
   const [credType, setCredType] = useState('swr_auth');
+  const [sshKeyMode, setSshKeyMode] = useState<'generate' | 'manual'>('generate');
+  const [sshGuide, setSshGuide] = useState<{
+    name: string;
+    publicKey: string;
+    installCommand: string;
+  } | null>(null);
   const [createScope, setCreateScope] = useState<'global' | 'project'>(canManageGlobal ? 'global' : 'project');
   const [scopeFilter, setScopeFilter] = useState<'global' | 'project' | undefined>();
   const [projectFilter, setProjectFilter] = useState<string | undefined>();
@@ -70,7 +97,28 @@ const Settings: React.FC = () => {
       setModalOpen(false);
       form.resetFields();
       setCredType('swr_auth');
+      setSshKeyMode('generate');
       setCreateScope(canManageGlobal ? 'global' : 'project');
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const generateSshMut = useMutation({
+    mutationFn: generateSshKeyCredential,
+    onSuccess: (res) => {
+      message.success('SSH 密钥凭证已生成');
+      queryClient.invalidateQueries({ queryKey: ['credentials'] });
+      queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
+      setModalOpen(false);
+      form.resetFields();
+      setCredType('swr_auth');
+      setSshKeyMode('generate');
+      setCreateScope(canManageGlobal ? 'global' : 'project');
+      setSshGuide({
+        name: res.credential.name,
+        publicKey: res.public_key,
+        installCommand: res.install_command,
+      });
     },
     onError: (e: Error) => message.error(e.message),
   });
@@ -188,6 +236,21 @@ const Settings: React.FC = () => {
                 测试连接
               </Button>
             )}
+            {record.cred_type === 'ssh_key' && record.public_key && (
+              <Button
+                size="small"
+                icon={<KeyOutlined />}
+                onClick={() =>
+                  setSshGuide({
+                    name: record.name,
+                    publicKey: record.public_key as string,
+                    installCommand: buildSshInstallCommand(record.public_key as string),
+                  })
+                }
+              >
+                公钥
+              </Button>
+            )}
             {canManageGlobal && (
               <Button
                 size="small"
@@ -217,11 +280,21 @@ const Settings: React.FC = () => {
   ];
 
   const handleFinish = (values: Record<string, unknown>) => {
-    const { name, cred_type, scope, project_id, ...rest } = values;
+    const { name, cred_type, scope, project_id, comment, ...rest } = values;
     const targetScope = (scope as 'global' | 'project') || createScope;
+    const resolvedType = String(cred_type);
+    if (resolvedType === 'ssh_key' && sshKeyMode === 'generate') {
+      generateSshMut.mutate({
+        name: String(name),
+        scope: targetScope,
+        project_id: targetScope === 'project' ? (project_id as string) : undefined,
+        comment: typeof comment === 'string' && comment.trim() ? comment.trim() : undefined,
+      });
+      return;
+    }
     createMut.mutate({
       name: String(name),
-      cred_type: String(cred_type),
+      cred_type: resolvedType,
       scope: targetScope,
       project_id: targetScope === 'project' ? (project_id as string) : undefined,
       data: rest,
@@ -242,18 +315,37 @@ const Settings: React.FC = () => {
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
                   <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
                   {canCreateAny && (
-                    <Button
-                      type="primary"
-                      icon={<PlusOutlined />}
-                      onClick={() => {
-                        const defaultScope = canManageGlobal ? 'global' : 'project';
-                        setCreateScope(defaultScope);
-                        form.setFieldsValue({ scope: defaultScope });
-                        setModalOpen(true);
-                      }}
-                    >
-                      新建凭证
-                    </Button>
+                    <Space>
+                      <Button
+                        icon={<KeyOutlined />}
+                        onClick={() => {
+                          const defaultScope = canManageGlobal ? 'global' : 'project';
+                          setCreateScope(defaultScope);
+                          setCredType('ssh_key');
+                          setSshKeyMode('generate');
+                          form.resetFields();
+                          form.setFieldsValue({ scope: defaultScope, cred_type: 'ssh_key' });
+                          setModalOpen(true);
+                        }}
+                      >
+                        一键生成 SSH 密钥
+                      </Button>
+                      <Button
+                        type="primary"
+                        icon={<PlusOutlined />}
+                        onClick={() => {
+                          const defaultScope = canManageGlobal ? 'global' : 'project';
+                          setCreateScope(defaultScope);
+                          setCredType('swr_auth');
+                          setSshKeyMode('generate');
+                          form.resetFields();
+                          form.setFieldsValue({ scope: defaultScope, cred_type: 'swr_auth' });
+                          setModalOpen(true);
+                        }}
+                      >
+                        新建凭证
+                      </Button>
+                    </Space>
                   )}
                 </div>
 
@@ -325,9 +417,11 @@ const Settings: React.FC = () => {
           setModalOpen(false);
           form.resetFields();
           setCredType('swr_auth');
+          setSshKeyMode('generate');
         }}
         onOk={() => form.submit()}
-        confirmLoading={createMut.isPending}
+        okText={credType === 'ssh_key' && sshKeyMode === 'generate' ? '生成密钥并保存' : '确定'}
+        confirmLoading={createMut.isPending || generateSshMut.isPending}
       >
         <Form form={form} layout="vertical" onFinish={handleFinish}>
           <Form.Item name="name" label="凭证名称" rules={[{ required: true }]}>
@@ -339,7 +433,9 @@ const Settings: React.FC = () => {
                     ? 'gitee-token'
                     : credType === 'docker_tls'
                       ? 'edge-docker-tls'
-                      : 'registry-auth'
+                      : credType === 'ssh_key'
+                        ? 'edge-docker-ssh'
+                        : 'registry-auth'
               }
             />
           </Form.Item>
@@ -434,12 +530,37 @@ const Settings: React.FC = () => {
 
           {credType === 'ssh_key' && (
             <>
-              <Form.Item name="private_key" label="SSH 私钥" rules={[{ required: true }]}>
-                <Input.TextArea rows={6} className="sm-mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
+              <Form.Item label="密钥来源" style={{ marginBottom: 12 }}>
+                <Radio.Group
+                  value={sshKeyMode}
+                  onChange={(e) => setSshKeyMode(e.target.value)}
+                >
+                  <Radio value="generate">一键生成 Ed25519 密钥对（推荐）</Radio>
+                  <Radio value="manual">手动粘贴已有私钥</Radio>
+                </Radio.Group>
               </Form.Item>
-              <Form.Item name="passphrase" label="私钥口令（可选）">
-                <Input.Password />
-              </Form.Item>
+              {sshKeyMode === 'generate' ? (
+                <>
+                  <Alert
+                    type="info"
+                    showIcon
+                    style={{ marginBottom: 12 }}
+                    message="服务端将自动生成 Ed25519 密钥对，私钥加密存库，创建后立即给出写入目标主机的单行公钥命令。"
+                  />
+                  <Form.Item name="comment" label="公钥备注（可选）">
+                    <Input placeholder="默认 sunmao-<凭证名称>" />
+                  </Form.Item>
+                </>
+              ) : (
+                <>
+                  <Form.Item name="private_key" label="SSH 私钥" rules={[{ required: true }]}>
+                    <Input.TextArea rows={6} className="sm-mono" placeholder="-----BEGIN OPENSSH PRIVATE KEY-----" />
+                  </Form.Item>
+                  <Form.Item name="passphrase" label="私钥口令（可选）">
+                    <Input.Password />
+                  </Form.Item>
+                </>
+              )}
             </>
           )}
 
@@ -503,6 +624,69 @@ const Settings: React.FC = () => {
             }
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={`SSH 公钥配置指引：${sshGuide?.name ?? ''}`}
+        open={Boolean(sshGuide)}
+        width={680}
+        onCancel={() => setSshGuide(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setSshGuide(null)}>
+            完成
+          </Button>,
+        ]}
+      >
+        {sshGuide && (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message="私钥已使用 AES-256-GCM 加密保存在 SunMao 服务端，不会再次明文展示。"
+              description="请在目标 Docker 主机以对应登录用户执行下方一行命令；若非 root 用户，请同时执行 sudo usermod -aG docker $USER。"
+            />
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <Typography.Text strong>一行写入目标主机命令（可重复执行，不会重复追加）</Typography.Text>
+                <Button
+                  type="primary"
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() => copyText(sshGuide.installCommand, '一行写入命令')}
+                >
+                  复制一行命令
+                </Button>
+              </div>
+              <Input.TextArea
+                readOnly
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                className="sm-mono"
+                value={sshGuide.installCommand}
+              />
+            </div>
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                <Typography.Text strong>SSH 公钥（id_ed25519.pub）</Typography.Text>
+                <Button
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() => copyText(sshGuide.publicKey, '公钥')}
+                >
+                  复制公钥
+                </Button>
+              </div>
+              <Input.TextArea
+                readOnly
+                autoSize={{ minRows: 2, maxRows: 4 }}
+                className="sm-mono"
+                value={sshGuide.publicKey}
+              />
+            </div>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              写入后请前往「执行环境」→ 登记「远程 Docker」→ 选择「SSH 隧道（ssh:// + ssh_key 凭证）」并关联此凭证，点击「测试连接」验证。
+            </Typography.Text>
+          </Space>
+        )}
       </Modal>
     </div>
   );

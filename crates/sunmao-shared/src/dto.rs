@@ -499,10 +499,36 @@ pub struct CredentialResponse {
     pub cred_type: String,
     /// 代码托管账号地址，例如 `https://github.com/xielforever`。不含令牌。
     pub account_url: Option<String>,
+    /// SSH 密钥凭证对应的公钥文本（非敏感，仅 ssh_key 凭证生成时填充）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_key: Option<String>,
     pub scope: String,
     pub project_id: Option<Uuid>,
     pub project_name: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// 一键生成 SSH 密钥凭证请求
+#[derive(Debug, Deserialize)]
+pub struct GenerateSshKeyRequest {
+    pub name: String,
+    /// 作用域：`global`（默认）或 `project`
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// 当 scope = "project" 时必填
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    /// 可选公钥备注（默认 `sunmao-<name>`）
+    #[serde(default)]
+    pub comment: Option<String>,
+}
+
+/// 一键生成 SSH 密钥凭证响应（仅返回公钥与写入命令，不回传私钥）
+#[derive(Debug, Serialize)]
+pub struct GenerateSshKeyResponse {
+    pub credential: CredentialResponse,
+    pub public_key: String,
+    pub install_command: String,
 }
 
 /// 登记执行环境
@@ -770,11 +796,19 @@ impl From<crate::models::Credential> for CredentialResponse {
                     .filter(|url| !url.is_empty())
                     .map(str::to_string)
             });
+        let public_key = c
+            .data
+            .get("public_key")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         Self {
             id: c.id,
             name: c.name,
             cred_type: c.cred_type,
             account_url,
+            public_key,
             scope: c.scope,
             project_id: c.project_id,
             project_name: None,

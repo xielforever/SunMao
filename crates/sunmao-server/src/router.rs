@@ -52,6 +52,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/builds/{id}/logs", get(handlers::logs::stream_logs))
         // 凭证与执行环境管理
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
+        .route("/credentials/generate-ssh-key", post(handlers::credentials::generate_ssh_key))
         .route("/credentials/{id}", delete(handlers::credentials::remove))
         .route("/credentials/{id}/scope", put(handlers::credentials::update_scope))
         .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))

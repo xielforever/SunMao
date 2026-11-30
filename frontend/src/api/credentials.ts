@@ -1,9 +1,13 @@
 import client from './client';
 import type { Credential, PaginatedResponse } from '../types';
 
-export async function getCredentials(page = 1, pageSize = 20): Promise<PaginatedResponse<Credential>> {
+export async function getCredentials(
+  page = 1,
+  pageSize = 20,
+  filters?: { scope?: 'global' | 'project'; project_id?: string }
+): Promise<PaginatedResponse<Credential>> {
   const { data } = await client.get('/credentials', {
-    params: { page, page_size: pageSize },
+    params: { page, page_size: pageSize, ...filters },
   });
   return data;
 }
@@ -12,8 +16,18 @@ export async function createCredential(payload: {
   name: string;
   cred_type: string;
   data: Record<string, unknown>;
+  scope?: 'global' | 'project';
+  project_id?: string;
 }): Promise<Credential> {
   const { data } = await client.post('/credentials', payload);
+  return data;
+}
+
+export async function updateCredentialScope(
+  id: string,
+  payload: { scope: 'global' | 'project'; project_id?: string | null }
+): Promise<Credential> {
+  const { data } = await client.put(`/credentials/${id}/scope`, payload);
   return data;
 }
 

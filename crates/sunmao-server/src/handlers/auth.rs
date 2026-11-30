@@ -1,13 +1,13 @@
 //! 认证端点：本地用户登录、当前会话信息与个人改密
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::middleware::audit::log_audit;
+use crate::middleware::audit::{extract_client_ip, log_audit, log_audit_full};
 use crate::middleware::auth::{generate_user_token, hash_password, verify_password, AuthUser};
 use sunmao_shared::dto::{ChangePasswordRequest, CurrentUserResponse, GLOBAL_PERMISSIONS};
 use sunmao_shared::error::{AppError, AppResult};
@@ -35,12 +35,24 @@ pub struct LoginResponse {
 /// 验证本地用户账号（Argon2id），返回携带 uid/is_admin/ver 的 JWT token。
 pub async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> AppResult<(StatusCode, Json<LoginResponse>)> {
     let cfg = state.current_config();
     let auth_config = &cfg.auth;
+    let client_ip = extract_client_ip(&headers);
     let username = req.username.trim();
     if username.is_empty() || req.password.is_empty() {
+        log_audit_full(
+            &state,
+            "login_failed",
+            "auth",
+            None,
+            if username.is_empty() { "anonymous" } else { username },
+            &client_ip,
+            serde_json::json!({ "reason": "empty_credentials" }),
+        )
+        .await;
         return Err(AppError::Unauthorized("Invalid username or password".into()));
     }
 
@@ -55,13 +67,43 @@ pub async fn login(
     let Some((id, uname, display_name, password_hash, is_admin, global_permissions, is_active, token_version)) = row else {
         // 避免用户名枚举：执行一次虚拟校验保持近似耗时
         let _ = verify_password(&req.password, "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        log_audit_full(
+            &state,
+            "login_failed",
+            "auth",
+            None,
+            username,
+            &client_ip,
+            serde_json::json!({ "reason": "user_not_found" }),
+        )
+        .await;
         return Err(AppError::Unauthorized("Invalid username or password".into()));
     };
 
     if !verify_password(&req.password, &password_hash) {
+        log_audit_full(
+            &state,
+            "login_failed",
+            "auth",
+            Some(&id.to_string()),
+            &uname,
+            &client_ip,
+            serde_json::json!({ "reason": "bad_password" }),
+        )
+        .await;
         return Err(AppError::Unauthorized("Invalid username or password".into()));
     }
     if !is_active {
+        log_audit_full(
+            &state,
+            "login_failed",
+            "auth",
+            Some(&id.to_string()),
+            &uname,
+            &client_ip,
+            serde_json::json!({ "reason": "disabled" }),
+        )
+        .await;
         return Err(AppError::Forbidden("User account is disabled".into()));
     }
 
@@ -79,6 +121,17 @@ pub async fn login(
         auth_config.token_expiry_secs,
     )
     .map_err(|e| AppError::Internal(format!("Failed to generate token: {e}")))?;
+
+    log_audit_full(
+        &state,
+        "login_success",
+        "auth",
+        Some(&id.to_string()),
+        &uname,
+        &client_ip,
+        serde_json::json!({ "user_id": id }),
+    )
+    .await;
 
     Ok((
         StatusCode::OK,

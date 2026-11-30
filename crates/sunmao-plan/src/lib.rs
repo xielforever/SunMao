@@ -213,6 +213,145 @@ pub fn plan_shell_run(
     Ok(DockerRunPlan { docker_host, args })
 }
 
+/// 幂等容器部署规格
+#[derive(Debug, Clone)]
+pub struct ContainerDeploySpec {
+    pub image: String,
+    pub container_name: String,
+    pub ports: Vec<String>,
+    pub env: HashMap<String, String>,
+    pub volumes: Vec<String>,
+    pub network: Option<String>,
+    pub restart_policy: String,
+    pub pull_policy: String,
+    pub extra_args: Vec<String>,
+}
+
+/// 幂等容器部署有序命令计划
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerDeployPlans {
+    pub pull: DockerRunPlan,
+    pub image_inspect: DockerRunPlan,
+    pub remove_old: DockerRunPlan,
+    pub run: DockerRunPlan,
+    pub inspect: DockerRunPlan,
+    pub logs: DockerRunPlan,
+}
+
+/// 生成幂等容器部署计划（先拉取、再清理同名旧容器、再带完整配置启动与状态验活）。只适用于 Docker 档。
+pub fn plan_container_deploy(
+    choice: &RuntimeChoice,
+    spec: &ContainerDeploySpec,
+) -> Result<ContainerDeployPlans, String> {
+    let docker_host = match choice {
+        RuntimeChoice::LocalDocker => None,
+        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
+            return Err("container deploy requires the docker tier".to_string());
+        }
+    };
+    if spec.image.trim().is_empty() {
+        return Err("container_deploy requires a non-empty image".to_string());
+    }
+    if spec.container_name.trim().is_empty() {
+        return Err("container_deploy requires a non-empty container_name".to_string());
+    }
+    let restart = if spec.restart_policy.trim().is_empty() {
+        "unless-stopped"
+    } else {
+        spec.restart_policy.trim()
+    };
+    if !matches!(restart, "no" | "on-failure" | "always" | "unless-stopped") {
+        return Err(format!("invalid restart_policy '{restart}'"));
+    }
+    let pull_policy = if spec.pull_policy.trim().is_empty() {
+        "always"
+    } else {
+        spec.pull_policy.trim()
+    };
+    if !matches!(pull_policy, "always" | "if_not_present" | "never") {
+        return Err(format!("invalid pull_policy '{pull_policy}'"));
+    }
+
+    let mut run_args = vec![
+        "run".to_string(),
+        "-d".to_string(),
+        "--name".to_string(),
+        spec.container_name.clone(),
+        "--restart".to_string(),
+        restart.to_string(),
+    ];
+    for p in &spec.ports {
+        let t = p.trim();
+        if !t.is_empty() {
+            run_args.push("-p".to_string());
+            run_args.push(t.to_string());
+        }
+    }
+    let mut env_keys: Vec<&String> = spec.env.keys().collect();
+    env_keys.sort();
+    for k in env_keys {
+        let val = &spec.env[k];
+        run_args.push("-e".to_string());
+        run_args.push(format!("{k}={val}"));
+    }
+    for v in &spec.volumes {
+        let t = v.trim();
+        if !t.is_empty() {
+            run_args.push("-v".to_string());
+            run_args.push(t.to_string());
+        }
+    }
+    if let Some(net) = spec.network.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        run_args.push("--network".to_string());
+        run_args.push(net.to_string());
+    }
+    for arg in &spec.extra_args {
+        let t = arg.trim();
+        if !t.is_empty() {
+            run_args.push(t.to_string());
+        }
+    }
+    run_args.push(spec.image.clone());
+
+    Ok(ContainerDeployPlans {
+        pull: DockerRunPlan {
+            docker_host: docker_host.clone(),
+            args: vec!["pull".to_string(), spec.image.clone()],
+        },
+        image_inspect: DockerRunPlan {
+            docker_host: docker_host.clone(),
+            args: vec!["image".to_string(), "inspect".to_string(), spec.image.clone()],
+        },
+        remove_old: DockerRunPlan {
+            docker_host: docker_host.clone(),
+            args: vec!["rm".to_string(), "-f".to_string(), spec.container_name.clone()],
+        },
+        run: DockerRunPlan {
+            docker_host: docker_host.clone(),
+            args: run_args,
+        },
+        inspect: DockerRunPlan {
+            docker_host: docker_host.clone(),
+            args: vec![
+                "inspect".to_string(),
+                "-f".to_string(),
+                "{{.State.Running}} {{.State.ExitCode}}".to_string(),
+                spec.container_name.clone(),
+            ],
+        },
+        logs: DockerRunPlan {
+            docker_host,
+            args: vec![
+                "logs".to_string(),
+                "--tail".to_string(),
+                "50".to_string(),
+                spec.container_name.clone(),
+            ],
+        },
+    })
+}
+
 /// 把镜像作为长期容器启动。只适用于 Docker 档。
 pub fn plan_container_run(
     choice: &RuntimeChoice,
@@ -711,5 +850,72 @@ mod tests {
             "[branch-check] 当前是主干分支 master，结果：发布成功，保留 ${MISSING}"
         );
         assert!(eval_legacy(r#"${MSG} == "发布成功""#, &values).unwrap());
+    }
+
+    #[test]
+    fn plan_container_deploy_builds_idempotent_ordered_commands() {
+        let mut env_map = HashMap::new();
+        env_map.insert("Z_KEY".to_string(), "2".to_string());
+        env_map.insert("A_KEY".to_string(), "1".to_string());
+        let spec = ContainerDeploySpec {
+            image: "ghcr.io/example/app:v1".to_string(),
+            container_name: "my-app".to_string(),
+            ports: vec!["8080:80".to_string()],
+            env: env_map,
+            volumes: vec!["/data:/app/data:ro".to_string()],
+            network: Some("app-net".to_string()),
+            restart_policy: "always".to_string(),
+            pull_policy: "always".to_string(),
+            extra_args: vec!["--memory=512m".to_string()],
+        };
+        let plans = plan_container_deploy(&RuntimeChoice::LocalDocker, &spec).unwrap();
+        assert_eq!(plans.pull.args, vec!["pull", "ghcr.io/example/app:v1"]);
+        assert_eq!(plans.remove_old.args, vec!["rm", "-f", "my-app"]);
+        assert_eq!(
+            plans.run.args,
+            vec![
+                "run",
+                "-d",
+                "--name",
+                "my-app",
+                "--restart",
+                "always",
+                "-p",
+                "8080:80",
+                "-e",
+                "A_KEY=1",
+                "-e",
+                "Z_KEY=2",
+                "-v",
+                "/data:/app/data:ro",
+                "--network",
+                "app-net",
+                "--memory=512m",
+                "ghcr.io/example/app:v1",
+            ]
+        );
+        assert_eq!(
+            plans.inspect.args,
+            vec!["inspect", "-f", "{{.State.Running}} {{.State.ExitCode}}", "my-app"]
+        );
+        assert_eq!(plans.logs.args, vec!["logs", "--tail", "50", "my-app"]);
+    }
+
+    #[test]
+    fn plan_container_deploy_rejects_non_docker_and_invalid_policies() {
+        let mut spec = ContainerDeploySpec {
+            image: "nginx:alpine".to_string(),
+            container_name: "web".to_string(),
+            ports: vec![],
+            env: HashMap::new(),
+            volumes: vec![],
+            network: None,
+            restart_policy: "invalid-policy".to_string(),
+            pull_policy: "always".to_string(),
+            extra_args: vec![],
+        };
+        assert!(plan_container_deploy(&RuntimeChoice::LocalDocker, &spec).is_err());
+        spec.restart_policy = "unless-stopped".to_string();
+        assert!(plan_container_deploy(&RuntimeChoice::Host, &spec).is_err());
     }
 }

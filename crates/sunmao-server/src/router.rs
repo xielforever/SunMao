@@ -20,6 +20,8 @@ pub fn create_router(state: AppState) -> Router {
         // 认证用户与个人改密
         .route("/auth/me", get(handlers::auth::me))
         .route("/auth/change-password", post(handlers::auth::change_password))
+        .route("/auth/tokens", get(handlers::api_tokens::list).post(handlers::api_tokens::create))
+        .route("/auth/tokens/{id}", delete(handlers::api_tokens::revoke))
         // 用户管理与全局权限矩阵
         .route("/users", get(handlers::users::list).post(handlers::users::create))
         .route("/users/options", get(handlers::users::options))
@@ -34,6 +36,11 @@ pub fn create_router(state: AppState) -> Router {
         .route("/pipelines/{id}", get(handlers::pipelines::get).put(handlers::pipelines::update).delete(handlers::pipelines::remove))
         // DSL: 静态校验（编辑器实时校验，无副作用）
         .route("/pipelines/validate", post(handlers::pipelines::validate))
+        // 定时调度管理
+        .route("/projects/{project_id}/schedules", get(handlers::schedules::list_for_project))
+        .route("/pipelines/{pipeline_id}/schedules", get(handlers::schedules::list_for_pipeline).post(handlers::schedules::create))
+        .route("/schedules/{id}", put(handlers::schedules::update).delete(handlers::schedules::remove))
+        .route("/schedules/{id}/trigger", post(handlers::schedules::trigger_now))
         // 构建管理
         .route("/pipelines/{pipeline_id}/builds", get(handlers::builds::list))
         .route("/pipelines/{pipeline_id}/trigger", post(handlers::builds::trigger))
@@ -46,6 +53,7 @@ pub fn create_router(state: AppState) -> Router {
         // 凭证与执行环境管理
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
         .route("/credentials/{id}", delete(handlers::credentials::remove))
+        .route("/credentials/{id}/scope", put(handlers::credentials::update_scope))
         .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))
         .route("/execution-environments/capabilities", get(handlers::environments::capabilities))
         .route("/execution-environments/test", post(handlers::environments::test_draft))
@@ -66,6 +74,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/approvals", get(handlers::approvals::list))
         // 审计日志
         .route("/audit-logs", get(handlers::audit_logs::list))
+        .route("/audit-logs/export", get(handlers::audit_logs::export))
         // 认证中间件（应用于所有 /api 路由）
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -95,11 +104,13 @@ pub fn create_router(state: AppState) -> Router {
 
     // 主路由
     Router::new()
-        // 健康检查（不在 /api 前缀下，无需认证）
+        // 健康检查与可观测指标（不在 /api 前缀下，无需认证）
         .route("/healthz", get(handlers::health::check))
         .route("/readyz", get(handlers::health::ready))
+        .route("/metrics", get(handlers::metrics::prometheus_metrics))
         // Webhook（无需认证，由外部服务调用）
         .route("/api/webhooks/gitee", post(handlers::webhooks::gitee_push))
+        .route("/api/webhooks/github", post(handlers::webhooks::github_webhook))
         // 认证端点（无需认证）
         .route("/api/auth/login", post(handlers::auth::login))
         // API 路由组

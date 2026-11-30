@@ -2,7 +2,7 @@
 //!
 //! 在 K8s Pod 内执行 shell 脚本（隔离、受 RBAC 约束），严禁在 server 宿主执行。
 
-use crate::clients::kubernetes::{build_shell_pod, KubeClient, PodPhase};
+use crate::clients::kubernetes::{attach_build_id_label, build_shell_pod, KubeClient, PodPhase};
 use crate::log_capture::LogCapture;
 use crate::steps::helm_deploy::{collect_kubeconfig_secrets, redact_secrets};
 use std::collections::BTreeMap;
@@ -52,7 +52,7 @@ pub async fn execute(
         let sec_name = format!("shell-sec-{}-{}", short_id, suffix);
         let mut data = BTreeMap::new();
         data.insert("kubeconfig".to_string(), kc.as_bytes().to_vec());
-        kube.create_opaque_secret(&params.namespace, &sec_name, data)
+        kube.create_opaque_secret_for_build(&params.namespace, &sec_name, Some(params.build_id), data)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create temporary shell kubeconfig secret: {}", e))?;
         log.append(&format!(
@@ -66,7 +66,7 @@ pub async fn execute(
 
     log.append(&format!("[shell] Creating pod: {} (image: {})\n", pod_name, params.image));
 
-    let pod = build_shell_pod(
+    let mut pod = build_shell_pod(
         &pod_name,
         &params.namespace,
         &params.image,
@@ -80,6 +80,7 @@ pub async fn execute(
         params.image_pull_secret.as_deref(),
         params.node_name.as_deref(),
     );
+    attach_build_id_label(&mut pod, params.build_id);
 
     let create_res = kube
         .create_pod(&params.namespace, &pod)

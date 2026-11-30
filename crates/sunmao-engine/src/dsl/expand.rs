@@ -125,58 +125,58 @@ fn expand_with_depth(
 /// 给步骤名追加后缀（保持唯一性）。支持所有变体
 fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
     match step {
-        StepDef::GitClone { mut name, url, branch, credential, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::GitClone { mut name, url, branch, credential, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::GitClone { name, url, branch, credential, when, continue_on_error, workspace, parallel_group }
+            StepDef::GitClone { name, url, branch, credential, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::KanikoBuild { mut name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::KanikoBuild { mut name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::KanikoBuild { name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::KanikoBuild { name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::Deploy { mut name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Deploy { mut name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Deploy { name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group }
+            StepDef::Deploy { name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::HealthCheck { mut name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::HealthCheck { mut name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::HealthCheck { name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::HealthCheck { name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::Notification { mut name, url, payload, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Notification { mut name, url, channel, title, message, secret, payload, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Notification { name, url, payload, when, continue_on_error, workspace, parallel_group }
+            StepDef::Notification { name, url, channel, title, message, secret, payload, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::HttpRequest { mut name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::HttpRequest { mut name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::HttpRequest { name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group }
+            StepDef::HttpRequest { name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::Wait { mut name, duration_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Wait { mut name, duration_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Wait { name, duration_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::Wait { name, duration_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::Shell { mut name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Shell { mut name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Shell { name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group }
+            StepDef::Shell { name, script, image, kubeconfig_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::ManualApproval { mut name, prompt, approvers, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::ManualApproval { mut name, prompt, approvers, timeout_secs, notify_url, notify_channel, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::ManualApproval { name, prompt, approvers, when, continue_on_error, workspace, parallel_group }
+            StepDef::ManualApproval { name, prompt, approvers, timeout_secs, notify_url, notify_channel, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::SshDeploy { mut name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::SshDeploy { mut name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::SshDeploy { name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group }
+            StepDef::SshDeploy { name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::RenderTemplate { mut name, template, output, vars, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::RenderTemplate { mut name, template, output, vars, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::RenderTemplate { name, template, output, vars, when, continue_on_error, workspace, parallel_group }
+            StepDef::RenderTemplate { name, template, output, vars, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
         StepDef::ForEach { name, items, var, steps: inner, common } => {
             // 嵌套 for_each 仍保留原始名（外层会再加后缀）
             let _ = name;
             StepDef::ForEach { name: format!("loop-{}", common_label(&common)), items, var, steps: inner, common }
         }
-        StepDef::Print { mut name, message, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::Print { mut name, message, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{name}-{suffix}");
-            StepDef::Print { name, message, when, continue_on_error, workspace, parallel_group }
+            StepDef::Print { name, message, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
         StepDef::If { mut name, condition, then_steps, else_steps, common } => {
             name = format!("{name}-{suffix}");
@@ -186,9 +186,47 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             name = format!("{name}-{suffix}");
             StepDef::While { name, condition, steps, common }
         }
-        StepDef::ContainerDeploy { mut name, image, container_name, when, continue_on_error, workspace, parallel_group } => {
+        StepDef::ContainerDeploy {
+            mut name,
+            image,
+            container_name,
+            ports,
+            env,
+            volumes,
+            network,
+            restart_policy,
+            pull_policy,
+            registry_credential,
+            extra_args,
+            health_check_secs,
+            when,
+            continue_on_error,
+            workspace,
+            parallel_group,
+            retries,
+            retry_delay_secs,
+        } => {
             name = format!("{name}-{suffix}");
-            StepDef::ContainerDeploy { name, image, container_name, when, continue_on_error, workspace, parallel_group }
+            StepDef::ContainerDeploy {
+                name,
+                image,
+                container_name,
+                ports,
+                env,
+                volumes,
+                network,
+                restart_policy,
+                pull_policy,
+                registry_credential,
+                extra_args,
+                health_check_secs,
+                when,
+                continue_on_error,
+                workspace,
+                parallel_group,
+                retries,
+                retry_delay_secs,
+            }
         }
         StepDef::HelmDeploy {
             mut name,
@@ -221,6 +259,8 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             continue_on_error,
             workspace,
             parallel_group,
+            retries,
+            retry_delay_secs,
         } => {
             name = format!("{name}-{suffix}");
             StepDef::HelmDeploy {
@@ -254,6 +294,8 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
                 continue_on_error,
                 workspace,
                 parallel_group,
+                retries,
+                retry_delay_secs,
             }
         }
     }
@@ -277,6 +319,8 @@ mod tests {
             continue_on_error: false,
             workspace: false,
             parallel_group: None,
+            retries: 0,
+            retry_delay_secs: None,
         }];
         let steps = vec![StepDef::ForEach {
             name: "loop-hosts".into(),
@@ -302,10 +346,15 @@ mod tests {
             name: "approve".into(),
             prompt: None,
             approvers: None,
+            timeout_secs: None,
+            notify_url: None,
+            notify_channel: sunmao_shared::pipeline::NotificationChannel::Auto,
             when: None,
             continue_on_error: false,
             workspace: false,
             parallel_group: None,
+            retries: 0,
+            retry_delay_secs: None,
         }];
         let steps = vec![StepDef::ForEach {
             name: "loop".into(),
@@ -328,6 +377,8 @@ mod tests {
             continue_on_error: false,
             workspace: false,
             parallel_group: None,
+            retries: 0,
+            retry_delay_secs: None,
         }];
         let steps = vec![StepDef::ForEach {
             name: "loop".into(),
@@ -350,6 +401,8 @@ mod tests {
             continue_on_error: false,
             workspace: false,
             parallel_group: None,
+            retries: 0,
+            retry_delay_secs: None,
         }];
         let big_list: Vec<String> = (0..200).map(|i| i.to_string()).collect();
         let items_expr = big_list.join(",");

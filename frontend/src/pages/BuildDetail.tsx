@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Descriptions, Space, message, Card, Popconfirm, Modal, Input, Tag } from 'antd';
+import { Alert, Button, Descriptions, Space, message, Card, Popconfirm, Modal, Input, Tag } from 'antd';
 import {
   ArrowLeftOutlined,
   StopOutlined,
@@ -18,6 +18,7 @@ import { getBuild, cancelBuild, retryBuild, getBuildLogsUrl, approveBuild, rejec
 import { useSSE } from '../hooks/useSSE';
 import LogViewer from '../components/LogViewer';
 import StatusBadge from '../components/StatusBadge';
+import ApprovalCountdown from '../components/ApprovalCountdown';
 import { palette, semantic, tintStyle, tokens } from '../theme';
 import dayjs from 'dayjs';
 
@@ -140,6 +141,14 @@ const BuildDetail: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  const waitingStep = useMemo(
+    () =>
+      build?.status === 'waiting'
+        ? build.steps?.find((s) => s.step_type === 'manual_approval' && s.status === 'waiting')
+        : undefined,
+    [build]
+  );
+
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
@@ -208,6 +217,31 @@ const BuildDetail: React.FC = () => {
             <Descriptions.Item label="提交信息">{build.commit_msg || '-'}</Descriptions.Item>
           </Descriptions>
         </Card>
+      )}
+
+      {waitingStep && (
+        <Alert
+          type="warning"
+          showIcon
+          style={{ marginBottom: tokens.space.md }}
+          message={
+            <Space wrap>
+              <span>当前构建在步骤「{waitingStep.step_name}」等待人工审批</span>
+              <ApprovalCountdown
+                deadline={
+                  typeof waitingStep.metadata?.approval_deadline === 'string'
+                    ? waitingStep.metadata.approval_deadline
+                    : null
+                }
+              />
+            </Space>
+          }
+          description={
+            typeof waitingStep.metadata?.prompt === 'string' && waitingStep.metadata.prompt
+              ? waitingStep.metadata.prompt
+              : undefined
+          }
+        />
       )}
 
       <div className="sm-build-grid">
@@ -314,6 +348,11 @@ const BuildDetail: React.FC = () => {
                           >
                             ×{iterCount}
                           </span>
+                        )}
+                        {typeof s.metadata?.attempts === 'number' && s.metadata.attempts > 1 && (
+                          <Tag bordered={false} style={{ ...tintStyle('orange'), fontSize: tokens.fontSize.xs, padding: '0 5px', marginInlineEnd: 0 }}>
+                            尝试 {s.metadata.attempts} 次
+                          </Tag>
                         )}
                       </Space>
                       {widthPct > 0 && (

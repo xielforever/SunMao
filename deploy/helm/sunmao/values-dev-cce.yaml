@@ -5,10 +5,41 @@
 #     -f deploy/helm/sunmao/values-dev-cce.yaml \
 #     -f deploy/helm/sunmao/values-dev-cce.local.yaml
 
+imagePullSecrets:
+  - name: swr-pull-secret
+
+swrPullSecret:
+  create: true
+  name: swr-pull-secret
+  registry: swr.cn-east-2.myhuaweicloud.com
+
 postgres:
   enabled: false
+  external:
+    host: infra-core-postgres-headless.infra.svc.cluster.local
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/postgres
+    tag: 17-alpine
+  persistence:
+    storageClassName: csi-disk
+
+server:
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-server
+
+frontend:
+  image:
+    repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-frontend
 
 config:
+  executor:
+    kanikoImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2
+    gitImage: swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest
+    imagePullSecret: swr-pull-secret
+  swr:
+    region: cn-east-2
+    registry: swr.cn-east-2.myhuaweicloud.com
+    organization: dx_x2era
   nacos:
     enabled: true
     manageAllConfig: true

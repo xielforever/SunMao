@@ -6,6 +6,7 @@ import { CheckCircleOutlined, CloseCircleOutlined, ArrowLeftOutlined } from '@an
 import { getApprovals } from '../api/approvals';
 import { tokens } from '../theme';
 import { approveBuild, rejectBuild } from '../api/builds';
+import ApprovalCountdown from '../components/ApprovalCountdown';
 import dayjs from 'dayjs';
 
 const Approvals: React.FC = () => {
@@ -75,13 +76,19 @@ const Approvals: React.FC = () => {
     {
       title: '等待时长',
       key: 'waiting',
-      width: 80,
+      width: 90,
       render: (_: any, record: any) => {
         if (!record.waiting_since) return '-';
         const mins = dayjs().diff(dayjs(record.waiting_since), 'minute');
         const text = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
         return <span className="sm-mono">{text}</span>;
       },
+    },
+    {
+      title: '超时倒计时',
+      key: 'countdown',
+      width: 170,
+      render: (_: any, record: any) => <ApprovalCountdown deadline={record.approval_deadline} />,
     },
     {
       title: '操作',

@@ -10,9 +10,10 @@ use std::time::Duration;
 use tokio::process::Command;
 
 pub use sunmao_plan::{
-    parse_auth_mode, parse_kind, plan_container_run, plan_docker_login, plan_image_build,
-    plan_shell_run, redact_docker_host, registry_of_image, select_runtime, DeploymentCapabilities,
-    DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment, RuntimeChoice,
+    parse_auth_mode, parse_kind, plan_container_deploy, plan_container_run, plan_docker_login,
+    plan_image_build, plan_shell_run, redact_docker_host, registry_of_image, select_runtime,
+    ContainerDeployPlans, ContainerDeploySpec, DeploymentCapabilities, DockerAuthMode,
+    DockerRunPlan, EnvKind, ExecutionEnvironment, RuntimeChoice,
 };
 
 /// 远程 Docker 认证材料

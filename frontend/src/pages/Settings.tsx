@@ -1,10 +1,13 @@
 import React, { useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography } from 'antd';
-import { ApiOutlined, PlusOutlined } from '@ant-design/icons';
-import { getCredentials, createCredential, deleteCredential } from '../api/credentials';
+import { Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tabs } from 'antd';
+import { ApiOutlined, PlusOutlined, EditOutlined } from '@ant-design/icons';
+import { getCredentials, createCredential, updateCredentialScope, deleteCredential } from '../api/credentials';
+import { getProjects } from '../api/projects';
 import { testGiteeConnection } from '../api/gitee';
 import { useAuth } from '../hooks/useAuth';
+import ApiTokensPanel from '../components/ApiTokensPanel';
 import type { Credential } from '../types';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
@@ -12,7 +15,7 @@ import dayjs from 'dayjs';
 const credTypeLabels: Record<string, string> = {
   github_token: 'GitHub Token',
   gitee_token: 'Gitee Token',
-  swr_auth: 'SWR 认证',
+  swr_auth: 'SWR / Registry 认证',
   kubeconfig: 'Kubeconfig',
   ssh_key: 'SSH 密钥',
   docker_tls: 'Docker TLS 证书',
@@ -28,20 +31,34 @@ const credTypeTones: Record<string, ToneName> = {
 };
 
 const Settings: React.FC = () => {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeTab = searchParams.get('tab') === 'tokens' ? 'tokens' : 'credentials';
   const queryClient = useQueryClient();
   const { hasGlobalPerm } = useAuth();
-  const canManage = hasGlobalPerm('credential.manage');
+  const canManageGlobal = hasGlobalPerm('credential.manage');
 
   const [modalOpen, setModalOpen] = useState(false);
+  const [scopeModalCred, setScopeModalCred] = useState<Credential | null>(null);
   const [credType, setCredType] = useState('swr_auth');
+  const [createScope, setCreateScope] = useState<'global' | 'project'>(canManageGlobal ? 'global' : 'project');
+  const [scopeFilter, setScopeFilter] = useState<'global' | 'project' | undefined>();
+  const [projectFilter, setProjectFilter] = useState<string | undefined>();
   const [page, setPage] = useState(1);
   const [form] = Form.useForm();
+  const [scopeForm] = Form.useForm();
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
   const [testingDraft, setTestingDraft] = useState(false);
 
+  const { data: projectsData } = useQuery({
+    queryKey: ['projects-options'],
+    queryFn: () => getProjects(1, 100),
+  });
+  const projectOptions = (projectsData?.items ?? []).map((p) => ({ value: p.id, label: p.name }));
+  const canCreateAny = canManageGlobal || projectOptions.length > 0;
+
   const { data, isLoading } = useQuery({
-    queryKey: ['credentials', page],
-    queryFn: () => getCredentials(page),
+    queryKey: ['credentials', page, scopeFilter, projectFilter],
+    queryFn: () => getCredentials(page, 20, { scope: scopeFilter, project_id: projectFilter }),
   });
 
   const createMut = useMutation({
@@ -53,6 +70,20 @@ const Settings: React.FC = () => {
       setModalOpen(false);
       form.resetFields();
       setCredType('swr_auth');
+      setCreateScope(canManageGlobal ? 'global' : 'project');
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const updateScopeMut = useMutation({
+    mutationFn: ({ id, scope, project_id }: { id: string; scope: 'global' | 'project'; project_id?: string | null }) =>
+      updateCredentialScope(id, { scope, project_id }),
+    onSuccess: () => {
+      message.success('凭证作用域已更新');
+      queryClient.invalidateQueries({ queryKey: ['credentials'] });
+      queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
+      setScopeModalCred(null);
+      scopeForm.resetFields();
     },
     onError: (e: Error) => message.error(e.message),
   });
@@ -68,7 +99,23 @@ const Settings: React.FC = () => {
   });
 
   const columns = [
-    { title: '名称', dataIndex: 'name', key: 'name', width: 180, ellipsis: true },
+    { title: '名称', dataIndex: 'name', key: 'name', width: 170, ellipsis: true },
+    {
+      title: '作用域',
+      dataIndex: 'scope',
+      key: 'scope',
+      width: 170,
+      render: (scope: string | undefined, record: Credential) =>
+        scope === 'project' ? (
+          <Tag bordered={false} style={tintStyle('blue')}>
+            项目: {record.project_name || record.project_id?.slice(0, 8)}
+          </Tag>
+        ) : (
+          <Tag bordered={false} style={tintStyle('purple')}>
+            全局 (Global)
+          </Tag>
+        ),
+    },
     {
       title: '仓库地址',
       dataIndex: 'account_url',
@@ -92,7 +139,7 @@ const Settings: React.FC = () => {
       title: '类型',
       dataIndex: 'cred_type',
       key: 'cred_type',
-      width: 150,
+      width: 160,
       render: (t: string) => (
         <Tag bordered={false} style={tintStyle(credTypeTones[t] || 'gray')}>
           {credTypeLabels[t] || t}
@@ -103,89 +150,172 @@ const Settings: React.FC = () => {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 180,
+      width: 165,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
-    ...(canManage
-      ? [
-          {
-            title: '操作',
-            key: 'actions',
-            width: 200,
-            render: (_: unknown, record: Credential) => (
-              <Space>
-                {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
-                  <Button
-                    size="small"
-                    icon={<ApiOutlined />}
-                    loading={Boolean(testingIds[record.id])}
-                    onClick={async () => {
-                      setTestingIds((prev) => ({ ...prev, [record.id]: true }));
-                      try {
-                        const result = await testGiteeConnection({ credential_id: record.id });
-                        if (result.ok) {
-                          message.success(result.message);
-                          queryClient.invalidateQueries({ queryKey: ['credentials'] });
-                        } else message.error(result.message);
-                      } catch (e: unknown) {
-                        message.error(e instanceof Error ? e.message : '连接测试失败');
-                      } finally {
-                        setTestingIds((prev) => {
-                          const next = { ...prev };
-                          delete next[record.id];
-                          return next;
-                        });
-                      }
-                    }}
-                  >
-                    测试连接
-                  </Button>
-                )}
-                <Popconfirm title="确认删除该凭证？" onConfirm={() => deleteMut.mutate(record.id)}>
-                  <Button size="small" danger>
-                    删除
-                  </Button>
-                </Popconfirm>
-              </Space>
-            ),
-          },
-        ]
-      : []),
+    {
+      title: '操作',
+      key: 'actions',
+      width: 260,
+      render: (_: unknown, record: Credential) => {
+        const canModifyThis = canManageGlobal || record.scope === 'project';
+        return (
+          <Space>
+            {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
+              <Button
+                size="small"
+                icon={<ApiOutlined />}
+                loading={Boolean(testingIds[record.id])}
+                onClick={async () => {
+                  setTestingIds((prev) => ({ ...prev, [record.id]: true }));
+                  try {
+                    const result = await testGiteeConnection({ credential_id: record.id });
+                    if (result.ok) {
+                      message.success(result.message);
+                      queryClient.invalidateQueries({ queryKey: ['credentials'] });
+                    } else message.error(result.message);
+                  } catch (e: unknown) {
+                    message.error(e instanceof Error ? e.message : '连接测试失败');
+                  } finally {
+                    setTestingIds((prev) => {
+                      const next = { ...prev };
+                      delete next[record.id];
+                      return next;
+                    });
+                  }
+                }}
+              >
+                测试连接
+              </Button>
+            )}
+            {canManageGlobal && (
+              <Button
+                size="small"
+                icon={<EditOutlined />}
+                onClick={() => {
+                  setScopeModalCred(record);
+                  scopeForm.setFieldsValue({
+                    scope: record.scope || 'global',
+                    project_id: record.project_id || undefined,
+                  });
+                }}
+              >
+                作用域
+              </Button>
+            )}
+            {canModifyThis && (
+              <Popconfirm title="确认删除该凭证？" onConfirm={() => deleteMut.mutate(record.id)}>
+                <Button size="small" danger>
+                  删除
+                </Button>
+              </Popconfirm>
+            )}
+          </Space>
+        );
+      },
+    },
   ];
 
-  const handleFinish = (values: Record<string, string>) => {
-    const { name, cred_type, ...rest } = values;
-    createMut.mutate({ name, cred_type, data: rest as Record<string, unknown> });
+  const handleFinish = (values: Record<string, unknown>) => {
+    const { name, cred_type, scope, project_id, ...rest } = values;
+    const targetScope = (scope as 'global' | 'project') || createScope;
+    createMut.mutate({
+      name: String(name),
+      cred_type: String(cred_type),
+      scope: targetScope,
+      project_id: targetScope === 'project' ? (project_id as string) : undefined,
+      data: rest,
+    });
   };
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
-        <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
-        {canManage && (
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setModalOpen(true)}>
-            新建凭证
-          </Button>
-        )}
-      </div>
+      <Tabs
+        activeKey={activeTab}
+        onChange={(key) => setSearchParams(key === 'tokens' ? { tab: 'tokens' } : {})}
+        items={[
+          {
+            key: 'credentials',
+            label: '凭证管理',
+            children: (
+              <>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+                  <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
+                  {canCreateAny && (
+                    <Button
+                      type="primary"
+                      icon={<PlusOutlined />}
+                      onClick={() => {
+                        const defaultScope = canManageGlobal ? 'global' : 'project';
+                        setCreateScope(defaultScope);
+                        form.setFieldsValue({ scope: defaultScope });
+                        setModalOpen(true);
+                      }}
+                    >
+                      新建凭证
+                    </Button>
+                  )}
+                </div>
 
-      <Card className="sm-glass" size="small">
-        <Table
-          rowKey="id"
-          tableLayout="fixed"
-          scroll={{ x: 920 }}
-          columns={columns}
-          dataSource={data?.items}
-          loading={isLoading}
-          pagination={{
-            current: page,
-            pageSize: 20,
-            total: data?.total ?? 0,
-            onChange: (p) => setPage(p),
-            showTotal: (t) => `共 ${t} 条`,
-          }}
-        />
-      </Card>
+                <Space style={{ marginBottom: tokens.space.md }} wrap>
+                  <Select
+                    placeholder="按作用域筛选"
+                    allowClear
+                    style={{ width: 160 }}
+                    value={scopeFilter}
+                    onChange={(v) => {
+                      setScopeFilter(v);
+                      if (v === 'global') setProjectFilter(undefined);
+                      setPage(1);
+                    }}
+                    options={[
+                      { value: 'global', label: '全局 (Global)' },
+                      { value: 'project', label: '项目私有 (Project)' },
+                    ]}
+                  />
+                  <Select
+                    placeholder="按归属项目筛选"
+                    allowClear
+                    showSearch
+                    optionFilterProp="label"
+                    style={{ width: 220 }}
+                    value={projectFilter}
+                    onChange={(v) => {
+                      setProjectFilter(v);
+                      if (v) setScopeFilter('project');
+                      setPage(1);
+                    }}
+                    options={projectOptions}
+                  />
+                </Space>
+
+                <Card className="sm-glass" size="small">
+                  <Table
+                    rowKey="id"
+                    tableLayout="fixed"
+                    scroll={{ x: 1080 }}
+                    columns={columns}
+                    dataSource={data?.items}
+                    loading={isLoading}
+                    pagination={{
+                      current: page,
+                      pageSize: 20,
+                      total: data?.total ?? 0,
+                      onChange: (p) => setPage(p),
+                      showTotal: (t) => `共 ${t} 条`,
+                    }}
+                  />
+                </Card>
+              </>
+            ),
+          },
+          {
+            key: 'tokens',
+            label: '个人访问令牌 (PAT)',
+            children: <ApiTokensPanel />,
+          },
+        ]}
+      />
 
       <Modal
         title="新建凭证"
@@ -209,10 +339,35 @@ const Settings: React.FC = () => {
                     ? 'gitee-token'
                     : credType === 'docker_tls'
                       ? 'edge-docker-tls'
-                      : 'swr-auth'
+                      : 'registry-auth'
               }
             />
           </Form.Item>
+          <Form.Item name="scope" label="凭证作用域" initialValue={createScope} rules={[{ required: true }]}>
+            <Radio.Group
+              onChange={(e) => {
+                setCreateScope(e.target.value);
+                if (e.target.value === 'global') {
+                  form.setFieldValue('project_id', undefined);
+                }
+              }}
+            >
+              <Radio value="global" disabled={!canManageGlobal}>
+                全局共享（仅全局凭证管理员）
+              </Radio>
+              <Radio value="project">项目私有（仅该项目流水线可用）</Radio>
+            </Radio.Group>
+          </Form.Item>
+          {createScope === 'project' && (
+            <Form.Item name="project_id" label="归属项目" rules={[{ required: true, message: '请选择归属项目' }]}>
+              <Select
+                showSearch
+                optionFilterProp="label"
+                placeholder="选择绑定项目"
+                options={projectOptions}
+              />
+            </Form.Item>
+          )}
           <Form.Item name="cred_type" label="类型" initialValue="swr_auth" rules={[{ required: true }]}>
             <Select
               onChange={(v) => setCredType(v)}
@@ -223,7 +378,7 @@ const Settings: React.FC = () => {
           {credType === 'swr_auth' && (
             <>
               <Form.Item name="registry" label="Registry" rules={[{ required: true }]}>
-                <Input placeholder="swr.cn-east-2.myhuaweicloud.com" />
+                <Input placeholder="ghcr.io / registry.example.com" />
               </Form.Item>
               <Form.Item name="username" label="用户名 (AK)" rules={[{ required: true }]}>
                 <Input />
@@ -301,6 +456,52 @@ const Settings: React.FC = () => {
               </Form.Item>
             </>
           )}
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`调整凭证作用域：${scopeModalCred?.name ?? ''}`}
+        open={Boolean(scopeModalCred)}
+        onCancel={() => {
+          setScopeModalCred(null);
+          scopeForm.resetFields();
+        }}
+        onOk={() => scopeForm.submit()}
+        confirmLoading={updateScopeMut.isPending}
+      >
+        <Form
+          form={scopeForm}
+          layout="vertical"
+          onFinish={(vals: { scope: 'global' | 'project'; project_id?: string }) => {
+            if (!scopeModalCred) return;
+            updateScopeMut.mutate({
+              id: scopeModalCred.id,
+              scope: vals.scope,
+              project_id: vals.scope === 'project' ? vals.project_id ?? null : null,
+            });
+          }}
+        >
+          <Form.Item name="scope" label="作用域" rules={[{ required: true }]}>
+            <Radio.Group
+              onChange={(e) => {
+                if (e.target.value === 'global') {
+                  scopeForm.setFieldValue('project_id', undefined);
+                }
+              }}
+            >
+              <Radio value="global">全局共享 (Global)</Radio>
+              <Radio value="project">项目私有 (Project)</Radio>
+            </Radio.Group>
+          </Form.Item>
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.scope !== cur.scope}>
+            {({ getFieldValue }) =>
+              getFieldValue('scope') === 'project' ? (
+                <Form.Item name="project_id" label="归属项目" rules={[{ required: true, message: '请选择项目' }]}>
+                  <Select showSearch optionFilterProp="label" options={projectOptions} />
+                </Form.Item>
+              ) : null
+            }
+          </Form.Item>
         </Form>
       </Modal>
     </div>

@@ -1,43 +1,28 @@
-//! 操作审计中间件
+//! 操作审计日志工具
 //!
-//! 记录所有写操作（POST/PUT/DELETE）到 audit_logs 表。
+//! 将平台关键写操作、登录事件与凭据使用持久化到 `audit_logs` 表。
 
-use axum::extract::Request;
-use axum::middleware::Next;
-use axum::response::Response;
-use tracing::debug;
+use axum::http::HeaderMap;
 
 use crate::app_state::AppState;
 
-/// 审计中间件
-///
-/// 拦截所有写操作并记录到数据库。
-pub async fn audit_middleware(
-    req: Request,
-    next: Next,
-) -> Response {
-    let method = req.method().clone();
-    let path = req.uri().path().to_string();
-
-    // 只记录写操作
-    let is_write = matches!(
-        method,
-        axum::http::Method::POST | axum::http::Method::PUT | axum::http::Method::DELETE
-    );
-
-    let response = next.run(req).await;
-
-    if is_write && response.status().is_success() {
-        // 从 extensions 获取 AppState（如果可用）
-        // 注意：由于中间件层级限制，这里使用 tracing 记录
-        // 实际持久化通过 handler 层显式调用
-        debug!(method = %method, path = %path, status = %response.status(), "Audit: write operation");
+/// 从请求头提取客户端 IP（优先 `X-Forwarded-For` 首跳，其次 `X-Real-IP`）
+pub fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
     }
-
-    response
+    if let Some(real_ip) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
+        let trimmed = real_ip.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    String::new()
 }
 
-/// 记录审计日志（供 handler 显式调用）
+/// 记录审计日志（兼容既有调用点）
 pub async fn log_audit(
     state: &AppState,
     action: &str,
@@ -45,13 +30,38 @@ pub async fn log_audit(
     resource_id: Option<&str>,
     username: &str,
 ) {
+    log_audit_full(
+        state,
+        action,
+        resource,
+        resource_id,
+        username,
+        "",
+        serde_json::json!({}),
+    )
+    .await;
+}
+
+/// 记录包含来源 IP 与结构化详情的完整审计日志
+pub async fn log_audit_full(
+    state: &AppState,
+    action: &str,
+    resource: &str,
+    resource_id: Option<&str>,
+    username: &str,
+    client_ip: &str,
+    detail: serde_json::Value,
+) {
     let _ = sqlx::query(
-        "INSERT INTO audit_logs (action, resource, resource_id, username) VALUES ($1, $2, $3, $4)"
+        "INSERT INTO audit_logs (action, resource, resource_id, username, client_ip, detail) \
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(action)
     .bind(resource)
     .bind(resource_id)
     .bind(username)
+    .bind(client_ip)
+    .bind(detail)
     .execute(&state.db)
     .await;
 }

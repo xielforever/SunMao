@@ -97,7 +97,8 @@ async fn main() -> anyhow::Result<()> {
         state.event_bus.clone(),
         state.shared_config(),
         state.cancel_tokens.clone(),
-    );
+    )
+    .with_in_flight(state.worker_in_flight.clone());
 
     // 尝试初始化 K8s 客户端（集群内环境可能不可用）
     match KubeClient::new().await {

@@ -32,6 +32,7 @@ import { getProjectPermissions } from '../api/users';
 import { useAuth } from '../hooks/useAuth';
 import ProjectFormModal from '../components/ProjectFormModal';
 import ProjectPermissionsPanel from '../components/ProjectPermissionsPanel';
+import ProjectSchedulesPanel from '../components/ProjectSchedulesPanel';
 import LastBuildCell from '../components/LastBuildCell';
 import { tokens } from '../theme';
 import type { Pipeline, ParamDef } from '../types';
@@ -464,22 +465,34 @@ const PipelineDetail: React.FC = () => {
           </>
         );
 
-        if (!canConfigure || !projectId) {
+        if (!projectId) {
           return pipelinesSection;
         }
-        return (
-          <Tabs
-            defaultActiveKey="pipelines"
-            items={[
-              { key: 'pipelines', label: '管道列表', children: pipelinesSection },
-              {
-                key: 'permissions',
-                label: '权限矩阵',
-                children: <ProjectPermissionsPanel projectId={projectId} />,
-              },
-            ]}
-          />
-        );
+        const tabItems = [
+          { key: 'pipelines', label: '管道列表', children: pipelinesSection },
+          {
+            key: 'schedules',
+            label: '定时触发',
+            children: (
+              <ProjectSchedulesPanel
+                projectId={projectId}
+                pipelines={pipelinesData?.items ?? []}
+                canManagePipeline={canManagePipeline}
+                canTriggerBuild={canTriggerBuild}
+              />
+            ),
+          },
+          ...(canConfigure
+            ? [
+                {
+                  key: 'permissions',
+                  label: '权限矩阵',
+                  children: <ProjectPermissionsPanel projectId={projectId} />,
+                },
+              ]
+            : []),
+        ];
+        return <Tabs defaultActiveKey="pipelines" items={tabItems} />;
       })()}
 
       <ProjectFormModal

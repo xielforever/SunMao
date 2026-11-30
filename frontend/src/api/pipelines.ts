@@ -47,10 +47,12 @@ export async function triggerBuild(
  * 失败抛 AppError（validation 错误）。
  */
 export async function validatePipelineYaml(
-  definitionYaml: string
+  definitionYaml: string,
+  projectId?: string
 ): Promise<{ ok: true; expanded_step_count: number }> {
   const { data } = await client.post(`/pipelines/validate`, {
     definition_yaml: definitionYaml,
+    ...(projectId ? { project_id: projectId } : {}),
   });
   return data;
 }

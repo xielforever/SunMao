@@ -7,7 +7,7 @@
 //! - 敏感参数与凭据仅通过临时 Secret / 0600 临时文件传入，日志严格脱敏，执行后无条件清理
 
 use crate::clients::docker::{redact_docker_host, DockerAuthContext, RuntimeChoice};
-use crate::clients::kubernetes::{build_helm_pod, KubeClient, PodPhase};
+use crate::clients::kubernetes::{attach_build_id_label, build_helm_pod, KubeClient, PodPhase};
 use crate::log_capture::LogCapture;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -416,7 +416,7 @@ pub async fn execute_in_kubernetes(
     ));
 
     if let Some(sec_name) = &secret_name {
-        kube.create_opaque_secret(&params.build_namespace, sec_name, secret_files)
+        kube.create_opaque_secret_for_build(&params.build_namespace, sec_name, Some(params.build_id), secret_files)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to create temporary helm secret: {}", e))?;
     }
@@ -435,7 +435,7 @@ pub async fn execute_in_kubernetes(
         )
     };
 
-    let pod = build_helm_pod(
+    let mut pod = build_helm_pod(
         &pod_name,
         &params.build_namespace,
         &params.helm_image,
@@ -449,6 +449,7 @@ pub async fn execute_in_kubernetes(
         params.image_pull_secret.as_deref(),
         params.node_name.as_deref(),
     );
+    attach_build_id_label(&mut pod, params.build_id);
 
     if let Err(e) = kube.create_pod(&params.build_namespace, &pod).await {
         if let Some(sec_name) = &secret_name {

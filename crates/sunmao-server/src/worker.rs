@@ -131,6 +131,12 @@ impl BuildWorker {
         self
     }
 
+    /// 绑定共享并发计数句柄（供 `/metrics` 读取真实在跑任务数）
+    pub fn with_in_flight(mut self, in_flight: Arc<AtomicUsize>) -> Self {
+        self.in_flight = in_flight;
+        self
+    }
+
     /// 启动 Worker 主循环
     ///
     /// 返回 JoinHandle，可用于优雅关闭。
@@ -139,7 +145,12 @@ impl BuildWorker {
         tokio::spawn(async move {
             info!("Build worker started (poll interval: {:?})", self.poll_interval);
 
-            // 启动时清理残留 Pod（超过 2 小时的）
+            // 启动崩溃自愈：标记意外中断的 running 构建并精准回收孤儿 Pod/Secret
+            if let Err(e) = self.recover_interrupted_builds().await {
+                warn!("Failed to recover interrupted builds on startup: {}", e);
+            }
+
+            // 启动时清理残留 Pod（超过 2 小时的兜底清理）
             if let Some(kube) = &self.kube {
                 let ns = self.current_executor_config().build_namespace;
                 if let Err(e) = kube.cleanup_stale_pods(&ns, 7200).await {
@@ -148,12 +159,21 @@ impl BuildWorker {
             }
 
             let mut ticker = interval(self.poll_interval);
+            let mut schedule_ticker = interval(Duration::from_secs(15));
 
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
                         if let Err(e) = self.poll_and_dispatch().await {
                             error!("Worker poll error: {}", e);
+                        }
+                    }
+                    _ = schedule_ticker.tick() => {
+                        if let Err(e) = self.poll_due_schedules().await {
+                            error!("Schedule poll error: {}", e);
+                        }
+                        if let Err(e) = self.poll_expired_approvals().await {
+                            error!("Expired approval poll error: {}", e);
                         }
                     }
                     _ = shutdown_rx.changed() => {
@@ -167,6 +187,231 @@ impl BuildWorker {
 
             info!("Build worker stopped");
         })
+    }
+
+    /// 单副本重启崩溃自愈：将意外中断的 running 构建及步骤标记为 failed，并清理其关联的孤儿 K8s 资源
+    pub async fn recover_interrupted_builds(&self) -> anyhow::Result<Vec<Uuid>> {
+        let recovered: Vec<(Uuid,)> = sqlx::query_as(
+            "UPDATE builds SET status = 'failed', finished_at = now() \
+             WHERE status = 'running' RETURNING id",
+        )
+        .fetch_all(&self.db)
+        .await?;
+
+        let recovered_ids: Vec<Uuid> = recovered.into_iter().map(|(id,)| id).collect();
+        if recovered_ids.is_empty() {
+            return Ok(recovered_ids);
+        }
+
+        sqlx::query(
+            "UPDATE build_steps \
+             SET status = 'failed', \
+                 finished_at = now(), \
+                 log_output = COALESCE(log_output, '') || E'\n[system] Build interrupted due to server restart\n', \
+                 metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{error}', '\"server_restarted\"'::jsonb, true) \
+             WHERE build_id = ANY($1) AND status = 'running'",
+        )
+        .bind(&recovered_ids)
+        .execute(&self.db)
+        .await?;
+
+        warn!(
+            count = recovered_ids.len(),
+            "Recovered interrupted running builds after server restart"
+        );
+
+        if let Some(kube) = &self.kube {
+            let ns = self.current_executor_config().build_namespace;
+            match kube
+                .cleanup_orphaned_build_resources(&ns, &recovered_ids)
+                .await
+            {
+                Ok((pods, secrets)) if pods > 0 || secrets > 0 => {
+                    info!(
+                        namespace = %ns,
+                        pods,
+                        secrets,
+                        "Cleaned up orphaned Kubernetes resources from interrupted builds"
+                    );
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    warn!(namespace = %ns, error = %e, "Failed to cleanup orphaned build resources");
+                }
+            }
+        }
+
+        Ok(recovered_ids)
+    }
+
+    /// 定时扫描到期 Cron 调度并原子触发构建（FOR UPDATE SKIP LOCKED 防重触发）
+    async fn poll_due_schedules(&self) -> anyhow::Result<u32> {
+        let mut tx = self.db.begin().await?;
+        let due: Vec<(Uuid, Uuid, String, String, String, String, serde_json::Value)> =
+            sqlx::query_as(
+                "SELECT id, pipeline_id, name, cron_expr, timezone, branch, params \
+                 FROM pipeline_schedules \
+                 WHERE enabled = true AND next_run_at IS NOT NULL AND next_run_at <= now() \
+                 FOR UPDATE SKIP LOCKED LIMIT 20",
+            )
+            .fetch_all(&mut *tx)
+            .await?;
+
+        if due.is_empty() {
+            tx.commit().await?;
+            return Ok(0);
+        }
+
+        let now = chrono::Utc::now();
+        let mut triggered = 0u32;
+        let mut jobs = Vec::with_capacity(due.len());
+
+        for (id, pipeline_id, name, cron_expr, timezone, branch, params) in due {
+            let next_run = crate::handlers::schedules::compute_next_run(&cron_expr, &timezone, now)
+                .ok();
+            // 先在锁内推进 next_run_at，避免崩溃/异常导致死循环重复触发
+            sqlx::query(
+                "UPDATE pipeline_schedules SET next_run_at = $2, updated_at = now() WHERE id = $1",
+            )
+            .bind(id)
+            .bind(next_run)
+            .execute(&mut *tx)
+            .await?;
+
+            jobs.push((id, pipeline_id, name, branch, params));
+        }
+        tx.commit().await?;
+
+        for (id, pipeline_id, name, branch, params) in jobs {
+            let triggered_by = format!("schedule:{name}");
+            match crate::handlers::schedules::enqueue_build_for_schedule(
+                &self.db,
+                pipeline_id,
+                &branch,
+                &params,
+                &triggered_by,
+            )
+            .await
+            {
+                Ok((build_id, number)) => {
+                    triggered += 1;
+                    let _ = sqlx::query(
+                        "UPDATE pipeline_schedules SET last_run_at = now(), last_build_id = $2, updated_at = now() WHERE id = $1",
+                    )
+                    .bind(id)
+                    .bind(build_id)
+                    .execute(&self.db)
+                    .await;
+                    let _ = sqlx::query(
+                        "INSERT INTO audit_logs (action, resource, resource_id, username, detail) \
+                         VALUES ('trigger_schedule', 'schedule', $1, $2, $3)",
+                    )
+                    .bind(id.to_string())
+                    .bind(&triggered_by)
+                    .bind(serde_json::json!({ "build_id": build_id, "build_number": number }))
+                    .execute(&self.db)
+                    .await;
+                    info!(schedule_id = %id, pipeline_id = %pipeline_id, build_id = %build_id, number, "Cron schedule triggered build");
+                }
+                Err(e) => {
+                    warn!(schedule_id = %id, pipeline_id = %pipeline_id, error = %e, "Failed to enqueue scheduled build");
+                }
+            }
+        }
+
+        Ok(triggered)
+    }
+
+    /// 定时扫描超时的人工审批构建并自动置为 failed（`FOR UPDATE OF b SKIP LOCKED LIMIT 20`）
+    async fn poll_expired_approvals(&self) -> anyhow::Result<u32> {
+        let mut tx = self.db.begin().await?;
+        let expired: Vec<(Uuid, Uuid, i32, String)> = sqlx::query_as(
+            "SELECT b.id, s.id, b.number, s.step_name \
+             FROM builds b \
+             JOIN build_steps s ON s.build_id = b.id \
+               AND s.step_type = 'manual_approval' \
+               AND s.status = 'waiting' \
+             WHERE b.status = 'waiting' \
+               AND s.metadata ? 'approval_deadline' \
+               AND (s.metadata->>'approval_deadline')::timestamptz <= now() \
+             FOR UPDATE OF b SKIP LOCKED LIMIT 20",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if expired.is_empty() {
+            tx.commit().await?;
+            return Ok(0);
+        }
+
+        let mut timed_out_ids = Vec::with_capacity(expired.len());
+        for (build_id, step_id, build_number, step_name) in expired {
+            sqlx::query(
+                "UPDATE builds \
+                 SET status = 'failed', finished_at = now(), resume_state = NULL, paused_step_order = NULL \
+                 WHERE id = $1",
+            )
+            .bind(build_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE build_steps \
+                 SET status = 'failed', \
+                     finished_at = now(), \
+                     log_output = COALESCE(log_output, '') || E'\n[approval] Timed out waiting for manual approval\n', \
+                     metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{error}', '\"approval_timeout\"'::jsonb, true) \
+                 WHERE id = $1",
+            )
+            .bind(step_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO audit_logs (action, resource, resource_id, username, detail) \
+                 VALUES ('approval_timeout', 'build', $1, 'system', $2)",
+            )
+            .bind(build_id.to_string())
+            .bind(serde_json::json!({
+                "build_number": build_number,
+                "step_name": step_name,
+            }))
+            .execute(&mut *tx)
+            .await?;
+
+            timed_out_ids.push((build_id, step_name));
+        }
+        tx.commit().await?;
+
+        let cfg = self
+            .config
+            .read()
+            .expect("worker config read lock poisoned")
+            .clone();
+        let count = timed_out_ids.len() as u32;
+        for (build_id, step_name) in timed_out_ids {
+            warn!(build_id = %build_id, step = %step_name, "Manual approval timed out; build marked failed");
+            self.event_bus
+                .publish(sunmao_engine::event::PipelineEvent::StepFinished {
+                    build_id,
+                    step_name,
+                    success: false,
+                });
+            self.event_bus
+                .publish(sunmao_engine::event::PipelineEvent::BuildFinished {
+                    build_id,
+                    success: false,
+                });
+            crate::handlers::gitee::report_git_commit_status(
+                &self.db,
+                &cfg,
+                build_id,
+                crate::handlers::gitee::CommitStatusState::Failure,
+            )
+            .await;
+        }
+
+        Ok(count)
     }
 
     /// 轮询 pending builds 并分发执行
@@ -246,6 +491,7 @@ impl BuildWorker {
             let build_branch = build.branch.clone();
             let kube = self.kube.clone();
             let cancel_tokens = self.cancel_tokens.clone();
+            let shared_config = self.config.clone();
             // 恢复派发：有 resume_state 则从挂起点续跑
             let is_resume = build.resume_state.is_some();
 
@@ -254,6 +500,15 @@ impl BuildWorker {
             cancel_tokens.write().await.insert(build_id, cancel_tx);
 
             tokio::spawn(async move {
+                let initial_cfg = shared_config.read().expect("worker config poisoned").clone();
+                crate::handlers::gitee::report_git_commit_status(
+                    &db,
+                    &initial_cfg,
+                    build_id,
+                    crate::handlers::gitee::CommitStatusState::Pending,
+                )
+                .await;
+
                 let mut runner = PipelineRunner::new(db.clone(), event_bus)
                     .with_executor_config(executor_config);
                 if let Some(k) = kube {
@@ -269,6 +524,25 @@ impl BuildWorker {
                 }
                 // 清理取消令牌
                 cancel_tokens.write().await.remove(&build_id);
+
+                // 回写 Git Commit Status（waiting 审批挂起态暂不回写终态）
+                if let Ok(Some((final_status,))) = sqlx::query_as::<_, (String,)>(
+                    "SELECT status FROM builds WHERE id = $1",
+                )
+                .bind(build_id)
+                .fetch_optional(&db)
+                .await
+                {
+                    let report_state = match final_status.as_str() {
+                        "success" => Some(crate::handlers::gitee::CommitStatusState::Success),
+                        "failed" | "cancelled" => Some(crate::handlers::gitee::CommitStatusState::Failure),
+                        _ => None,
+                    };
+                    if let Some(st) = report_state {
+                        let latest_cfg = shared_config.read().expect("worker config poisoned").clone();
+                        crate::handlers::gitee::report_git_commit_status(&db, &latest_cfg, build_id, st).await;
+                    }
+                }
 
                 // 检查连续失败告警
                 check_consecutive_failures(&db, build_id).await;
@@ -366,6 +640,19 @@ async fn check_consecutive_failures(db: &PgPool, build_id: Uuid) {
     }
 }
 
+/// 计算人工审批截止时间（用于超时控制与 UI 倒计时）
+pub fn compute_approval_deadline(
+    waiting_since: Option<chrono::DateTime<chrono::Utc>>,
+    timeout_secs: Option<u64>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    match (waiting_since, timeout_secs) {
+        (Some(since), Some(secs)) if secs > 0 => {
+            Some(since + chrono::Duration::seconds(secs.min(365 * 86400) as i64))
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +697,17 @@ mod tests {
         drop(g1);
         let _g1_next = try_acquire_pipeline_slot(&running, p1).unwrap();
         drop(g2);
+    }
+
+    #[test]
+    fn test_compute_approval_deadline() {
+        use chrono::TimeZone;
+
+        let base = chrono::Utc.with_ymd_and_hms(2026, 11, 30, 12, 0, 0).unwrap();
+        let dl = compute_approval_deadline(Some(base), Some(1800)).unwrap();
+        assert_eq!(dl, chrono::Utc.with_ymd_and_hms(2026, 11, 30, 12, 30, 0).unwrap());
+        assert!(compute_approval_deadline(Some(base), None).is_none());
+        assert!(compute_approval_deadline(Some(base), Some(0)).is_none());
+        assert!(compute_approval_deadline(None, Some(60)).is_none());
     }
 }

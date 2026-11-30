@@ -17,6 +17,61 @@ pub const RESERVED_VARS: &[&str] = &[
     "PREV_BUILD_NUMBER",
 ];
 
+/// Pipeline 声明式 Webhook 触发规则（省略时仅触发默认分支 Push）
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct TriggerConfig {
+    /// Push 分支匹配（glob，如 ["main", "release/*"]）
+    #[serde(default)]
+    pub branches: Vec<String>,
+    /// 排除分支
+    #[serde(default)]
+    pub branches_ignore: Vec<String>,
+    /// Tag 匹配（如 ["v*"]）
+    #[serde(default)]
+    pub tags: Vec<String>,
+    /// PR / Merge Request 触发规则
+    #[serde(default)]
+    pub pull_request: Option<PrTriggerConfig>,
+    /// 变更文件路径过滤（glob，如 ["backend/**"]）
+    #[serde(default)]
+    pub paths: Vec<String>,
+    /// 是否回写 Git Commit Status（默认 true）
+    #[serde(default = "default_true_bool")]
+    pub report_commit_status: bool,
+}
+
+/// Pull Request / Merge Request 触发子配置
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PrTriggerConfig {
+    #[serde(default = "default_true_bool")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub target_branches: Vec<String>,
+}
+
+impl Default for PrTriggerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target_branches: Vec::new(),
+        }
+    }
+}
+
+/// 流水线后置钩子定义
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct PostHooksDef {
+    /// 无论主流程成功、失败、取消或超时，始终执行
+    #[serde(default)]
+    pub always: Vec<StepDef>,
+    /// 主流程全部成功后执行
+    #[serde(default)]
+    pub on_success: Vec<StepDef>,
+    /// 主流程失败、被取消或超时后执行
+    #[serde(default)]
+    pub on_failure: Vec<StepDef>,
+}
+
 /// Pipeline 定义（YAML 顶层结构）
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineDef {
@@ -25,6 +80,9 @@ pub struct PipelineDef {
     /// 描述
     #[serde(default)]
     pub description: Option<String>,
+    /// Webhook 触发配置（可选）
+    #[serde(default)]
+    pub triggers: Option<TriggerConfig>,
     /// 构建参数声明
     #[serde(default)]
     pub params: Vec<ParamDef>,
@@ -34,8 +92,14 @@ pub struct PipelineDef {
     /// 执行环境名称。为空时使用已登记的默认环境。
     #[serde(default)]
     pub environment: Option<String>,
+    /// 流水线主流程总超时秒数（可选，至少 1 秒）
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
     /// 步骤列表（顺序执行）
     pub steps: Vec<StepDef>,
+    /// 流水线后置钩子（on_success / on_failure / always）
+    #[serde(default)]
+    pub post: Option<PostHooksDef>,
 }
 
 /// 构建参数类型
@@ -95,6 +159,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// Kaniko 镜像构建
     KanikoBuild {
@@ -115,6 +183,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 部署到 K8s
     Deploy {
@@ -130,6 +202,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 健康检查（支持跨命名空间 kubeconfig 查 Deployment，或省略 deployment 纯 HTTP 轮询）
     HealthCheck {
@@ -154,11 +230,23 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
-    /// 通知（简单 webhook POST）
+    /// 通知（支持自动识别飞书/钉钉/企微/Slack 卡片与通用 JSON）
     Notification {
         name: String,
         url: String,
+        #[serde(default)]
+        channel: NotificationChannel,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        secret: Option<String>,
         #[serde(default)]
         payload: Option<String>,
         #[serde(default)]
@@ -169,6 +257,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// HTTP 请求（可指定方法/头/期望状态码）
     HttpRequest {
@@ -190,6 +282,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 等待固定时长
     Wait {
@@ -203,6 +299,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// Shell 脚本（在 K8s Pod 内执行，可选挂载 kubeconfig 凭证）
     Shell {
@@ -224,6 +324,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 人工审批节点（suspend-to-DB）
     ManualApproval {
@@ -233,6 +337,12 @@ pub enum StepDef {
         #[serde(default)]
         approvers: Option<Vec<String>>,
         #[serde(default)]
+        timeout_secs: Option<u64>,
+        #[serde(default)]
+        notify_url: Option<String>,
+        #[serde(default)]
+        notify_channel: NotificationChannel,
+        #[serde(default)]
         when: Option<String>,
         #[serde(default)]
         continue_on_error: bool,
@@ -240,6 +350,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 非 K8s 服务器 SSH 滚动部署
     SshDeploy {
@@ -267,6 +381,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 渲染模板（取代裸 shell 的 sed -i 变量替换）
     RenderTemplate {
@@ -283,6 +401,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 循环展开（for_each）
     ///
@@ -310,6 +432,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 按条件只执行其中一个分支。
     If {
@@ -331,12 +457,30 @@ pub enum StepDef {
         #[serde(default)]
         common: StepCommon,
     },
-    /// 把镜像作为容器启动。用于部署目标里的「容器」。
+    /// 把镜像作为容器启动（幂等替换同名旧容器，支持端口/环境变量/卷/重启策略/验活）。用于部署目标里的「容器」。
     ContainerDeploy {
         name: String,
         image: String,
         #[serde(default)]
         container_name: Option<String>,
+        #[serde(default)]
+        ports: Vec<String>,
+        #[serde(default)]
+        env: HashMap<String, String>,
+        #[serde(default)]
+        volumes: Vec<String>,
+        #[serde(default)]
+        network: Option<String>,
+        #[serde(default)]
+        restart_policy: Option<String>,
+        #[serde(default)]
+        pull_policy: Option<String>,
+        #[serde(default)]
+        registry_credential: Option<String>,
+        #[serde(default)]
+        extra_args: Vec<String>,
+        #[serde(default)]
+        health_check_secs: Option<u64>,
         #[serde(default)]
         when: Option<String>,
         #[serde(default)]
@@ -345,6 +489,10 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
     /// 原生 Helm 部署步骤（临时拉起指定版本 Helm 容器，支持跨命名空间、代码仓/平台模板/HTTP Repo/OCI）
     HelmDeploy {
@@ -426,7 +574,25 @@ pub enum StepDef {
         workspace: bool,
         #[serde(default)]
         parallel_group: Option<String>,
+        #[serde(default)]
+        retries: u8,
+        #[serde(default)]
+        retry_delay_secs: Option<u64>,
     },
+}
+
+/// 通知渠道类型
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationChannel {
+    /// 按 Webhook URL 自动识别（飞书/钉钉/企微/Slack/通用）
+    #[default]
+    Auto,
+    Feishu,
+    Dingtalk,
+    Wecom,
+    Slack,
+    Generic,
 }
 
 /// Helm 步骤动作类型
@@ -464,6 +630,10 @@ pub struct StepCommon {
     pub workspace: bool,
     #[serde(default)]
     pub parallel_group: Option<String>,
+    #[serde(default)]
+    pub retries: u8,
+    #[serde(default)]
+    pub retry_delay_secs: Option<u64>,
 }
 
 /// 允许 hosts 字段既可写成标量字符串（逗号分隔），也可写成列表
@@ -661,6 +831,29 @@ impl StepDef {
         }
     }
 
+    /// 修改步骤名称（供展开/后置钩子前缀命名使用）
+    pub fn set_name(&mut self, new_name: String) {
+        match self {
+            Self::GitClone { name, .. } => *name = new_name,
+            Self::KanikoBuild { name, .. } => *name = new_name,
+            Self::Deploy { name, .. } => *name = new_name,
+            Self::HealthCheck { name, .. } => *name = new_name,
+            Self::Notification { name, .. } => *name = new_name,
+            Self::HttpRequest { name, .. } => *name = new_name,
+            Self::Wait { name, .. } => *name = new_name,
+            Self::Shell { name, .. } => *name = new_name,
+            Self::ManualApproval { name, .. } => *name = new_name,
+            Self::SshDeploy { name, .. } => *name = new_name,
+            Self::RenderTemplate { name, .. } => *name = new_name,
+            Self::ForEach { name, .. } => *name = new_name,
+            Self::Print { name, .. } => *name = new_name,
+            Self::If { name, .. } => *name = new_name,
+            Self::While { name, .. } => *name = new_name,
+            Self::ContainerDeploy { name, .. } => *name = new_name,
+            Self::HelmDeploy { name, .. } => *name = new_name,
+        }
+    }
+
     /// 获取步骤类型标识
     pub fn step_type(&self) -> &'static str {
         match self {
@@ -775,6 +968,57 @@ impl StepDef {
             Self::HelmDeploy { workspace, .. } => *workspace,
         }
     }
+
+    /// 失败重试次数（0 表示不重试，上限 5）
+    pub fn retries(&self) -> u8 {
+        match self {
+            Self::GitClone { retries, .. } => *retries,
+            Self::KanikoBuild { retries, .. } => *retries,
+            Self::Deploy { retries, .. } => *retries,
+            Self::HealthCheck { retries, .. } => *retries,
+            Self::Notification { retries, .. } => *retries,
+            Self::HttpRequest { retries, .. } => *retries,
+            Self::Wait { retries, .. } => *retries,
+            Self::Shell { retries, .. } => *retries,
+            Self::ManualApproval { retries, .. } => *retries,
+            Self::SshDeploy { retries, .. } => *retries,
+            Self::RenderTemplate { retries, .. } => *retries,
+            Self::ForEach { common, .. } => common.retries,
+            Self::Print { retries, .. } => *retries,
+            Self::If { common, .. } => common.retries,
+            Self::While { common, .. } => common.retries,
+            Self::ContainerDeploy { retries, .. } => *retries,
+            Self::HelmDeploy { retries, .. } => *retries,
+        }
+    }
+
+    /// 原始 retry_delay_secs 配置（用于静态校验）
+    pub fn retry_delay_secs_raw(&self) -> Option<u64> {
+        match self {
+            Self::GitClone { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::KanikoBuild { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::Deploy { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::HealthCheck { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::Notification { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::HttpRequest { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::Wait { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::Shell { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::ManualApproval { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::SshDeploy { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::RenderTemplate { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::ForEach { common, .. } => common.retry_delay_secs,
+            Self::Print { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::If { common, .. } => common.retry_delay_secs,
+            Self::While { common, .. } => common.retry_delay_secs,
+            Self::ContainerDeploy { retry_delay_secs, .. } => *retry_delay_secs,
+            Self::HelmDeploy { retry_delay_secs, .. } => *retry_delay_secs,
+        }
+    }
+
+    /// 实际生效的重试间隔秒数（默认 5 秒，限制在 1..=300 秒）
+    pub fn retry_delay_secs(&self) -> u64 {
+        self.retry_delay_secs_raw().unwrap_or(5).clamp(1, 300)
+    }
 }
 
 impl PipelineDef {
@@ -824,6 +1068,9 @@ impl PipelineDef {
         if self.name.trim().is_empty() {
             return Err("pipeline name is required".into());
         }
+        if let Some(0) = self.timeout_secs {
+            return Err("pipeline timeout_secs must be >= 1".into());
+        }
         if self.steps.is_empty() {
             return Err("pipeline must have at least one step".into());
         }
@@ -856,47 +1103,81 @@ impl PipelineDef {
                 }
             }
         }
-        // 检查步骤名称唯一性
+        Self::validate_steps_slice(&self.steps, "steps", true)?;
+        if let Some(post) = &self.post {
+            Self::validate_steps_slice(&post.on_success, "post.on_success", false)?;
+            Self::validate_steps_slice(&post.on_failure, "post.on_failure", false)?;
+            Self::validate_steps_slice(&post.always, "post.always", false)?;
+        }
+        Ok(())
+    }
+
+    fn validate_steps_slice(
+        steps: &[StepDef],
+        scope_label: &str,
+        allow_manual_approval: bool,
+    ) -> Result<(), String> {
+        // 检查步骤名称唯一性（作用域内）
         let mut names = std::collections::HashSet::new();
-        for step in &self.steps {
+        for step in steps {
             if !names.insert(step.name()) {
-                return Err(format!("duplicate step name: {}", step.name()));
+                return Err(format!("duplicate step name in {}: {}", scope_label, step.name()));
             }
-            // manual_approval 不可并行
-            if let StepDef::ManualApproval { parallel_group: Some(_), .. } = step {
+            if step.retries() > 5 {
+                return Err(format!("step '{}' retries must be <= 5", step.name()));
+            }
+            if let Some(delay) = step.retry_delay_secs_raw() {
+                if delay == 0 || delay > 300 {
+                    return Err(format!(
+                        "step '{}' retry_delay_secs must be between 1 and 300",
+                        step.name()
+                    ));
+                }
+            }
+            if !allow_manual_approval && matches!(step, StepDef::ManualApproval { .. }) {
                 return Err(format!(
-                    "manual_approval step '{}' cannot have parallel_group",
+                    "{} cannot contain manual_approval step '{}'",
+                    scope_label,
                     step.name()
                 ));
             }
+            // manual_approval 不可并行，且 timeout_secs 不得为 0
+            if let StepDef::ManualApproval { parallel_group, timeout_secs, .. } = step {
+                if parallel_group.is_some() {
+                    return Err(format!(
+                        "manual_approval step '{}' cannot have parallel_group",
+                        step.name()
+                    ));
+                }
+                if matches!(timeout_secs, Some(0)) {
+                    return Err(format!(
+                        "manual_approval step '{}' timeout_secs must be >= 1",
+                        step.name()
+                    ));
+                }
+            }
             // for_each 不能内嵌 manual_approval；递归检查
-            if let StepDef::ForEach { steps: inner, .. } = step {
-                if inner.iter().any(|s| matches!(s, StepDef::ManualApproval { .. })) {
+            if let StepDef::ForEach { items, steps: inner, .. } = step {
+                if items.trim().is_empty() {
                     return Err(format!(
-                        "for_each step '{}' cannot contain manual_approval",
+                        "for_each step '{}' missing 'items'",
                         step.name()
                     ));
                 }
-                // 嵌套 for_each 中同样禁止 manual_approval
-                fn contains_manual_approval(steps: &[StepDef]) -> bool {
-                    for s in steps {
-                        if matches!(s, StepDef::ManualApproval { .. }) {
-                            return true;
-                        }
-                        if let StepDef::ForEach { steps: inner, .. } = s {
-                            if contains_manual_approval(inner) {
-                                return true;
-                            }
-                        }
-                    }
-                    false
-                }
-                if contains_manual_approval(inner) {
+                if inner.is_empty() {
                     return Err(format!(
-                        "for_each step '{}' (or its nested loops) contains manual_approval",
+                        "for_each step '{}' must have at least one inner step",
                         step.name()
                     ));
                 }
+                Self::validate_steps_slice(inner, &format!("{}.for_each({})", scope_label, step.name()), false)?;
+            }
+            if let StepDef::If { then_steps, else_steps, .. } = step {
+                Self::validate_steps_slice(then_steps, &format!("{}.if({}).then", scope_label, step.name()), allow_manual_approval)?;
+                Self::validate_steps_slice(else_steps, &format!("{}.if({}).else", scope_label, step.name()), allow_manual_approval)?;
+            }
+            if let StepDef::While { steps: inner, .. } = step {
+                Self::validate_steps_slice(inner, &format!("{}.while({})", scope_label, step.name()), false)?;
             }
             // render_template 必须有 template 与 output
             if let StepDef::RenderTemplate { template, output, .. } = step {
@@ -915,21 +1196,6 @@ impl PipelineDef {
                 if output.contains("..") {
                     return Err(format!(
                         "render_template step '{}' output path must not contain '..'",
-                        step.name()
-                    ));
-                }
-            }
-            // for_each 必须有 items 与 steps
-            if let StepDef::ForEach { items, steps: inner, .. } = step {
-                if items.trim().is_empty() {
-                    return Err(format!(
-                        "for_each step '{}' missing 'items'",
-                        step.name()
-                    ));
-                }
-                if inner.is_empty() {
-                    return Err(format!(
-                        "for_each step '{}' must have at least one inner step",
                         step.name()
                     ));
                 }
@@ -1007,8 +1273,122 @@ impl PipelineDef {
                     }
                 }
             }
+            // container_deploy 静态校验
+            if let StepDef::ContainerDeploy {
+                image,
+                restart_policy,
+                pull_policy,
+                health_check_secs,
+                extra_args,
+                ..
+            } = step
+            {
+                if image.trim().is_empty() {
+                    return Err(format!(
+                        "container_deploy step '{}' missing 'image'",
+                        step.name()
+                    ));
+                }
+                if let Some(rp) = restart_policy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !matches!(rp, "no" | "on-failure" | "always" | "unless-stopped") {
+                        return Err(format!(
+                            "container_deploy step '{}' invalid restart_policy '{}'",
+                            step.name(),
+                            rp
+                        ));
+                    }
+                }
+                if let Some(pp) = pull_policy.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if !matches!(pp, "always" | "if_not_present" | "never") {
+                        return Err(format!(
+                            "container_deploy step '{}' invalid pull_policy '{}'",
+                            step.name(),
+                            pp
+                        ));
+                    }
+                }
+                if let Some(secs) = health_check_secs {
+                    if *secs > 120 {
+                        return Err(format!(
+                            "container_deploy step '{}' health_check_secs must be <= 120",
+                            step.name()
+                        ));
+                    }
+                }
+                for arg in extra_args {
+                    if arg.contains('\n') || arg.contains('\r') {
+                        return Err(format!(
+                            "container_deploy step '{}' extra_args must not contain newlines",
+                            step.name()
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// 递归提取流水线静态引用的所有凭证名称（自动忽略包含 `${` 的动态模板与空串）
+    pub fn referenced_credential_names(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        Self::collect_step_credentials(&self.steps, &mut set);
+        if let Some(post) = &self.post {
+            Self::collect_step_credentials(&post.on_success, &mut set);
+            Self::collect_step_credentials(&post.on_failure, &mut set);
+            Self::collect_step_credentials(&post.always, &mut set);
+        }
+        set.into_iter().collect()
+    }
+
+    fn push_cred_name(out: &mut std::collections::BTreeSet<String>, raw: &str) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.contains("${") {
+            out.insert(trimmed.to_string());
+        }
+    }
+
+    fn collect_step_credentials(
+        steps: &[StepDef],
+        out: &mut std::collections::BTreeSet<String>,
+    ) {
+        for step in steps {
+            match step {
+                StepDef::GitClone { credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::KanikoBuild { credential, .. } => Self::push_cred_name(out, credential),
+                StepDef::SshDeploy { credential, .. } => Self::push_cred_name(out, credential),
+                StepDef::Shell { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::ContainerDeploy { registry_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::HelmDeploy {
+                    kubeconfig_credential,
+                    registry_credential,
+                    set_secrets,
+                    ..
+                } => {
+                    if let Some(c) = kubeconfig_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                    if let Some(c) = registry_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                    for val in set_secrets.values() {
+                        if let Some(rest) = val.trim().strip_prefix("cred:") {
+                            if let Some((cred_name, _)) = rest.split_once('.') {
+                                Self::push_cred_name(out, cred_name);
+                            }
+                        }
+                    }
+                }
+                StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
+                    Self::collect_step_credentials(inner, out);
+                }
+                StepDef::If { then_steps, else_steps, .. } => {
+                    Self::collect_step_credentials(then_steps, out);
+                    Self::collect_step_credentials(else_steps, out);
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -1052,6 +1432,53 @@ steps:
         assert_eq!(pipeline.steps[1].step_type(), "deploy");
         assert_eq!(pipeline.steps[2].step_type(), "health_check");
         assert!(pipeline.validate().is_ok());
+    }
+
+    #[test]
+    fn test_referenced_credential_names_collects_nested_and_skips_templates() {
+        let yaml = r#"
+name: cred-scan
+steps:
+  - type: git_clone
+    name: clone
+    url: https://github.com/org/app.git
+    credential: git-priv
+  - type: if
+    name: gate
+    condition: '${DEPLOY} == "true"'
+    then_steps:
+      - type: helm_deploy
+        name: helm
+        release: app
+        namespace: prod
+        chart: deploy/helm/app
+        kubeconfig_credential: prod-kc
+        registry_credential: oci-auth
+        set_secrets:
+          db.password: cred:db-secret.password
+          api.key: ${DYNAMIC_API_KEY}
+    else_steps:
+      - type: container_deploy
+        name: cdep
+        image: ghcr.io/org/app:1
+        registry_credential: ghcr-auth
+      - type: shell
+        name: dyn-shell
+        script: echo ok
+        kubeconfig_credential: ${DYNAMIC_KC}
+"#;
+        let pipeline = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(pipeline.validate().is_ok());
+        assert_eq!(
+            pipeline.referenced_credential_names(),
+            vec![
+                "db-secret".to_string(),
+                "ghcr-auth".to_string(),
+                "git-priv".to_string(),
+                "oci-auth".to_string(),
+                "prod-kc".to_string(),
+            ]
+        );
     }
 
     #[test]
@@ -1356,5 +1783,98 @@ steps:
     deployment: my-app
 "#;
         assert!(PipelineDef::from_yaml(bad_hc2).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn test_retries_timeout_and_post_hooks_validation() {
+        let yaml = r#"
+name: full-om7
+timeout_secs: 900
+steps:
+  - type: shell
+    name: test
+    script: "cargo test"
+    retries: 2
+    retry_delay_secs: 10
+post:
+  on_success:
+    - type: print
+      name: ok
+      message: "build ok"
+  on_failure:
+    - type: notification
+      name: notify-fail
+      url: "https://example.com/hook"
+      retries: 1
+  always:
+    - type: shell
+      name: cleanup
+      script: "echo cleanup"
+      kubeconfig_credential: cleanup-kube
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(p.validate().is_ok());
+        assert_eq!(p.timeout_secs, Some(900));
+        assert_eq!(p.steps[0].retries(), 2);
+        assert_eq!(p.steps[0].retry_delay_secs(), 10);
+        assert_eq!(p.referenced_credential_names(), vec!["cleanup-kube".to_string()]);
+
+        // timeout_secs: 0 rejected
+        let zero_timeout = "name: t\ntimeout_secs: 0\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
+        assert!(PipelineDef::from_yaml(zero_timeout).unwrap().validate().is_err());
+
+        // retries > 5 rejected
+        let bad_retries = "name: t\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n    retries: 6\n";
+        assert!(PipelineDef::from_yaml(bad_retries).unwrap().validate().is_err());
+
+        // retry_delay_secs > 300 rejected
+        let bad_delay = "name: t\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n    retries: 1\n    retry_delay_secs: 301\n";
+        assert!(PipelineDef::from_yaml(bad_delay).unwrap().validate().is_err());
+
+        // manual_approval inside post rejected
+        let bad_post = r#"
+name: bad-post
+steps:
+  - type: print
+    name: s1
+    message: hi
+post:
+  always:
+    - type: manual_approval
+      name: bad-gate
+"#;
+        assert!(PipelineDef::from_yaml(bad_post).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn test_notification_channels_and_manual_approval_timeout_validation() {
+        let yaml = r#"
+name: notify-and-approve
+steps:
+  - type: manual_approval
+    name: prod-gate
+    prompt: "Approve release?"
+    timeout_secs: 1800
+    notify_url: "https://open.feishu.cn/open-apis/bot/v2/hook/abc"
+    notify_channel: auto
+  - type: notification
+    name: send-card
+    url: "https://oapi.dingtalk.com/robot/send?access_token=xyz"
+    channel: dingtalk
+    title: "Deploy Done"
+    message: "Version 1.0 live"
+    secret: "SEC123"
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(p.validate().is_ok());
+
+        let zero_approval_timeout = r#"
+name: bad-approval
+steps:
+  - type: manual_approval
+    name: gate
+    timeout_secs: 0
+"#;
+        assert!(PipelineDef::from_yaml(zero_approval_timeout).unwrap().validate().is_err());
     }
 }

@@ -6,13 +6,13 @@ use crate::clients::kubernetes::KubeClient;
 use crate::dsl;
 use crate::dsl::expr::{substitute_env, WhenResult};
 use crate::event::{EventBus, PipelineEvent};
-use crate::log_capture::LogCapture;
+use crate::log_capture::{LogCapture, SecretMasker};
 use crate::steps;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::BuildStatus;
-use sunmao_shared::pipeline::{PipelineDef, StepDef};
+use sunmao_shared::pipeline::{NotificationChannel, PipelineDef, StepDef};
 use tokio::sync::watch;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -23,6 +23,11 @@ pub enum RunOutcome {
     Completed(bool),
     /// 命中 manual_approval，已持久化检查点并返回释放并发槽
     Suspended { next_step: usize },
+}
+
+struct MainLoopOutcome {
+    success: bool,
+    suspended_next: Option<usize>,
 }
 
 // when 条件求值已迁移到 crate::dsl::expr::eval_condition（兼容并增强）
@@ -195,31 +200,206 @@ impl PipelineRunner {
         pipeline_def: &PipelineDef,
         branch: &str,
         start_index: usize,
-        env: HashMap<String, String>,
+        mut env: HashMap<String, String>,
         cancel_rx: Option<watch::Receiver<bool>>,
     ) -> anyhow::Result<RunOutcome> {
         info!(build_id = %build_id, pipeline = %pipeline_def.name, start_index, "Starting pipeline execution");
 
+        let project_id = self.resolve_build_project_id(build_id).await?;
+        let masker = SecretMasker::new();
+
         // 发布构建开始事件（状态已由 worker 通过乐观锁更新为 running）
         self.event_bus.publish(PipelineEvent::BuildStarted { build_id });
-
-        let mut success = true;
 
         // 先把 for_each 展开为普通步骤列表（runner 不感知循环）
         let expanded_steps = dsl::expand::expand_for_each(pipeline_def.steps.clone(), &env)
             .map_err(|e| anyhow::anyhow!("for_each expansion failed: {}", e))?;
 
-        // 按 parallel_group 分组执行步骤
+        // 构造主流程有效取消信号：同时响应外部 cancel_rx 与流水线总超时 timeout_secs
+        let (eff_tx, eff_rx) = watch::channel(
+            cancel_rx.as_ref().is_some_and(|rx| *rx.borrow())
+        );
+        let timed_out_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut guard_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+        if let Some(outer_rx) = cancel_rx.clone() {
+            let tx = eff_tx.clone();
+            let mut rx = outer_rx;
+            guard_tasks.push(tokio::spawn(async move {
+                loop {
+                    if *rx.borrow() {
+                        let _ = tx.send(true);
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+
+        if let Some(timeout_secs) = pipeline_def.timeout_secs {
+            let tx = eff_tx.clone();
+            let flag = timed_out_flag.clone();
+            let pipeline_name = pipeline_def.name.clone();
+            guard_tasks.push(tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(timeout_secs)).await;
+                tracing::warn!(
+                    build_id = %build_id,
+                    pipeline = %pipeline_name,
+                    timeout_secs,
+                    "Pipeline exceeded total timeout_secs; signalling cancellation"
+                );
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = tx.send(true);
+            }));
+        }
+
+        // 执行主步骤（带可选硬性超时保护，避免忽略 cancel_rx 的步骤永久阻塞）
+        let main_future = self.run_main_steps(
+            build_id,
+            project_id,
+            &masker,
+            &expanded_steps,
+            start_index,
+            &mut env,
+            branch,
+            Some(&eff_rx),
+            pipeline_def.environment.as_deref(),
+        );
+        let main_res = if let Some(timeout_secs) = pipeline_def.timeout_secs {
+            // 给响应 eff_rx 的步骤留 5 秒清理宽限期
+            let hard_limit = std::time::Duration::from_secs(timeout_secs.saturating_add(5));
+            match tokio::time::timeout(hard_limit, main_future).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    timed_out_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let _ = eff_tx.send(true);
+                    MainLoopOutcome { success: false, suspended_next: None }
+                }
+            }
+        } else {
+            main_future.await?
+        };
+
+        for handle in guard_tasks {
+            handle.abort();
+        }
+
+        if let Some(next_step) = main_res.suspended_next {
+            return Ok(RunOutcome::Suspended { next_step });
+        }
+
+        let external_cancelled = cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+        let timed_out = timed_out_flag.load(std::sync::atomic::Ordering::SeqCst);
+        let main_success = main_res.success && !external_cancelled && !timed_out;
+
+        // 执行 post 钩子（on_success / on_failure，随后无条件执行 always）
+        if let Some(post) = &pipeline_def.post {
+            let mut post_env = env.clone();
+            let build_status_str = if external_cancelled {
+                "cancelled"
+            } else if main_success {
+                "success"
+            } else {
+                "failed"
+            };
+            post_env
+                .entry("BUILD_STATUS".to_string())
+                .or_insert_with(|| build_status_str.to_string());
+
+            if main_success && !post.on_success.is_empty() {
+                let _ = self
+                    .run_post_phase(
+                        build_id,
+                        project_id,
+                        &masker,
+                        "on_success",
+                        &post.on_success,
+                        &mut post_env,
+                        branch,
+                        cancel_rx.as_ref(),
+                        pipeline_def.environment.as_deref(),
+                    )
+                    .await;
+            } else if !main_success && !post.on_failure.is_empty() {
+                // 若外部取消或超时，给 post.on_failure 60 秒清理窗口，避免立即再次中止
+                let fut = self.run_post_phase(
+                    build_id,
+                    project_id,
+                    &masker,
+                    "on_failure",
+                    &post.on_failure,
+                    &mut post_env,
+                    branch,
+                    if external_cancelled || timed_out { None } else { cancel_rx.as_ref() },
+                    pipeline_def.environment.as_deref(),
+                );
+                if external_cancelled || timed_out {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), fut).await;
+                } else {
+                    let _ = fut.await;
+                }
+            }
+
+            if !post.always.is_empty() {
+                let always_fut = self.run_post_phase(
+                    build_id,
+                    project_id,
+                    &masker,
+                    "always",
+                    &post.always,
+                    &mut post_env,
+                    branch,
+                    None,
+                    pipeline_def.environment.as_deref(),
+                );
+                if external_cancelled || timed_out {
+                    let _ = tokio::time::timeout(std::time::Duration::from_secs(60), always_fut).await;
+                } else {
+                    let _ = always_fut.await;
+                }
+            }
+        }
+
+        // 更新构建最终状态（post 完成后再发 BuildFinished）
+        let final_status = if external_cancelled {
+            BuildStatus::Cancelled
+        } else if main_success {
+            BuildStatus::Success
+        } else {
+            BuildStatus::Failed
+        };
+        self.update_build_status(build_id, final_status).await?;
+        self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success: main_success });
+
+        // 发送构建通知（如果配置了 notification_url）
+        self.send_build_notification(build_id, &pipeline_def.name, final_status, &env).await;
+
+        info!(build_id = %build_id, status = %final_status, timed_out, "Pipeline execution finished");
+        Ok(RunOutcome::Completed(main_success))
+    }
+
+    async fn run_main_steps(
+        &self,
+        build_id: Uuid,
+        project_id: Uuid,
+        masker: &SecretMasker,
+        expanded_steps: &[StepDef],
+        start_index: usize,
+        env: &mut HashMap<String, String>,
+        branch: &str,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+        pipeline_environment: Option<&str>,
+    ) -> anyhow::Result<MainLoopOutcome> {
+        let mut success = true;
         let mut i = start_index;
-        let mut env = env;
         while i < expanded_steps.len() {
-            // 检查取消信号
-            if let Some(rx) = &cancel_rx {
+            // 检查取消或超时信号
+            if let Some(rx) = cancel_rx {
                 if *rx.borrow() {
-                    info!(build_id = %build_id, "Build cancelled before step {}", expanded_steps[i].name());
-                    self.update_build_status(build_id, BuildStatus::Cancelled).await?;
-                    self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success: false });
-                    return Ok(RunOutcome::Completed(false));
+                    info!(build_id = %build_id, "Build stopped before step {}", expanded_steps[i].name());
+                    return Ok(MainLoopOutcome { success: false, suspended_next: None });
                 }
             }
 
@@ -248,7 +428,7 @@ impl PipelineRunner {
                 let (idx, step) = group_steps[0];
 
                 // when 条件求值
-                match self.check_when(build_id, step, idx as i16, &env).await {
+                match self.check_when(build_id, step, idx as i16, env).await {
                     WhenResult::Run => {}
                     WhenResult::Skip => continue,
                     WhenResult::Error(e) => {
@@ -263,17 +443,45 @@ impl PipelineRunner {
                 }
 
                 // manual_approval：suspend-to-DB
-                if let StepDef::ManualApproval { name, prompt, .. } = step {
+                if let StepDef::ManualApproval {
+                    name,
+                    prompt,
+                    timeout_secs,
+                    notify_url,
+                    notify_channel,
+                    ..
+                } = step
+                {
                     if self.approval_done(build_id, name).await {
                         // 已审批通过（恢复路径），跳过 continue
                         continue;
                     }
-                    self.suspend_for_approval(build_id, name, idx as i16, &env, prompt.clone()).await?;
-                    info!(build_id = %build_id, step = %name, "Suspended for manual approval");
-                    return Ok(RunOutcome::Suspended { next_step: idx });
+                    self.suspend_for_approval(
+                        build_id,
+                        name,
+                        idx as i16,
+                        env,
+                        prompt.clone(),
+                        *timeout_secs,
+                        notify_url.clone(),
+                        *notify_channel,
+                    )
+                    .await?;
+                    info!(build_id = %build_id, step = %name, timeout_secs = ?timeout_secs, "Suspended for manual approval");
+                    return Ok(MainLoopOutcome { success: true, suspended_next: Some(idx) });
                 }
 
-                let step_result = self.execute_single_step(build_id, step, idx as i16, &env, branch, cancel_rx.as_ref(), pipeline_def.environment.as_deref()).await;
+                let step_result = self.execute_single_step(
+                    build_id,
+                    Some(project_id),
+                    masker,
+                    step,
+                    idx as i16,
+                    env,
+                    branch,
+                    cancel_rx,
+                    pipeline_environment,
+                ).await;
                 match step_result {
                     Ok(commit_info) => {
                         if let Some(info) = commit_info {
@@ -302,7 +510,7 @@ impl PipelineRunner {
                 let mut runnable: Vec<(usize, &StepDef)> = Vec::new();
                 let mut when_error = false;
                 for (idx, step) in &group_steps {
-                    match self.check_when(build_id, step, *idx as i16, &env).await {
+                    match self.check_when(build_id, step, *idx as i16, env).await {
                         WhenResult::Run => runnable.push((*idx, *step)),
                         WhenResult::Skip => {}
                         WhenResult::Error(e) => {
@@ -344,19 +552,35 @@ impl PipelineRunner {
                     let env_clone = env.clone();
                     let branch_str = branch.to_string();
                     let step_clone = (*step).clone();
-                    let cancel_clone = cancel_rx.clone();
-                    let pipeline_environment = pipeline_def.environment.clone();
+                    let cancel_clone = cancel_rx.cloned();
+                    let pipeline_env = pipeline_environment.map(|s| s.to_string());
+                    let masker_clone = masker.clone();
 
                     set.spawn(async move {
                         let runner = PipelineRunner { db, event_bus, kube, executor_config };
-                        let mut log_capture = LogCapture::new(build_id, step_name.clone(), runner.event_bus.clone());
-                        let result = runner.execute_step(build_id, &step_clone, &env_clone, &mut log_capture, &branch_str, cancel_clone.as_ref(), pipeline_environment.as_deref()).await;
+                        let mut log_capture = LogCapture::with_masker(
+                            build_id,
+                            step_name.clone(),
+                            runner.event_bus.clone(),
+                            masker_clone.clone(),
+                        );
+                        let (result, attempts) = runner.execute_step_with_retries(
+                            build_id,
+                            Some(project_id),
+                            &masker_clone,
+                            &step_clone,
+                            &env_clone,
+                            &mut log_capture,
+                            &branch_str,
+                            cancel_clone.as_ref(),
+                            pipeline_env.as_deref(),
+                        ).await;
                         log_capture.flush();
                         // 持久化日志
                         let _ = sqlx::query("UPDATE build_steps SET log_output = $1 WHERE build_id = $2 AND step_name = $3")
                             .bind(log_capture.full_log()).bind(build_id).bind(&step_name)
                             .execute(&runner.db).await;
-                        (step_name, step_order, result)
+                        (step_name, step_order, result, attempts)
                     });
                 }
 
@@ -364,7 +588,7 @@ impl PipelineRunner {
                 let mut group_success = true;
                 while let Some(join_result) = set.join_next().await {
                     match join_result {
-                        Ok((step_name, _step_order, Ok(commit_info))) => {
+                        Ok((step_name, _step_order, Ok(commit_info), attempts)) => {
                             if let Some(info) = commit_info {
                                 env.insert("COMMIT_SHA".to_string(), info.sha.clone());
                                 env.insert("COMMIT_SHA_SHORT".to_string(), info.sha.chars().take(8).collect());
@@ -372,12 +596,18 @@ impl PipelineRunner {
                                     .bind(&info.sha).bind(&info.message).bind(build_id)
                                     .execute(&self.db).await;
                             }
+                            if attempts > 1 {
+                                let metadata = serde_json::json!({ "attempts": attempts });
+                                let _ = sqlx::query("UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3")
+                                    .bind(&metadata).bind(build_id).bind(&step_name)
+                                    .execute(&self.db).await;
+                            }
                             self.update_step_status(build_id, &step_name, "success").await?;
                             self.event_bus.publish(PipelineEvent::StepFinished { build_id, step_name, success: true });
                         }
-                        Ok((step_name, _step_order, Err(e))) => {
-                            error!(build_id = %build_id, step = %step_name, error = %e, "Parallel step failed");
-                            let metadata = serde_json::json!({ "error": e.to_string() });
+                        Ok((step_name, _step_order, Err(e), attempts)) => {
+                            error!(build_id = %build_id, step = %step_name, attempts, error = %e, "Parallel step failed");
+                            let metadata = serde_json::json!({ "error": e.to_string(), "attempts": attempts });
                             let _ = sqlx::query("UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3")
                                 .bind(&metadata).bind(build_id).bind(&step_name)
                                 .execute(&self.db).await;
@@ -402,16 +632,82 @@ impl PipelineRunner {
             }
         }
 
-        // 更新构建最终状态
-        let final_status = if success { BuildStatus::Success } else { BuildStatus::Failed };
-        self.update_build_status(build_id, final_status).await?;
-        self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success });
+        Ok(MainLoopOutcome { success, suspended_next: None })
+    }
 
-        // 发送构建通知（如果配置了 notification_url）
-        self.send_build_notification(build_id, &pipeline_def.name, final_status, &env).await;
+    /// 执行单个 post 阶段（`on_success` / `on_failure` / `always`），步骤自动补全为 `post:<phase>:<name>`
+    async fn run_post_phase(
+        &self,
+        build_id: Uuid,
+        project_id: Uuid,
+        masker: &SecretMasker,
+        phase: &str,
+        steps: &[StepDef],
+        env: &mut HashMap<String, String>,
+        branch: &str,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+        pipeline_environment: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let mut expanded = dsl::expand::expand_for_each(steps.to_vec(), env)
+            .map_err(|e| anyhow::anyhow!("post.{} for_each expansion failed: {}", phase, e))?;
+        for step in &mut expanded {
+            let prefixed = format!("post:{}:{}", phase, step.name());
+            step.set_name(prefixed);
+        }
 
-        info!(build_id = %build_id, status = %final_status, "Pipeline execution finished");
-        Ok(RunOutcome::Completed(success))
+        let max_order: Option<i16> = sqlx::query_scalar(
+            "SELECT MAX(step_order) FROM build_steps WHERE build_id = $1"
+        )
+        .bind(build_id)
+        .fetch_one(&self.db)
+        .await
+        .unwrap_or(None);
+        let base_order = max_order.map(|o| o.saturating_add(1)).unwrap_or(0);
+
+        let mut all_ok = true;
+        for (offset, step) in expanded.iter().enumerate() {
+            let order = base_order.saturating_add(offset as i16);
+            match self.check_when(build_id, step, order, env).await {
+                WhenResult::Run => {}
+                WhenResult::Skip => continue,
+                WhenResult::Error(e) => {
+                    error!(build_id = %build_id, step = %step.name(), "post.{} when condition error: {}", phase, e);
+                    let _ = self.ensure_build_step_row(build_id, step.name(), step.step_type()).await;
+                    let _ = self.update_step_status(build_id, step.name(), "failed").await;
+                    self.event_bus.publish(PipelineEvent::StepFinished {
+                        build_id,
+                        step_name: step.name().to_string(),
+                        success: false,
+                    });
+                    all_ok = false;
+                    if phase != "always" {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if let Err(e) = self
+                .execute_single_step(
+                    build_id,
+                    Some(project_id),
+                    masker,
+                    step,
+                    order,
+                    env,
+                    branch,
+                    cancel_rx,
+                    pipeline_environment,
+                )
+                .await
+            {
+                tracing::warn!(build_id = %build_id, phase, step = %step.name(), "post step failed: {}", e);
+                all_ok = false;
+                if !step.continue_on_error() && phase != "always" {
+                    break;
+                }
+            }
+        }
+        Ok(all_ok)
     }
 
     /// 求值步骤的 when 条件；为假时标记 skipped 并发事件
@@ -458,7 +754,27 @@ impl PipelineRunner {
         step_order: i16,
         env: &HashMap<String, String>,
         prompt: Option<String>,
+        timeout_secs: Option<u64>,
+        notify_url: Option<String>,
+        notify_channel: NotificationChannel,
     ) -> anyhow::Result<()> {
+        let prompt = prompt.map(|p| substitute_env(&p, env));
+        let deadline = timeout_secs.map(|secs| {
+            chrono::Utc::now() + chrono::Duration::seconds(secs.min(365 * 86400) as i64)
+        });
+
+        let mut step_meta = serde_json::Map::new();
+        if let Some(ref p) = prompt {
+            step_meta.insert("prompt".to_string(), serde_json::json!(p));
+        }
+        if let Some(secs) = timeout_secs {
+            step_meta.insert("timeout_secs".to_string(), serde_json::json!(secs));
+        }
+        if let Some(dl) = deadline {
+            step_meta.insert("approval_deadline".to_string(), serde_json::json!(dl.to_rfc3339()));
+        }
+        let step_meta_val = serde_json::Value::Object(step_meta);
+
         let snapshot = serde_json::to_value(env).unwrap_or_else(|_| serde_json::json!({}));
         sqlx::query(
             "UPDATE builds SET resume_state = $1, paused_step_order = $2, status = 'waiting' WHERE id = $3"
@@ -469,8 +785,13 @@ impl PipelineRunner {
         .execute(&self.db)
         .await?;
         sqlx::query(
-            "UPDATE build_steps SET status = 'waiting', started_at = COALESCE(started_at, now()) WHERE build_id = $1 AND step_name = $2"
+            "UPDATE build_steps \
+             SET status = 'waiting', \
+                 started_at = COALESCE(started_at, now()), \
+                 metadata = COALESCE(metadata, '{}'::jsonb) || $1::jsonb \
+             WHERE build_id = $2 AND step_name = $3"
         )
+        .bind(&step_meta_val)
         .bind(build_id)
         .bind(step_name)
         .execute(&self.db)
@@ -479,8 +800,55 @@ impl PipelineRunner {
             build_id,
             step_name: step_name.to_string(),
             step_order,
-            prompt,
+            prompt: prompt.clone(),
         });
+
+        // 审批挂起通知（优先步骤 notify_url，兜底流水线 notification_url）
+        let pipeline_row: Option<(String, String)> = sqlx::query_as(
+            "SELECT p.name, p.notification_url FROM pipelines p JOIN builds b ON b.pipeline_id = p.id WHERE b.id = $1"
+        )
+        .bind(build_id)
+        .fetch_optional(&self.db)
+        .await
+        .unwrap_or(None);
+
+        let (pipeline_name, fallback_url) = pipeline_row
+            .map(|(n, u)| (n, Some(u)))
+            .unwrap_or_else(|| ("pipeline".to_string(), None));
+
+        let resolved_notify_url = notify_url
+            .map(|u| substitute_env(&u, env))
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .or_else(|| fallback_url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty()));
+
+        if let Some(target_url) = resolved_notify_url {
+            let build_number = env.get("BUILD_NUMBER").map(String::as_str).unwrap_or("?");
+            let title = format!("[SunMao] 等待人工审批: {} #{}", pipeline_name, build_number);
+            let mut lines = vec![
+                format!("**流水线**: {}", pipeline_name),
+                format!("**构建号**: #{}", build_number),
+                format!("**审批步骤**: {}", step_name),
+            ];
+            if let Some(ref p) = prompt {
+                if !p.trim().is_empty() {
+                    lines.push(format!("**审批说明**: {}", p.trim()));
+                }
+            }
+            if let Some(dl) = deadline {
+                lines.push(format!("**审批截止**: {}", dl.format("%Y-%m-%d %H:%M:%S UTC")));
+            }
+            let message = lines.join("\n");
+            steps::notification::send_card_best_effort(
+                &target_url,
+                notify_channel,
+                &title,
+                &message,
+                None,
+            )
+            .await;
+        }
+
         Ok(())
     }
 
@@ -488,6 +856,8 @@ impl PipelineRunner {
     async fn execute_single_step(
         &self,
         build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         step: &StepDef,
         step_order: i16,
         env: &HashMap<String, String>,
@@ -506,17 +876,42 @@ impl PipelineRunner {
             step_order,
         });
 
-        let mut log_capture = LogCapture::new(build_id, step_name.clone(), self.event_bus.clone());
+        let mut log_capture = LogCapture::with_masker(
+            build_id,
+            step_name.clone(),
+            self.event_bus.clone(),
+            masker.clone(),
+        );
         if let Some(loop_idx) = env.get("loop_index") {
             log_capture.append(&format!("── 迭代 #{} (loop_index={}) ──\n", loop_idx, loop_idx));
         }
-        let result = self.execute_step(build_id, step, env, &mut log_capture, branch, cancel_rx, pipeline_environment).await;
+        let (result, attempts) = self
+            .execute_step_with_retries(
+                build_id,
+                project_id,
+                masker,
+                step,
+                env,
+                &mut log_capture,
+                branch,
+                cancel_rx,
+                pipeline_environment,
+            )
+            .await;
         log_capture.flush();
         self.persist_step_log(build_id, &step_name, log_capture.full_log()).await;
 
         match result {
             Ok(commit_info) => {
-                info!(build_id = %build_id, step = %step_name, "Step completed successfully");
+                info!(build_id = %build_id, step = %step_name, attempts, "Step completed successfully");
+                if attempts > 1 {
+                    let metadata = serde_json::json!({ "attempts": attempts });
+                    let _ = sqlx::query(
+                        "UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3"
+                    )
+                    .bind(&metadata).bind(build_id).bind(&step_name)
+                    .execute(&self.db).await;
+                }
                 self.update_step_status(build_id, &step_name, "success").await?;
                 self.event_bus.publish(PipelineEvent::StepFinished {
                     build_id,
@@ -526,8 +921,8 @@ impl PipelineRunner {
                 Ok(commit_info)
             }
             Err(e) => {
-                error!(build_id = %build_id, step = %step_name, error = %e, "Step failed");
-                let metadata = serde_json::json!({ "error": e.to_string() });
+                error!(build_id = %build_id, step = %step_name, attempts, error = %e, "Step failed");
+                let metadata = serde_json::json!({ "error": e.to_string(), "attempts": attempts });
                 let _ = sqlx::query(
                     "UPDATE build_steps SET metadata = $1 WHERE build_id = $2 AND step_name = $3"
                 )
@@ -544,10 +939,111 @@ impl PipelineRunner {
         }
     }
 
+    /// 取消感知的重试等待，正常完成返回 true，被取消或超时返回 false
+    async fn sleep_or_cancel(secs: u64, cancel_rx: Option<&watch::Receiver<bool>>) -> bool {
+        let sleep = tokio::time::sleep(std::time::Duration::from_secs(secs));
+        let Some(rx_ref) = cancel_rx else {
+            sleep.await;
+            return true;
+        };
+        if *rx_ref.borrow() {
+            return false;
+        }
+        let mut rx = rx_ref.clone();
+        tokio::select! {
+            _ = sleep => true,
+            _ = async {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => false,
+        }
+    }
+
+    /// 带重试循环执行底层步骤，返回 `(Result, attempts_count)`
+    async fn execute_step_with_retries(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        step: &StepDef,
+        env: &HashMap<String, String>,
+        log: &mut LogCapture,
+        branch: &str,
+        cancel_rx: Option<&watch::Receiver<bool>>,
+        pipeline_environment: Option<&str>,
+    ) -> (anyhow::Result<Option<steps::kaniko_build::CommitInfo>>, u32) {
+        let max_retries = step.retries().min(5) as u32;
+        let total_attempts = max_retries + 1;
+        let delay_secs = step.retry_delay_secs();
+        let mut attempts: u32 = 0;
+
+        for attempt in 0..=max_retries {
+            if cancel_rx.is_some_and(|rx| *rx.borrow()) {
+                return (
+                    Err(anyhow::anyhow!("step cancelled before attempt {}", attempt + 1)),
+                    attempts,
+                );
+            }
+            attempts = attempt + 1;
+            if attempt > 0 {
+                log.append(&format!(
+                    "\n── 重试 #{}/{} (step={}) ──\n",
+                    attempts,
+                    total_attempts,
+                    step.name()
+                ));
+            }
+            match self
+                .execute_step(
+                    build_id,
+                    project_id,
+                    masker,
+                    step,
+                    env,
+                    log,
+                    branch,
+                    cancel_rx,
+                    pipeline_environment,
+                )
+                .await
+            {
+                Ok(info) => return (Ok(info), attempts),
+                Err(e) => {
+                    if attempt < max_retries && !cancel_rx.is_some_and(|rx| *rx.borrow()) {
+                        log.append(&format!(
+                            "[retry] Attempt {}/{} failed: {}. Waiting {}s before retry...\n",
+                            attempts, total_attempts, e, delay_secs
+                        ));
+                        if !Self::sleep_or_cancel(delay_secs, cancel_rx).await {
+                            return (
+                                Err(anyhow::anyhow!(
+                                    "retry aborted due to cancellation/timeout (last error: {})",
+                                    e
+                                )),
+                                attempts,
+                            );
+                        }
+                    } else {
+                        return (Err(e), attempts);
+                    }
+                }
+            }
+        }
+        unreachable!("loop guarantees return on attempt == max_retries")
+    }
+
     /// 执行单个步骤（底层）
     async fn execute_step(
         &self,
         build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         step: &StepDef,
         env: &HashMap<String, String>,
         log: &mut LogCapture,
@@ -566,9 +1062,9 @@ impl PipelineRunner {
                 // 加载并解密私有仓库凭证（如声明）
                 let cred = match credential {
                     Some(c) if !c.trim().is_empty() => {
-                        Some(self.load_git_credential(&substitute_env(c, env)).await?)
+                        Some(self.load_git_credential(build_id, project_id, masker, &substitute_env(c, env)).await?)
                     }
-                    _ => self.load_project_git_credential(build_id).await?,
+                    _ => self.load_project_git_credential(build_id, project_id, masker).await?,
                 };
                 if url.trim().is_empty() {
                     if let Some(repo_url) = self.load_project_repo_url(build_id).await? {
@@ -604,7 +1100,7 @@ impl PipelineRunner {
                         | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
                 ) {
                     log.append(&format!("[docker] build {destination}\n"));
-                    let auth_ctx = self.load_docker_auth_context(&choice).await?;
+                    let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
                     let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
@@ -626,7 +1122,7 @@ impl PipelineRunner {
                     let built = crate::clients::docker::run_planned(&build, auth_ctx.as_ref(), log).await?;
                     finish_shell_output(built, "docker build", log)?;
                     if let Some(registry) = crate::clients::docker::registry_of_image(&destination) {
-                        if let Some((username, password)) = self.load_registry_login(&credential).await? {
+                        if let Some((username, password)) = self.load_registry_login(build_id, project_id, masker, &credential).await? {
                             let login = crate::clients::docker::plan_docker_login(&choice, registry, &username)
                                 .map_err(|err| anyhow::anyhow!(err))?;
                             let logged = crate::clients::docker::run_with_secret_stdin(&login, auth_ctx.as_ref(), &password, log).await?;
@@ -657,7 +1153,7 @@ impl PipelineRunner {
                         "[kaniko] execution environment: external kubernetes {}\n",
                         env_name.as_deref().unwrap_or(cid)
                     ));
-                    ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                    ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
                     &ext_kube
                 } else {
                     self.kube.as_ref().ok_or_else(|| {
@@ -666,7 +1162,7 @@ impl PipelineRunner {
                 };
 
                 // Look up credential and create K8s secret
-                let swr_secret = match self.lookup_and_create_swr_secret(kube, &credential).await {
+                let swr_secret = match self.lookup_and_create_swr_secret(build_id, project_id, masker, kube, &credential).await {
                     Ok(secret_name) => Some(secret_name),
                     Err(e) => {
                         let fallback = self.executor_config.image_pull_secret.trim();
@@ -755,7 +1251,7 @@ impl PipelineRunner {
                     let built = crate::clients::docker::run_planned(&build, None, log).await?;
                     finish_shell_output(built, "docker build", log)?;
                     if let Some(registry) = crate::clients::docker::registry_of_image(&destination) {
-                        if let Some((username, password)) = self.load_registry_login(&credential).await? {
+                        if let Some((username, password)) = self.load_registry_login(build_id, project_id, masker, &credential).await? {
                             let login = crate::clients::docker::plan_docker_login(&fallback, registry, &username)
                                 .map_err(|err| anyhow::anyhow!(err))?;
                             let logged = crate::clients::docker::run_with_secret_stdin(&login, None, &password, log).await?;
@@ -806,7 +1302,7 @@ impl PipelineRunner {
                 if !skipped.is_empty() {
                     self.mark_steps_skipped(build_id, skipped).await;
                 }
-                self.run_control_steps(build_id, chosen, env, branch, cancel_rx, pipeline_environment).await?;
+                self.run_control_steps(build_id, project_id, masker, chosen, env, branch, cancel_rx, pipeline_environment).await?;
                 Ok(None)
             }
             StepDef::While { name, condition, steps, .. } => {
@@ -825,18 +1321,54 @@ impl PipelineRunner {
                         return Err(anyhow::anyhow!("while '{name}' exceeded {MAX_WHILE} iterations"));
                     }
                     log.append(&format!("[while] {name} iteration {index}\n"));
-                    self.run_control_steps(build_id, steps, &loop_env, branch, cancel_rx, pipeline_environment).await?;
+                    self.run_control_steps(build_id, project_id, masker, steps, &loop_env, branch, cancel_rx, pipeline_environment).await?;
                     index += 1;
                 }
                 Ok(None)
             }
-            StepDef::ContainerDeploy { name, image, container_name, .. } => {
+            StepDef::ContainerDeploy {
+                name,
+                image,
+                container_name,
+                ports,
+                env: container_env,
+                volumes,
+                network,
+                restart_policy,
+                pull_policy,
+                registry_credential,
+                extra_args,
+                health_check_secs,
+                ..
+            } => {
                 let image = substitute_env(image, env);
                 let container_name = container_name
                     .clone()
                     .map(|value| substitute_env(&value, env))
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or_else(|| format!("sunmao-{name}"));
+                let sub_ports: Vec<String> = ports.iter().map(|p| substitute_env(p, env)).collect();
+                let mut sub_env = HashMap::new();
+                for (k, v) in container_env {
+                    sub_env.insert(substitute_env(k, env), substitute_env(v, env));
+                }
+                let sub_volumes: Vec<String> = volumes.iter().map(|v| substitute_env(v, env)).collect();
+                let sub_network = network
+                    .as_deref()
+                    .map(|n| substitute_env(n, env))
+                    .filter(|n| !n.trim().is_empty());
+                let effective_restart = restart_policy
+                    .as_deref()
+                    .map(|r| substitute_env(r, env))
+                    .filter(|r| !r.trim().is_empty())
+                    .unwrap_or_else(|| "unless-stopped".to_string());
+                let effective_pull = pull_policy
+                    .as_deref()
+                    .map(|p| substitute_env(p, env))
+                    .filter(|p| !p.trim().is_empty())
+                    .unwrap_or_else(|| "always".to_string());
+                let sub_extra_args: Vec<String> = extra_args.iter().map(|a| substitute_env(a, env)).collect();
+
                 let registered = self.load_execution_environments().await?;
                 let requested = pipeline_environment.map(str::trim).filter(|value| !value.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
@@ -845,12 +1377,112 @@ impl PipelineRunner {
                 };
                 let choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
-                let plan = crate::clients::docker::plan_container_run(&choice, &image, &container_name)
+                let spec = crate::clients::docker::ContainerDeploySpec {
+                    image: image.clone(),
+                    container_name: container_name.clone(),
+                    ports: sub_ports,
+                    env: sub_env,
+                    volumes: sub_volumes,
+                    network: sub_network,
+                    restart_policy: effective_restart,
+                    pull_policy: effective_pull.clone(),
+                    extra_args: sub_extra_args,
+                };
+                let plans = crate::clients::docker::plan_container_deploy(&choice, &spec)
                     .map_err(|err| anyhow::anyhow!(err))?;
-                let auth_ctx = self.load_docker_auth_context(&choice).await?;
+                let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
+
+                if let Some(cred_raw) = registry_credential
+                    .as_deref()
+                    .map(|c| substitute_env(c, env))
+                    .filter(|c| !c.trim().is_empty())
+                {
+                    if let Some((host, username, password)) = self
+                        .load_registry_login_with_host(build_id, project_id, masker, &cred_raw)
+                        .await?
+                    {
+                        let login_registry = host
+                            .as_deref()
+                            .or_else(|| crate::clients::docker::registry_of_image(&image))
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "Cannot determine registry host for container_deploy login (image='{image}')"
+                                )
+                            })?;
+                        let login = crate::clients::docker::plan_docker_login(&choice, login_registry, &username)
+                            .map_err(|err| anyhow::anyhow!(err))?;
+                        let logged = crate::clients::docker::run_with_secret_stdin(
+                            &login,
+                            auth_ctx.as_ref(),
+                            &password,
+                            log,
+                        )
+                        .await?;
+                        finish_shell_output(logged, "docker login", log)?;
+                    }
+                }
+
+                let should_pull = match effective_pull.as_str() {
+                    "always" => true,
+                    "if_not_present" => {
+                        let inspect_img = crate::clients::docker::run_planned(&plans.image_inspect, auth_ctx.as_ref(), log).await?;
+                        !inspect_img.status.success()
+                    }
+                    "never" => false,
+                    _ => true,
+                };
+                if should_pull {
+                    log.append(&format!("[container_deploy] pulling {image}\n"));
+                    let pulled = crate::clients::docker::run_planned(&plans.pull, auth_ctx.as_ref(), log).await?;
+                    finish_shell_output(pulled, "docker pull", log)?;
+                }
+
+                log.append(&format!("[container_deploy] removing previous container {container_name} if present\n"));
+                let rm_out = crate::clients::docker::run_planned(&plans.remove_old, auth_ctx.as_ref(), log).await?;
+                if !rm_out.status.success() {
+                    let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                    if !stderr.contains("No such container") {
+                        log.append(&format!("[container_deploy] note on rm -f: {stderr}\n"));
+                    }
+                }
+
                 log.append(&format!("[container_deploy] starting {container_name} from {image}\n"));
-                let output = crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?;
-                return finish_shell_output(output, "container", log);
+                let run_out = crate::clients::docker::run_planned(&plans.run, auth_ctx.as_ref(), log).await?;
+                finish_shell_output(run_out, "container run", log)?;
+
+                let wait_secs = health_check_secs.unwrap_or(3).min(120);
+                if wait_secs > 0 {
+                    if let Some(rx) = cancel_rx {
+                        let mut rx_clone = rx.clone();
+                        tokio::select! {
+                            _ = tokio::time::sleep(std::time::Duration::from_secs(wait_secs)) => {}
+                            _ = rx_clone.changed() => {
+                                if *rx_clone.borrow() {
+                                    return Err(anyhow::anyhow!("Build cancelled during container health wait"));
+                                }
+                            }
+                        }
+                    } else {
+                        tokio::time::sleep(std::time::Duration::from_secs(wait_secs)).await;
+                    }
+                }
+
+                let insp = crate::clients::docker::run_planned(&plans.inspect, auth_ctx.as_ref(), log).await?;
+                let insp_stdout = String::from_utf8_lossy(&insp.stdout).trim().to_string();
+                if !insp.status.success() || !insp_stdout.starts_with("true") {
+                    if let Ok(logs_out) = crate::clients::docker::run_planned(&plans.logs, auth_ctx.as_ref(), log).await {
+                        log.append("--- Container Logs (tail 50) ---\n");
+                        log.append(&String::from_utf8_lossy(&logs_out.stdout));
+                        log.append(&String::from_utf8_lossy(&logs_out.stderr));
+                        log.append("\n--- End Container Logs ---\n");
+                    }
+                    return Err(anyhow::anyhow!(
+                        "container '{container_name}' is not running after deploy (inspect='{insp_stdout}')"
+                    ));
+                }
+
+                log.append(&format!("[container_deploy] container '{container_name}' is running ({insp_stdout})\n"));
+                Ok(None)
             }
             StepDef::Deploy { name: _, namespace, deployment, image_overrides, .. } => {
                 let kube = self.kube.as_ref().ok_or_else(|| {
@@ -900,7 +1532,7 @@ impl PipelineRunner {
                         .filter(|s| !s.trim().is_empty())
                     {
                         Some(cred_name) => {
-                            let kc_yaml = self.load_kubeconfig_credential(&cred_name).await?;
+                            let kc_yaml = self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?;
                             log.append(&format!(
                                 "[health_check] Using kubeconfig credential '{}'\n",
                                 cred_name
@@ -926,10 +1558,26 @@ impl PipelineRunner {
                 .await?;
                 Ok(None)
             }
-            StepDef::Notification { name: _, url, payload, .. } => {
+            StepDef::Notification { name: _, url, channel, title, message, secret, payload, .. } => {
                 let url = substitute_env(url, env);
+                let title = title.as_deref().map(|t| substitute_env(t, env));
+                let message = message.as_deref().map(|m| substitute_env(m, env));
+                let secret = secret.as_deref().map(|s| substitute_env(s, env));
+                if let Some(ref sec) = secret {
+                    if !sec.is_empty() {
+                        masker.register(sec);
+                    }
+                }
                 let payload = payload.as_ref().map(|p| substitute_env(p, env));
-                steps::notification::execute(&url, payload.as_deref(), log).await?;
+                let params = steps::notification::NotificationParams {
+                    url: &url,
+                    channel: *channel,
+                    title: title.as_deref(),
+                    message: message.as_deref(),
+                    secret: secret.as_deref(),
+                    raw_payload: payload.as_deref(),
+                };
+                steps::notification::execute(&params, log).await?;
                 Ok(None)
             }
             StepDef::HttpRequest { name: _, url, method, headers, body, expect_status, .. } => {
@@ -960,7 +1608,7 @@ impl PipelineRunner {
                     .map(|s| substitute_env(s, env))
                     .filter(|s| !s.trim().is_empty())
                 {
-                    Some(cred_name) => Some(self.load_kubeconfig_credential(&cred_name).await?),
+                    Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
                     None => None,
                 };
                 let workspace_host_path = if *workspace {
@@ -1008,7 +1656,7 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
                         log.append(&format!("[shell] execution environment: remote docker {name}\n"));
-                        let auth_ctx = self.load_docker_auth_context(&choice).await?;
+                        let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
                         let plan = crate::clients::docker::plan_shell_run(
                             &choice,
                             &image,
@@ -1047,7 +1695,7 @@ impl PipelineRunner {
                 }
                 let ext_kube;
                 let kube = if let Some(ref cid) = ext_cred_id {
-                    ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                    ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
                     &ext_kube
                 } else {
                     self.kube.as_ref().ok_or_else(|| {
@@ -1092,7 +1740,7 @@ impl PipelineRunner {
             }
             StepDef::SshDeploy { name: _, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, .. } => {
                 let credential = substitute_env(credential, env);
-                let private_key = self.load_ssh_private_key(&credential).await?;
+                let private_key = self.load_ssh_private_key(build_id, project_id, masker, &credential).await?;
                 let user = substitute_env(user, env);
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                 let params = steps::ssh_deploy::SshDeployParams {
@@ -1217,7 +1865,8 @@ impl PipelineRunner {
                 for (k, v) in set_secrets {
                     let key = substitute_env(k, env);
                     let raw_val = substitute_env(v, env);
-                    let resolved_val = self.resolve_secret_value(&raw_val).await?;
+                    let resolved_val = self.resolve_secret_value(build_id, project_id, masker, &raw_val).await?;
+                    masker.register(&resolved_val);
                     sub_set_secrets.insert(key, resolved_val);
                 }
 
@@ -1226,7 +1875,7 @@ impl PipelineRunner {
                     .map(|s| substitute_env(s, env))
                     .filter(|s| !s.trim().is_empty())
                 {
-                    Some(cred_name) => Some(self.load_kubeconfig_credential(&cred_name).await?),
+                    Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
                     None => None,
                 };
 
@@ -1235,7 +1884,7 @@ impl PipelineRunner {
                     .map(|s| substitute_env(s, env))
                     .filter(|s| !s.trim().is_empty())
                 {
-                    Some(cred_name) => self.load_registry_login_with_host(&cred_name).await?,
+                    Some(cred_name) => self.load_registry_login_with_host(build_id, project_id, masker, &cred_name).await?,
                     None => None,
                 };
 
@@ -1334,7 +1983,7 @@ impl PipelineRunner {
                                 "[helm_deploy] execution environment: external kubernetes {}\n",
                                 name.as_deref().unwrap_or(cid)
                             ));
-                            ext_kube = self.load_kube_client_by_credential_id(cid).await?;
+                            ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
                             &ext_kube
                         } else {
                             log.append("[helm_deploy] execution environment: temporary kubernetes pod\n");
@@ -1346,7 +1995,7 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker
                     | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => {
-                        let auth_ctx = self.load_docker_auth_context(&choice).await?;
+                        let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
                         log.append("[helm_deploy] execution environment: temporary docker container\n");
                         steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
                     }
@@ -1481,6 +2130,7 @@ impl PipelineRunner {
         };
 
         let build_number = env.get("BUILD_NUMBER").cloned().unwrap_or_default();
+        let branch = env.get("BRANCH").cloned().unwrap_or_default();
         let commit_sha = env.get("COMMIT_SHA").cloned().unwrap_or_default();
 
         let payload = serde_json::json!({
@@ -1491,39 +2141,175 @@ impl PipelineRunner {
             "status": status.as_str(),
             "commit_sha": commit_sha,
         });
+        let raw_payload = payload.to_string();
 
-        let client = reqwest::Client::new();
-        match client.post(&notification_url).json(&payload).send().await {
-            Ok(resp) => {
-                tracing::info!(build_id = %build_id, url = %notification_url, status_code = %resp.status(), "Build notification sent");
+        let status_label = match status {
+            BuildStatus::Success => "成功",
+            BuildStatus::Failed => "失败",
+            BuildStatus::Cancelled => "已取消",
+            other => other.as_str(),
+        };
+        let title = format!("[SunMao] 构建{}: {} #{}", status_label, pipeline_name, build_number);
+        let short_sha: String = commit_sha.chars().take(8).collect();
+        let message = format!(
+            "**流水线**: {}\n**构建号**: #{}\n**分支**: {}\n**状态**: {}\n**Commit**: {}",
+            pipeline_name,
+            build_number,
+            if branch.is_empty() { "-" } else { &branch },
+            status.as_str(),
+            if short_sha.is_empty() { "-" } else { &short_sha }
+        );
+
+        steps::notification::send_card_best_effort(
+            &notification_url,
+            NotificationChannel::Auto,
+            &title,
+            &message,
+            Some(&raw_payload),
+        )
+        .await;
+    }
+
+    async fn resolve_build_project_id(&self, build_id: Uuid) -> anyhow::Result<Uuid> {
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT p.project_id FROM builds b \
+             JOIN pipelines p ON p.id = b.pipeline_id \
+             WHERE b.id = $1",
+        )
+        .bind(build_id)
+        .fetch_optional(&self.db)
+        .await
+        .map_err(|e| anyhow::anyhow!("failed to resolve build project_id: {e}"))?;
+        row.map(|(pid,)| pid)
+            .ok_or_else(|| anyhow::anyhow!("build '{build_id}' not found"))
+    }
+
+    async fn record_credential_audit(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        cred_id: Uuid,
+        cred_name: &str,
+        scope: &str,
+    ) {
+        let detail = serde_json::json!({
+            "build_id": build_id,
+            "project_id": project_id,
+            "credential_name": cred_name,
+            "scope": scope,
+        });
+        let _ = sqlx::query(
+            "INSERT INTO audit_logs (action, resource, resource_id, username, detail) \
+             VALUES ('use_credential', 'credential', $1, 'runner', $2)",
+        )
+        .bind(cred_id.to_string())
+        .bind(detail)
+        .execute(&self.db)
+        .await;
+    }
+
+    /// 统一凭证解析入口：强制执行项目级/全局作用域隔离、AES-GCM 解密、日志掩码注册与使用审计。
+    async fn resolve_credential_by_name(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        cred_name: &str,
+        masker: &SecretMasker,
+    ) -> anyhow::Result<(Uuid, String, serde_json::Value)> {
+        let name = cred_name.trim();
+        let row: Option<(Uuid, String, serde_json::Value, String)> = if let Some(pid) = project_id {
+            sqlx::query_as(
+                "SELECT id, cred_type, data, scope FROM credentials \
+                 WHERE name = $1 AND ((scope = 'project' AND project_id = $2) OR scope = 'global') \
+                 ORDER BY (scope = 'project') DESC LIMIT 1",
+            )
+            .bind(name)
+            .bind(pid)
+            .fetch_optional(&self.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, cred_type, data, scope FROM credentials \
+                 WHERE name = $1 AND scope = 'global' LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(&self.db)
+            .await?
+        };
+
+        let Some((id, cred_type, mut data, scope)) = row else {
+            let exists_elsewhere: Option<(i64,)> =
+                sqlx::query_as("SELECT 1::bigint FROM credentials WHERE name = $1 LIMIT 1")
+                    .bind(name)
+                    .fetch_optional(&self.db)
+                    .await
+                    .unwrap_or(None);
+            if exists_elsewhere.is_some() {
+                return Err(anyhow::anyhow!(
+                    "Credential '{}' is scoped to another project and cannot be accessed here",
+                    name
+                ));
             }
-            Err(e) => {
-                tracing::warn!(build_id = %build_id, url = %notification_url, "Failed to send build notification: {}", e);
-            }
+            return Err(anyhow::anyhow!("Credential '{}' not found", name));
+        };
+
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", name, e))?;
         }
+        masker.register_json_secrets(&data);
+        self.record_credential_audit(build_id, project_id, id, name, &scope).await;
+        Ok((id, cred_type, data))
+    }
+
+    async fn resolve_credential_by_id(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        cred_id: Uuid,
+        masker: &SecretMasker,
+    ) -> anyhow::Result<(String, String, serde_json::Value)> {
+        let row: Option<(String, String, serde_json::Value, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT name, cred_type, data, scope, project_id FROM credentials WHERE id = $1",
+        )
+        .bind(cred_id)
+        .fetch_optional(&self.db)
+        .await?;
+
+        let Some((name, cred_type, mut data, scope, cred_project_id)) = row else {
+            return Err(anyhow::anyhow!("Credential '{}' not found", cred_id));
+        };
+
+        let allowed = scope == "global" || (project_id.is_some() && cred_project_id == project_id);
+        if !allowed {
+            return Err(anyhow::anyhow!(
+                "Credential '{}' ({}) is scoped to another project and cannot be accessed here",
+                name,
+                cred_id
+            ));
+        }
+
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", name, e))?;
+        }
+        masker.register_json_secrets(&data);
+        self.record_credential_audit(build_id, project_id, cred_id, &name, &scope).await;
+        Ok((name, cred_type, data))
     }
 
     /// 从 DB 查找凭证并在 K8s 中创建 docker-registry Secret
     async fn lookup_and_create_swr_secret(
         &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         kube: &KubeClient,
         cred_name: &str,
     ) -> anyhow::Result<String> {
-        let row: (serde_json::Value,) = sqlx::query_as(
-            "SELECT data FROM credentials WHERE name = $1"
-        )
-        .bind(cred_name)
-        .fetch_one(&self.db)
-        .await
-        .map_err(|e| anyhow::anyhow!("Credential '{}' not found: {}", cred_name, e))?;
-
-        let mut data = row.0;
-
-        // 解密敏感字段（如果配置了加密密钥）
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", cred_name, e))?;
-        }
+        let (_id, _cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await?;
 
         let registry = data["registry"].as_str().unwrap_or("swr.cn-east-2.myhuaweicloud.com");
         let username = data["username"].as_str().ok_or_else(|| anyhow::anyhow!("Missing username in credential"))?;
@@ -1542,24 +2328,24 @@ impl PipelineRunner {
         Ok(secret_name)
     }
 
-    async fn load_registry_login(&self, cred_name: &str) -> anyhow::Result<Option<(String, String)>> {
+    async fn load_registry_login(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        cred_name: &str,
+    ) -> anyhow::Result<Option<(String, String)>> {
         if cred_name.trim().is_empty() {
             return Ok(None);
         }
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT data FROM credentials WHERE name = $1",
-        )
-        .bind(cred_name)
-        .fetch_optional(&self.db)
-        .await
-        .map_err(|err| anyhow::anyhow!("registry credential '{cred_name}' lookup failed: {err}"))?;
-        let Some((mut data,)) = row else {
-            return Ok(None);
+        let (_id, _cred_type, data) = match self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await
+        {
+            Ok(res) => res,
+            Err(e) if e.to_string().contains("not found") => return Ok(None),
+            Err(e) => return Err(e),
         };
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|err| anyhow::anyhow!("failed to decrypt registry credential: {err}"))?;
-        }
         let username = data["username"].as_str().unwrap_or("").to_string();
         let password = data["password"]
             .as_str()
@@ -1575,6 +2361,8 @@ impl PipelineRunner {
     async fn run_control_steps(
         &self,
         build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         steps: &[StepDef],
         env: &HashMap<String, String>,
         branch: &str,
@@ -1600,6 +2388,8 @@ impl PipelineRunner {
             }
             let res = Box::pin(self.execute_single_step(
                 build_id,
+                project_id,
+                masker,
                 step,
                 idx as i16,
                 env,
@@ -1654,6 +2444,9 @@ impl PipelineRunner {
     /// 根据 RuntimeChoice 加载远程 Docker 的临时认证上下文（mTLS 或 SSH）
     async fn load_docker_auth_context(
         &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         choice: &crate::clients::docker::RuntimeChoice,
     ) -> anyhow::Result<Option<crate::clients::docker::DockerAuthContext>> {
         let crate::clients::docker::RuntimeChoice::RemoteDocker {
@@ -1672,17 +2465,9 @@ impl PipelineRunner {
             .ok_or_else(|| anyhow::anyhow!("remote docker auth requires credential_id"))?;
         let cid = Uuid::parse_str(cid_str)
             .map_err(|e| anyhow::anyhow!("invalid credential_id '{cid_str}': {e}"))?;
-        let row: (serde_json::Value,) =
-            sqlx::query_as("SELECT data FROM credentials WHERE id = $1")
-                .bind(cid)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| anyhow::anyhow!("Docker credential '{cid}' not found: {e}"))?;
-        let mut data = row.0;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt Docker credential '{cid}': {e}"))?;
-        }
+        let (_name, _cred_type, data) = self
+            .resolve_credential_by_id(build_id, project_id, cid, masker)
+            .await?;
         let material = match auth_mode {
             crate::clients::docker::DockerAuthMode::Tls => {
                 let ca_cert = data["ca_cert"].as_str().unwrap_or_default().to_string();
@@ -1725,21 +2510,18 @@ impl PipelineRunner {
     }
 
     /// 按 credential_id 加载 kubeconfig 并创建外部 KubeClient
-    async fn load_kube_client_by_credential_id(&self, cid_str: &str) -> anyhow::Result<KubeClient> {
+    async fn load_kube_client_by_credential_id(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        cid_str: &str,
+    ) -> anyhow::Result<KubeClient> {
         let cid = Uuid::parse_str(cid_str)
             .map_err(|e| anyhow::anyhow!("invalid kubeconfig credential_id '{cid_str}': {e}"))?;
-        let row: (serde_json::Value,) =
-            sqlx::query_as("SELECT data FROM credentials WHERE id = $1")
-                .bind(cid)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| anyhow::anyhow!("Kubeconfig credential '{cid}' not found: {e}"))?;
-        let mut data = row.0;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key).map_err(|e| {
-                anyhow::anyhow!("Failed to decrypt kubeconfig credential '{cid}': {e}")
-            })?;
-        }
+        let (_name, _cred_type, data) = self
+            .resolve_credential_by_id(build_id, project_id, cid, masker)
+            .await?;
         let content = data["content"]
             .as_str()
             .or_else(|| data["kubeconfig"].as_str())
@@ -1748,20 +2530,16 @@ impl PipelineRunner {
     }
 
     /// 从 DB 查找 ssh_key 凭证并解密取出私钥
-    async fn load_ssh_private_key(&self, cred_name: &str) -> anyhow::Result<String> {
-        let row: (serde_json::Value,) = sqlx::query_as(
-            "SELECT data FROM credentials WHERE name = $1"
-        )
-        .bind(cred_name)
-        .fetch_one(&self.db)
-        .await
-        .map_err(|e| anyhow::anyhow!("SSH credential '{}' not found: {}", cred_name, e))?;
-
-        let mut data = row.0;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt SSH credential '{}': {}", cred_name, e))?;
-        }
+    async fn load_ssh_private_key(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        cred_name: &str,
+    ) -> anyhow::Result<String> {
+        let (_id, _cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await?;
 
         let private_key = data["private_key"].as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing private_key in SSH credential '{}'", cred_name))?;
@@ -1785,26 +2563,26 @@ impl PipelineRunner {
     async fn load_project_git_credential(
         &self,
         build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
     ) -> anyhow::Result<Option<steps::git_clone::GitCredential>> {
-        let row: Option<(String, serde_json::Value)> = sqlx::query_as(
-            "SELECT c.cred_type, c.data FROM builds b \
+        let row: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT p.credential_id FROM builds b \
              JOIN pipelines pl ON pl.id = b.pipeline_id \
              JOIN projects p ON p.id = pl.project_id \
-             JOIN credentials c ON c.id = p.credential_id \
-             WHERE b.id = $1",
+             WHERE b.id = $1 AND p.credential_id IS NOT NULL",
         )
         .bind(build_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load project git credential: {err}"))?;
 
-        let Some((cred_type, mut data)) = row else {
+        let Some((cred_id,)) = row else {
             return Ok(None);
         };
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|err| anyhow::anyhow!("failed to decrypt project git credential: {err}"))?;
-        }
+        let (_name, cred_type, data) = self
+            .resolve_credential_by_id(build_id, project_id, cred_id, masker)
+            .await?;
         let username = git_username(&cred_type, data["username"].as_str());
         let token = data["token"]
             .as_str()
@@ -1827,21 +2605,14 @@ impl PipelineRunner {
     /// SSH 用 `private_key`。加密字段在此解密。
     async fn load_git_credential(
         &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         cred_name: &str,
     ) -> anyhow::Result<steps::git_clone::GitCredential> {
-        let row: (String, serde_json::Value) = sqlx::query_as(
-            "SELECT cred_type, data FROM credentials WHERE name = $1"
-        )
-        .bind(cred_name)
-        .fetch_one(&self.db)
-        .await
-        .map_err(|e| anyhow::anyhow!("Git credential '{}' not found: {}", cred_name, e))?;
-
-        let (cred_type, mut data) = row;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt git credential '{}': {}", cred_name, e))?;
-        }
+        let (_id, cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await?;
 
         let username = git_username(&cred_type, data["username"].as_str());
         let token = data["token"]
@@ -1882,19 +2653,16 @@ impl PipelineRunner {
     }
 
     /// 从 DB 加载并解密 kubeconfig 凭证
-    async fn load_kubeconfig_credential(&self, cred_name: &str) -> anyhow::Result<String> {
-        let row: (serde_json::Value,) =
-            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
-                .bind(cred_name)
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| anyhow::anyhow!("Kubeconfig credential '{}' not found: {}", cred_name, e))?;
-        let mut data = row.0;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key).map_err(|e| {
-                anyhow::anyhow!("Failed to decrypt kubeconfig credential '{}': {}", cred_name, e)
-            })?;
-        }
+    async fn load_kubeconfig_credential(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        cred_name: &str,
+    ) -> anyhow::Result<String> {
+        let (_id, _cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await?;
         let content = data["content"]
             .as_str()
             .or_else(|| data["kubeconfig"].as_str())
@@ -1909,24 +2677,17 @@ impl PipelineRunner {
     /// 加载 OCI / HTTP Helm 仓库认证（含可选 registry host）
     async fn load_registry_login_with_host(
         &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
         cred_name: &str,
     ) -> anyhow::Result<Option<(Option<String>, String, String)>> {
         if cred_name.trim().is_empty() {
             return Ok(None);
         }
-        let row: Option<(serde_json::Value,)> =
-            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
-                .bind(cred_name)
-                .fetch_optional(&self.db)
-                .await
-                .map_err(|err| anyhow::anyhow!("registry credential '{cred_name}' lookup failed: {err}"))?;
-        let Some((mut data,)) = row else {
-            return Err(anyhow::anyhow!("Registry credential '{}' not found", cred_name));
-        };
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|err| anyhow::anyhow!("failed to decrypt registry credential: {err}"))?;
-        }
+        let (_id, _cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+            .await?;
         let host = data["registry"]
             .as_str()
             .map(str::trim)
@@ -1948,7 +2709,13 @@ impl PipelineRunner {
     }
 
     /// 解析 `set_secrets` 中的值：支持 `cred:<凭证名>.<字段名>` 引用 DB 加密凭证，否则原样返回
-    async fn resolve_secret_value(&self, raw: &str) -> anyhow::Result<String> {
+    async fn resolve_secret_value(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        raw: &str,
+    ) -> anyhow::Result<String> {
         let Some(rest) = raw.trim().strip_prefix("cred:") else {
             return Ok(raw.to_string());
         };
@@ -1958,17 +2725,9 @@ impl PipelineRunner {
                 raw
             )
         })?;
-        let row: (serde_json::Value,) =
-            sqlx::query_as("SELECT data FROM credentials WHERE name = $1")
-                .bind(cred_name.trim())
-                .fetch_one(&self.db)
-                .await
-                .map_err(|e| anyhow::anyhow!("Credential '{}' not found: {}", cred_name, e))?;
-        let mut data = row.0;
-        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
-                .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", cred_name, e))?;
-        }
+        let (_id, _cred_type, data) = self
+            .resolve_credential_by_name(build_id, project_id, cred_name.trim(), masker)
+            .await?;
         let val = data
             .get(field.trim())
             .and_then(|v| v.as_str())
@@ -2101,10 +2860,13 @@ mod host_shell_tests {
             continue_on_error: false,
             workspace: false,
             parallel_group: None,
+            retries: 0,
+            retry_delay_secs: None,
         };
-        let mut log = crate::log_capture::LogCapture::new(build_id, "start".into(), runner.event_bus.clone());
+        let masker = crate::log_capture::SecretMasker::new();
+        let mut log = crate::log_capture::LogCapture::with_masker(build_id, "start".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, &print, &env, &mut log, "main", None, None)
+            .execute_step(build_id, None, &masker, &print, &env, &mut log, "main", None, None)
             .await
             .expect("print");
         assert!(log.full_log().contains("go sample registry.example/go:1"));
@@ -2116,17 +2878,17 @@ mod host_shell_tests {
             else_steps: vec![],
             common: Default::default(),
         };
-        let mut if_log = crate::log_capture::LogCapture::new(build_id, "build-gate".into(), runner.event_bus.clone());
+        let mut if_log = crate::log_capture::LogCapture::with_masker(build_id, "build-gate".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, &gate, &env, &mut if_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &gate, &env, &mut if_log, "main", None, None)
             .await
             .expect("if then");
         assert!(if_log.full_log().contains("-> then"), "{}", if_log.full_log());
 
         env.insert("SKIP".into(), "true".into());
-        let mut else_log = crate::log_capture::LogCapture::new(build_id, "build-gate".into(), runner.event_bus.clone());
+        let mut else_log = crate::log_capture::LogCapture::with_masker(build_id, "build-gate".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, &gate, &env, &mut else_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &gate, &env, &mut else_log, "main", None, None)
             .await
             .expect("if else");
         assert!(else_log.full_log().contains("-> else"), "{}", else_log.full_log());
@@ -2137,14 +2899,66 @@ mod host_shell_tests {
             steps: vec![],
             common: Default::default(),
         };
-        let mut while_log = crate::log_capture::LogCapture::new(build_id, "wait-index".into(), runner.event_bus.clone());
+        let mut while_log = crate::log_capture::LogCapture::with_masker(build_id, "wait-index".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, &cycle, &env, &mut while_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &cycle, &env, &mut while_log, "main", None, None)
             .await
             .expect("while");
         let text = while_log.full_log();
         assert!(text.contains("iteration 0"), "{text}");
         assert!(text.contains("stopped at loop_index=1"), "{text}");
         assert!(!text.contains("iteration 1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn execute_step_with_retries_records_attempts_and_respects_cancel() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://127.0.0.1/sunmao")
+            .expect("lazy pool");
+        let runner = super::PipelineRunner::new(pool, crate::event::EventBus::new(8));
+        let build_id = uuid::Uuid::new_v4();
+        let env = std::collections::HashMap::new();
+        let masker = crate::log_capture::SecretMasker::new();
+
+        // retries = 2 -> total 3 attempts (1 + 2 retries), with 1s delay
+        // Contains " and " + unmatched "((" so minijinja fails evaluation deterministically.
+        let failing_if = sunmao_shared::pipeline::StepDef::If {
+            name: "flaky-gate".into(),
+            condition: "A and ((".into(),
+            then_steps: vec![],
+            else_steps: vec![],
+            common: sunmao_shared::pipeline::StepCommon {
+                retries: 2,
+                retry_delay_secs: Some(1),
+                ..Default::default()
+            },
+        };
+        let mut log = crate::log_capture::LogCapture::with_masker(
+            build_id,
+            "flaky-gate".into(),
+            runner.event_bus.clone(),
+            masker.clone(),
+        );
+        let (res, attempts) = runner
+            .execute_step_with_retries(build_id, None, &masker, &failing_if, &env, &mut log, "main", None, None)
+            .await;
+        assert!(res.is_err());
+        assert_eq!(attempts, 3);
+        let text = log.full_log();
+        assert!(text.contains("Attempt 1/3 failed"), "{text}");
+        assert!(text.contains("Attempt 2/3 failed"), "{text}");
+        assert!(text.contains("重试 #2/3"), "{text}");
+        assert!(text.contains("重试 #3/3"), "{text}");
+
+        // sleep_or_cancel aborts immediately when cancel signal fires
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let _ = tx.send(true);
+        });
+        let started = std::time::Instant::now();
+        let completed = super::PipelineRunner::sleep_or_cancel(60, Some(&rx)).await;
+        assert!(!completed);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

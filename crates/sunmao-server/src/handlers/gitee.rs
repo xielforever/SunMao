@@ -468,37 +468,159 @@ async fn load_credential_token(state: &AppState, id: Uuid) -> AppResult<(String,
     Ok((cred_type, token))
 }
 
-/// 回写 commit 构建状态到 Gitee
-///
-/// 在构建完成后调用，将 success/failure 状态回写到 commit。
-pub async fn update_commit_status(
-    state: &AppState,
-    repo_url: &str,
-    sha: &str,
-    success: bool,
-    build_url: &str,
-) {
-    let cfg = state.current_config();
-    let api_base = &cfg.gitee.api_base;
+/// Git Commit Status 状态枚举
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitStatusState {
+    Pending,
+    Success,
+    Failure,
+}
 
-    let (owner, repo) = match parse_gitee_repo(repo_url) {
-        Some(parsed) => parsed,
-        None => return,
+impl CommitStatusState {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Success => "success",
+            Self::Failure => "failure",
+        }
+    }
+}
+
+/// 统一回写构建状态到 Gitee / GitHub Commit Status（失败仅记日志，不阻塞构建主流程）
+pub async fn report_git_commit_status(
+    db: &sqlx::PgPool,
+    cfg: &sunmao_shared::AppConfig,
+    build_id: Uuid,
+    state: CommitStatusState,
+) {
+    let row: Option<(String, Option<Uuid>, Option<String>, serde_json::Value)> = sqlx::query_as(
+        "SELECT p.repo_url, p.credential_id, b.commit_sha, pl.definition \
+         FROM builds b \
+         JOIN pipelines pl ON pl.id = b.pipeline_id \
+         JOIN projects p ON p.id = pl.project_id \
+         WHERE b.id = $1",
+    )
+    .bind(build_id)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+
+    let Some((repo_url, cred_id_opt, commit_sha_opt, definition)) = row else {
+        return;
+    };
+    let Some(sha) = commit_sha_opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let should_report = sunmao_shared::pipeline::PipelineDef::from_json(&definition)
+        .ok()
+        .and_then(|d| d.triggers)
+        .map(|t| t.report_commit_status)
+        .unwrap_or(true);
+    if !should_report {
+        return;
+    }
+
+    let Some((host, owner, repo)) = parse_repo(&repo_url) else {
+        return;
+    };
+    let Some(cred_id) = cred_id_opt else {
+        tracing::debug!(build_id = %build_id, "Skipping commit status report: project has no credential");
+        return;
     };
 
-    let url = format!("{}/repos/{}/{}/statuses/{}", api_base, owner, repo, sha);
-    let client = reqwest::Client::new();
+    let cred_row: Option<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT cred_type, data FROM credentials WHERE id = $1",
+    )
+    .bind(cred_id)
+    .fetch_optional(db)
+    .await
+    .unwrap_or(None);
+    let Some((cred_type, mut data)) = cred_row else {
+        return;
+    };
+    if let Some(key) = cfg.auth.resolved_encryption_key().or_else(sunmao_shared::crypto::load_encryption_key) {
+        if let Err(e) = sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key) {
+            tracing::warn!(build_id = %build_id, error = %e, "Failed to decrypt credential for commit status");
+            return;
+        }
+    }
+    let Some(token) = data
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
 
-    let status = if success { "success" } else { "failure" };
-    let payload = serde_json::json!({
-        "state": status,
-        "target_url": build_url,
-        "description": format!("SunMao Build: {}", status),
-        "context": "sunmao-ci",
-    });
+    let effective_type = effective_git_cred_type(&cred_type, &token);
+    if host_of_cred_type(effective_type) != Some(host) {
+        tracing::debug!(build_id = %build_id, "Skipping commit status report: credential host mismatch");
+        return;
+    }
 
-    // 注意：实际使用需要 access_token
-    let _ = client.post(&url).json(&payload).send().await;
+    let client = git_http_with_timeout(10);
+    let target_url = if cfg.server.public_url.trim().is_empty() {
+        None
+    } else {
+        Some(format!("{}/builds/{}", cfg.server.public_url.trim_end_matches('/'), build_id))
+    };
+    let state_str = state.as_str();
+    let desc = format!("SunMao Build: {state_str}");
+
+    let res = match host {
+        GitHost::Gitee => {
+            let url = format!(
+                "{}/repos/{}/{}/statuses/{}",
+                cfg.gitee.api_base.trim_end_matches('/'),
+                owner,
+                repo,
+                sha
+            );
+            let mut body = serde_json::json!({
+                "access_token": token,
+                "state": state_str,
+                "description": desc,
+                "context": "sunmao-ci",
+            });
+            if let Some(ref tu) = target_url {
+                body["target_url"] = serde_json::Value::String(tu.clone());
+            }
+            client.post(&url).json(&body).send().await
+        }
+        GitHost::Github => {
+            let url = format!("https://api.github.com/repos/{owner}/{repo}/statuses/{sha}");
+            let mut body = serde_json::json!({
+                "state": state_str,
+                "description": desc,
+                "context": "sunmao-ci",
+            });
+            if let Some(ref tu) = target_url {
+                body["target_url"] = serde_json::Value::String(tu.clone());
+            }
+            client
+                .post(&url)
+                .header("User-Agent", "SunMao-CI")
+                .header("Accept", "application/vnd.github+json")
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+        }
+    };
+
+    match res {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::debug!(build_id = %build_id, sha = %sha, state = state_str, "Reported git commit status");
+        }
+        Ok(resp) => {
+            tracing::warn!(build_id = %build_id, status = %resp.status(), "Git host rejected commit status update");
+        }
+        Err(e) => {
+            tracing::warn!(build_id = %build_id, error = %e, "Failed to report git commit status");
+        }
+    }
 }
 
 /// 用令牌查出账号主页（例如 `https://github.com/xielforever`）。失败时返回 None，不阻断保存/列表。
@@ -524,20 +646,6 @@ pub async fn lookup_account_url(api_base: &str, cred_type: &str, token: &str) ->
                 GitHost::Gitee => format!("https://gitee.com/{login}"),
             })
         })
-}
-
-fn parse_gitee_repo(url: &str) -> Option<(String, String)> {
-    // 支持格式：https://gitee.com/owner/repo.git 或 https://gitee.com/owner/repo
-    let url = url.trim_end_matches(".git");
-    let path = url.strip_prefix("https://gitee.com/")
-        .or_else(|| url.strip_prefix("http://gitee.com/"))?;
-
-    let parts: Vec<&str> = path.splitn(3, '/').collect();
-    if parts.len() >= 2 {
-        Some((parts[0].to_string(), parts[1].to_string()))
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

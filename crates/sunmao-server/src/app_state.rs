@@ -7,6 +7,7 @@ use chrono::Utc;
 use serde::Serialize;
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, RwLock as StdRwLock};
 use sunmao_engine::event::EventBus;
 use sunmao_shared::AppConfig;
@@ -208,6 +209,8 @@ pub struct AppState {
     pub event_bus: EventBus,
     /// 构建取消令牌注册表
     pub cancel_tokens: Arc<RwLock<HashMap<Uuid, watch::Sender<bool>>>>,
+    /// Worker 当前并发执行中的构建计数（供 `/metrics` 观测）
+    pub worker_in_flight: Arc<AtomicUsize>,
 }
 
 impl AppState {
@@ -247,6 +250,7 @@ impl AppState {
             db_version,
             event_bus: EventBus::new(event_bus_capacity),
             cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
+            worker_in_flight: Arc::new(AtomicUsize::new(0)),
         })
     }
 

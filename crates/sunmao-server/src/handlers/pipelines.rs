@@ -113,6 +113,7 @@ pub async fn create(
         .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e)))?;
     pipeline_def.validate()
         .map_err(sunmao_shared::AppError::Validation)?;
+    validate_pipeline_credentials(&state.db, project_id, &pipeline_def).await?;
 
     let pipeline = sqlx::query_as::<_, Pipeline>(
         r#"INSERT INTO pipelines (project_id, name, definition)
@@ -154,7 +155,7 @@ pub async fn update(
     claims: Option<Extension<Claims>>,
     Json(req): Json<UpdatePipelineRequest>,
 ) -> AppResult<Json<PipelineResponse>> {
-    require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), id, "pipeline.manage").await?;
+    let project_id = require_pipeline(&state.db, auth.as_ref().map(|e| &e.0), id, "pipeline.manage").await?;
     // 解析新 YAML（如果提供）
     let definition: Option<serde_json::Value> = match &req.definition_yaml {
         Some(yaml) if !yaml.trim().is_empty() => {
@@ -165,6 +166,7 @@ pub async fn update(
                 .map_err(|e| sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e)))?;
             pipeline_def.validate()
                 .map_err(sunmao_shared::AppError::Validation)?;
+            validate_pipeline_credentials(&state.db, project_id, &pipeline_def).await?;
             Some(def)
         }
         _ => None,
@@ -217,11 +219,47 @@ pub async fn remove(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn validate_pipeline_credentials(
+    db: &sqlx::PgPool,
+    project_id: Uuid,
+    pipeline_def: &PipelineDef,
+) -> AppResult<()> {
+    let refs = pipeline_def.referenced_credential_names();
+    for cred_name in refs {
+        let accessible: Option<(Uuid,)> = sqlx::query_as(
+            "SELECT id FROM credentials \
+             WHERE name = $1 AND ((scope = 'project' AND project_id = $2) OR scope = 'global') \
+             LIMIT 1",
+        )
+        .bind(&cred_name)
+        .bind(project_id)
+        .fetch_optional(db)
+        .await?;
+
+        if accessible.is_none() {
+            let foreign: Option<(Uuid,)> = sqlx::query_as(
+                "SELECT id FROM credentials WHERE name = $1 LIMIT 1",
+            )
+            .bind(&cred_name)
+            .fetch_optional(db)
+            .await?;
+            if foreign.is_some() {
+                return Err(sunmao_shared::AppError::Forbidden(format!(
+                    "credential '{}' belongs to another project and cannot be used in this pipeline",
+                    cred_name
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// POST /api/pipelines/validate
 ///
 /// 静态校验 YAML：解析 + PipelineDef::validate() + for_each 展开 dry-run。
-/// 不创建任何 DB 记录；供编辑器实时校验使用。
+/// 若请求体携带 `project_id`，同时校验所引用的凭证是否属于本项目或全局。
 pub async fn validate(
+    State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
 ) -> AppResult<Json<serde_json::Value>> {
     let yaml = req
@@ -237,6 +275,12 @@ pub async fn validate(
     parsed.validate().map_err(|e| {
         sunmao_shared::AppError::Validation(format!("validation error: {}", e))
     })?;
+
+    if let Some(pid_str) = req.get("project_id").and_then(|v| v.as_str()) {
+        if let Ok(pid) = Uuid::parse_str(pid_str.trim()) {
+            validate_pipeline_credentials(&state.db, pid, &parsed).await?;
+        }
+    }
 
     // for_each 展开 dry-run（以最小 env 验证表达式可求值）
     let empty_env = std::collections::HashMap::new();

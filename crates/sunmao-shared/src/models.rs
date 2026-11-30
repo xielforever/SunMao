@@ -112,6 +112,48 @@ pub struct Credential {
     pub name: String,
     pub cred_type: String,
     pub data: serde_json::Value,
+    #[serde(default = "default_credential_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+}
+
+fn default_credential_scope() -> String {
+    "global".to_string()
+}
+
+/// 流水线定时调度
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct PipelineSchedule {
+    pub id: Uuid,
+    pub pipeline_id: Uuid,
+    pub name: String,
+    pub cron_expr: String,
+    pub timezone: String,
+    pub branch: String,
+    pub params: serde_json::Value,
+    pub enabled: bool,
+    pub next_run_at: Option<DateTime<Utc>>,
+    pub last_run_at: Option<DateTime<Utc>>,
+    pub last_build_id: Option<Uuid>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 个人访问令牌（PAT）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ApiToken {
+    pub id: Uuid,
+    pub user_id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    pub token_hash: String,
+    pub scopes: Vec<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 

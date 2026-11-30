@@ -1,53 +1,289 @@
-//! Webhook 处理端点
+//! Webhook 处理端点（Gitee / GitHub）
 //!
-//! 接收 Gitee Push Event，自动触发对应 Pipeline 构建。
+//! 支持 Push（多分支/路径过滤）、Tag 与 Pull/Merge Request 事件，
+//! 按 Pipeline `triggers` 声明精确匹配并注入上下文变量。
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::Json;
 use serde::Deserialize;
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
 
 use crate::app_state::AppState;
-use crate::middleware::audit::log_audit;
-use sunmao_shared::error::AppResult;
+use crate::middleware::audit::log_audit_full;
+use sunmao_shared::error::{AppError, AppResult};
+use sunmao_shared::pipeline::{PipelineDef, TriggerConfig};
 
-/// Gitee Push Event 载荷（仅提取需要的字段）
-#[derive(Debug, Deserialize)]
-pub struct GiteePushEvent {
-    /// 仓库信息
-    pub repository: GiteeRepository,
-    /// 推送分支 ref（如 refs/heads/master）
-    #[serde(default)]
-    pub r#ref: String,
-    /// 最新 commit
-    #[serde(default)]
-    pub head_commit: Option<GiteeCommit>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitProvider {
+    Gitee,
+    Github,
+}
+
+impl GitProvider {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gitee => "gitee",
+            Self::Github => "github",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitEventKind {
+    Push,
+    Tag,
+    PullRequest,
+}
+
+impl GitEventKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::Tag => "tag",
+            Self::PullRequest => "pull_request",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NormalizedGitEvent {
+    pub provider: GitProvider,
+    pub repo_urls: Vec<String>,
+    pub event_kind: GitEventKind,
+    pub branch: String,
+    pub target_branch: Option<String>,
+    pub pr_number: Option<u64>,
+    pub commit_sha: Option<String>,
+    pub commit_msg: Option<String>,
+    pub changed_files: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct GiteeRepository {
-    /// 仓库 HTTPS URL
-    pub url: String,
+struct WebhookRepo {
     #[serde(default)]
-    pub html_url: Option<String>,
+    url: String,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    clone_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct GiteeCommit {
-    pub id: String,
+struct WebhookCommit {
     #[serde(default)]
-    pub message: Option<String>,
+    id: String,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    added: Vec<String>,
+    #[serde(default)]
+    modified: Vec<String>,
+    #[serde(default)]
+    removed: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PushPayload {
+    repository: WebhookRepo,
+    #[serde(default)]
+    r#ref: String,
+    #[serde(default)]
+    deleted: bool,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    head_commit: Option<WebhookCommit>,
+    #[serde(default)]
+    commits: Vec<WebhookCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrBranchRef {
+    #[serde(default)]
+    r#ref: String,
+    #[serde(default)]
+    sha: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrObject {
+    #[serde(default)]
+    number: u64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    head: Option<PrBranchRef>,
+    #[serde(default)]
+    base: Option<PrBranchRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PullRequestPayload {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    number: Option<u64>,
+    #[serde(default)]
+    pull_request: Option<PrObject>,
+    #[serde(default)]
+    source_branch: Option<String>,
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    iid: Option<u64>,
+    repository: WebhookRepo,
+}
+
+fn collect_repo_candidates(repo: &WebhookRepo) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in [
+        repo.html_url.as_deref(),
+        repo.clone_url.as_deref(),
+        Some(repo.url.as_str()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let no_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+        for candidate in [no_git.to_string(), format!("{no_git}.git")] {
+            if seen.insert(candidate.clone()) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+fn collect_changed_files(commits: &[WebhookCommit]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut files = Vec::new();
+    for c in commits {
+        for f in c.added.iter().chain(c.modified.iter()).chain(c.removed.iter()) {
+            let trimmed = f.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                files.push(trimmed.to_string());
+            }
+        }
+    }
+    files
+}
+
+fn normalize_push_payload(provider: GitProvider, payload: PushPayload) -> Option<NormalizedGitEvent> {
+    if payload.deleted
+        || payload
+            .after
+            .as_deref()
+            .is_some_and(|sha| !sha.is_empty() && sha.chars().all(|c| c == '0'))
+    {
+        return None;
+    }
+
+    let (event_kind, branch) = if let Some(tag) = payload.r#ref.strip_prefix("refs/tags/") {
+        (GitEventKind::Tag, tag.to_string())
+    } else if let Some(b) = payload.r#ref.strip_prefix("refs/heads/") {
+        (GitEventKind::Push, b.to_string())
+    } else {
+        (GitEventKind::Push, payload.r#ref.clone())
+    };
+    if branch.trim().is_empty() {
+        return None;
+    }
+
+    let commit_sha = payload
+        .head_commit
+        .as_ref()
+        .map(|c| c.id.clone())
+        .filter(|s| !s.is_empty())
+        .or(payload.after.clone())
+        .or_else(|| payload.commits.last().map(|c| c.id.clone()));
+    let commit_msg = payload
+        .head_commit
+        .as_ref()
+        .and_then(|c| c.message.clone())
+        .or_else(|| payload.commits.last().and_then(|c| c.message.clone()));
+
+    let mut changed_files = collect_changed_files(&payload.commits);
+    if let Some(ref hc) = payload.head_commit {
+        for f in hc.added.iter().chain(hc.modified.iter()).chain(hc.removed.iter()) {
+            if !changed_files.contains(f) {
+                changed_files.push(f.clone());
+            }
+        }
+    }
+
+    Some(NormalizedGitEvent {
+        provider,
+        repo_urls: collect_repo_candidates(&payload.repository),
+        event_kind,
+        branch,
+        target_branch: None,
+        pr_number: None,
+        commit_sha,
+        commit_msg,
+        changed_files,
+    })
+}
+
+fn normalize_pr_payload(provider: GitProvider, payload: PullRequestPayload) -> Option<NormalizedGitEvent> {
+    let action = payload.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "open" | "opened" | "update" | "synchronize" | "reopen" | "reopened") {
+        return None;
+    }
+
+    let pr_obj = payload.pull_request.as_ref();
+    let head_branch = pr_obj
+        .and_then(|p| p.head.as_ref())
+        .map(|h| h.r#ref.clone())
+        .or(payload.source_branch)
+        .unwrap_or_default();
+    let target_branch = pr_obj
+        .and_then(|p| p.base.as_ref())
+        .map(|b| b.r#ref.clone())
+        .or(payload.target_branch)
+        .filter(|s| !s.trim().is_empty());
+
+    if head_branch.trim().is_empty() {
+        return None;
+    }
+
+    let pr_number = pr_obj
+        .map(|p| p.number)
+        .filter(|&n| n > 0)
+        .or(payload.number)
+        .or(payload.iid);
+    let commit_sha = pr_obj.and_then(|p| p.head.as_ref()).and_then(|h| h.sha.clone());
+    let commit_msg = pr_obj.and_then(|p| p.title.clone()).or(payload.title);
+
+    Some(NormalizedGitEvent {
+        provider,
+        repo_urls: collect_repo_candidates(&payload.repository),
+        event_kind: GitEventKind::PullRequest,
+        branch: head_branch,
+        target_branch,
+        pr_number,
+        commit_sha,
+        commit_msg,
+        changed_files: Vec::new(),
+    })
 }
 
 /// POST /api/webhooks/gitee
 ///
-/// 接收 Gitee Push 事件，匹配项目并自动触发构建。
+/// 接收 Gitee Push / Tag / Merge Request 事件，匹配项目并按 Pipeline `triggers` 规则触发构建。
 pub async fn gitee_push(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(payload): Json<GiteePushEvent>,
+    body: Bytes,
 ) -> AppResult<StatusCode> {
-    // 1. 验证 Webhook Token（常量时间比较，防时序侧信道探测）
     let cfg = state.current_config();
     let webhook_secret = &cfg.gitee.webhook_secret;
     if !webhook_secret.is_empty() {
@@ -57,61 +293,112 @@ pub async fn gitee_push(
             .unwrap_or("");
 
         if !constant_time_eq(token.as_bytes(), webhook_secret.as_bytes()) {
-            return Err(sunmao_shared::AppError::Unauthorized(
-                "Invalid webhook token".into(),
-            ));
+            return Err(AppError::Unauthorized("Invalid webhook token".into()));
         }
     }
 
-    // 2. 解析分支名
-    let branch = payload
-        .r#ref
-        .strip_prefix("refs/heads/")
-        .unwrap_or(&payload.r#ref)
-        .to_string();
+    let event_header = headers
+        .get("X-Gitee-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Push Hook");
 
-    // 忽略非分支推送（如 tag）
-    if branch.is_empty() || payload.r#ref.starts_with("refs/tags/") {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // 3. 通过 repo URL 查找匹配的项目，同时取得 default_branch 以过滤触发
-    let repo_url = payload
-        .repository
-        .html_url
-        .clone()
-        .unwrap_or_else(|| payload.repository.url.clone());
-
-    let project: Option<(uuid::Uuid, String)> = sqlx::query_as(
-        "SELECT id, default_branch FROM projects WHERE repo_url = $1 OR repo_url = $2 LIMIT 1"
-    )
-    .bind(&repo_url)
-    .bind(format!("{}.git", repo_url))
-    .fetch_optional(&state.db)
-    .await?;
-
-    let (project_id, default_branch) = match project {
-        Some((id, b)) => (id, b),
-        None => {
-            tracing::debug!(repo_url = %repo_url, "No project matched for webhook");
-            return Ok(StatusCode::NO_CONTENT);
+    let event = match event_header {
+        "Merge Request Hook" | "Pull Request Hook" => {
+            let payload: PullRequestPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid Gitee PR payload: {e}")))?;
+            normalize_pr_payload(GitProvider::Gitee, payload)
+        }
+        "Push Hook" | "Tag Push Hook" | _ => {
+            let payload: PushPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid Gitee push payload: {e}")))?;
+            normalize_push_payload(GitProvider::Gitee, payload)
         }
     };
 
-    // P0-4：分支过滤。推送分支与项目默认分支不一致则不触发，
-    // 避免任意 push 启动全部流水线。
-    if branch != default_branch {
-        tracing::info!(
-            branch = %branch,
-            default_branch = %default_branch,
-            "Skipping webhook: branch does not match project's default branch"
-        );
+    let Some(event) = event else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+
+    dispatch_normalized_webhook(&state, &event).await
+}
+
+/// POST /api/webhooks/github
+///
+/// 接收 GitHub Push / Tag / Pull Request 事件（支持 HMAC-SHA256 `X-Hub-Signature-256` 验签）。
+pub async fn github_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let cfg = state.current_config();
+    let secret = if !cfg.github.webhook_secret.is_empty() {
+        cfg.github.webhook_secret.as_str()
+    } else {
+        cfg.gitee.webhook_secret.as_str()
+    };
+
+    if !secret.is_empty() {
+        let sig = headers
+            .get("X-Hub-Signature-256")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !verify_github_signature(secret, &body, sig) {
+            return Err(AppError::Unauthorized("Invalid GitHub webhook signature".into()));
+        }
+    }
+
+    let event_header = headers
+        .get("X-GitHub-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("push");
+
+    if event_header == "ping" {
+        return Ok(StatusCode::OK);
+    }
+
+    let event = match event_header {
+        "pull_request" => {
+            let payload: PullRequestPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid GitHub pull_request payload: {e}")))?;
+            normalize_pr_payload(GitProvider::Github, payload)
+        }
+        "push" => {
+            let payload: PushPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid GitHub push payload: {e}")))?;
+            normalize_push_payload(GitProvider::Github, payload)
+        }
+        _ => return Ok(StatusCode::NO_CONTENT),
+    };
+
+    let Some(event) = event else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+
+    dispatch_normalized_webhook(&state, &event).await
+}
+
+async fn dispatch_normalized_webhook(
+    state: &AppState,
+    event: &NormalizedGitEvent,
+) -> AppResult<StatusCode> {
+    if event.repo_urls.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    // 4. 查找项目下的所有 Pipeline
-    let pipelines: Vec<(uuid::Uuid,)> = sqlx::query_as(
-        "SELECT id FROM pipelines WHERE project_id = $1"
+    let project: Option<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, default_branch FROM projects WHERE repo_url = ANY($1) LIMIT 1",
+    )
+    .bind(&event.repo_urls)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((project_id, default_branch)) = project else {
+        tracing::debug!(urls = ?event.repo_urls, "No project matched for webhook");
+        return Ok(StatusCode::NO_CONTENT);
+    };
+
+    let pipelines: Vec<(Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, definition FROM pipelines WHERE project_id = $1",
     )
     .bind(project_id)
     .fetch_all(&state.db)
@@ -121,26 +408,30 @@ pub async fn gitee_push(
         return Ok(StatusCode::NO_CONTENT);
     }
 
-    // 5. 为每个 Pipeline 触发构建
-    let commit_sha = payload.head_commit.as_ref().map(|c| c.id.clone());
-    let commit_msg = payload.head_commit.as_ref().and_then(|c| c.message.clone());
+    let mut triggered_count = 0usize;
+    let triggered_by = format!("webhook:{}", event.provider.as_str());
 
-    for (pipeline_id,) in &pipelines {
-        // 先读取流水线定义，回填 params 默认值并完整展开步骤
-        let definition: (serde_json::Value,) = sqlx::query_as(
-            "SELECT definition FROM pipelines WHERE id = $1"
-        )
-        .bind(pipeline_id)
-        .fetch_one(&state.db)
-        .await?;
+    for (pipeline_id, definition) in pipelines {
+        let parsed_def = PipelineDef::from_json(&definition).ok();
+        let triggers_ref = parsed_def.as_ref().and_then(|d| d.triggers.as_ref());
+        if !matches_pipeline_triggers(triggers_ref, &default_branch, event) {
+            continue;
+        }
 
-        let parsed_def = sunmao_shared::pipeline::PipelineDef::from_json(&definition.0).ok();
-        let params_json = parsed_def
+        let mut params_map: HashMap<String, String> = parsed_def
             .as_ref()
-            .map(|def| serde_json::to_value(crate::handlers::builds::default_build_params(def)).unwrap_or_else(|_| serde_json::json!({})))
-            .unwrap_or_else(|| serde_json::json!({}));
+            .map(crate::handlers::builds::default_build_params)
+            .unwrap_or_default();
+        params_map.insert("GIT_EVENT".to_string(), event.event_kind.as_str().to_string());
+        if let Some(pr_num) = event.pr_number {
+            params_map.insert("PR_NUMBER".to_string(), pr_num.to_string());
+        }
+        if let Some(ref target) = event.target_branch {
+            params_map.insert("PR_TARGET_BRANCH".to_string(), target.clone());
+        }
+        let params_json = serde_json::to_value(&params_map).unwrap_or_else(|_| serde_json::json!({}));
 
-        let build = sqlx::query_as::<_, (uuid::Uuid, i32)>(
+        let build = sqlx::query_as::<_, (Uuid, i32)>(
             r#"INSERT INTO builds (pipeline_id, number, status, branch, commit_sha, commit_msg, triggered_by, params)
                VALUES (
                    $1,
@@ -149,51 +440,184 @@ pub async fn gitee_push(
                    $2,
                    $3,
                    $4,
-                   'webhook',
-                   $5
+                   $5,
+                   $6
                )
-               RETURNING id, number"#
+               RETURNING id, number"#,
         )
         .bind(pipeline_id)
-        .bind(&branch)
-        .bind(&commit_sha)
-        .bind(&commit_msg)
+        .bind(&event.branch)
+        .bind(&event.commit_sha)
+        .bind(&event.commit_msg)
+        .bind(&triggered_by)
         .bind(&params_json)
         .fetch_one(&state.db)
         .await?;
 
-        // 创建构建步骤（复用 trigger/retry 同一扁平化逻辑，兼容 if/while/for_each）
         if let Some(ref def) = parsed_def {
             crate::handlers::builds::insert_initial_build_steps(&state.db, build.0, def).await?;
-        } else if let Some(steps) = definition.0.get("steps").and_then(|s| s.as_array()) {
-            for (i, step) in steps.iter().enumerate() {
-                let step_name = step.get("name").and_then(|n| n.as_str()).unwrap_or("unnamed");
-                let step_type = step.get("type").and_then(|t| t.as_str()).unwrap_or("unknown");
-                sqlx::query(
-                    "INSERT INTO build_steps (build_id, step_name, step_type, step_order) VALUES ($1, $2, $3, $4)"
-                )
-                .bind(build.0)
-                .bind(step_name)
-                .bind(step_type)
-                .bind(i as i16)
-                .execute(&state.db)
-                .await?;
-            }
         }
 
-        // 审计日志
-        log_audit(&state, "trigger_build", "build", Some(&build.0.to_string()), "webhook").await;
+        log_audit_full(
+            state,
+            "trigger_build",
+            "build",
+            Some(&build.0.to_string()),
+            &triggered_by,
+            "",
+            serde_json::json!({
+                "provider": event.provider.as_str(),
+                "event": event.event_kind.as_str(),
+                "branch": event.branch,
+                "pr_number": event.pr_number,
+            }),
+        )
+        .await;
 
+        triggered_count += 1;
         tracing::info!(
             pipeline_id = %pipeline_id,
             build_id = %build.0,
             build_number = build.1,
-            branch = %branch,
+            provider = %event.provider.as_str(),
+            event = %event.event_kind.as_str(),
+            branch = %event.branch,
             "Webhook triggered build"
         );
     }
 
-    Ok(StatusCode::CREATED)
+    if triggered_count == 0 {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Ok(StatusCode::CREATED)
+    }
+}
+
+/// 分支/Tag Glob 匹配（`*` 可匹配含 `/` 在内的任意字符序列）
+pub fn glob_match_branch(pattern: &str, text: &str) -> bool {
+    let regex_str = glob_to_regex_str(pattern.trim(), true);
+    regex::Regex::new(&regex_str).is_ok_and(|re| re.is_match(text))
+}
+
+/// 文件路径 Glob 匹配（`**` 跨目录，`*` 单层目录内匹配）
+pub fn glob_match_path(pattern: &str, text: &str) -> bool {
+    let regex_str = glob_to_regex_str(pattern.trim(), false);
+    regex::Regex::new(&regex_str).is_ok_and(|re| re.is_match(text))
+}
+
+fn glob_to_regex_str(pattern: &str, star_matches_slash: bool) -> String {
+    let mut out = String::from("^");
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' => {
+                if i + 1 < chars.len() && chars[i + 1] == '*' {
+                    // 跳过紧随的 `/` 让 `a/**/b` 也能匹配 `a/b`
+                    if i + 2 < chars.len() && chars[i + 2] == '/' {
+                        out.push_str("(?:.*/)?");
+                        i += 3;
+                    } else {
+                        out.push_str(".*");
+                        i += 2;
+                    }
+                } else if star_matches_slash {
+                    out.push_str(".*");
+                    i += 1;
+                } else {
+                    out.push_str("[^/]*");
+                    i += 1;
+                }
+            }
+            '?' => {
+                out.push(if star_matches_slash { '.' } else { '.' });
+                i += 1;
+            }
+            c => {
+                out.push_str(&regex::escape(&c.to_string()));
+                i += 1;
+            }
+        }
+    }
+    out.push('$');
+    out
+}
+
+/// 判断标准化 Git 事件是否命中 Pipeline `triggers` 配置
+///
+/// 未配置 `triggers` 时保持向后兼容：仅触发默认分支上的 Push 事件。
+pub fn matches_pipeline_triggers(
+    triggers: Option<&TriggerConfig>,
+    default_branch: &str,
+    event: &NormalizedGitEvent,
+) -> bool {
+    let Some(cfg) = triggers else {
+        return event.event_kind == GitEventKind::Push && event.branch == default_branch;
+    };
+
+    match event.event_kind {
+        GitEventKind::Push => {
+            if cfg
+                .branches_ignore
+                .iter()
+                .any(|p| glob_match_branch(p, &event.branch))
+            {
+                return false;
+            }
+            let branch_matched = if !cfg.branches.is_empty() {
+                cfg.branches.iter().any(|p| glob_match_branch(p, &event.branch))
+            } else if cfg.tags.is_empty() && cfg.pull_request.is_none() {
+                event.branch == default_branch
+            } else {
+                false
+            };
+            if !branch_matched {
+                return false;
+            }
+            if !cfg.paths.is_empty() {
+                return event
+                    .changed_files
+                    .iter()
+                    .any(|file| cfg.paths.iter().any(|p| glob_match_path(p, file)));
+            }
+            true
+        }
+        GitEventKind::Tag => {
+            !cfg.tags.is_empty()
+                && cfg.tags.iter().any(|p| glob_match_branch(p, &event.branch))
+        }
+        GitEventKind::PullRequest => {
+            let Some(ref pr_cfg) = cfg.pull_request else {
+                return false;
+            };
+            if !pr_cfg.enabled {
+                return false;
+            }
+            if pr_cfg.target_branches.is_empty() {
+                return true;
+            }
+            event
+                .target_branch
+                .as_deref()
+                .is_some_and(|tb| pr_cfg.target_branches.iter().any(|p| glob_match_branch(p, tb)))
+        }
+    }
+}
+
+/// 验证 GitHub `X-Hub-Signature-256`（`sha256=<hex>`）
+pub fn verify_github_signature(secret: &str, body: &[u8], header_sig: &str) -> bool {
+    use hmac::{Hmac, Mac};
+    use sha2::Sha256;
+
+    let Some(hex_sig) = header_sig.trim().strip_prefix("sha256=") else {
+        return false;
+    };
+    let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(secret.as_bytes()) else {
+        return false;
+    };
+    mac.update(body);
+    let expected = hex::encode(mac.finalize().into_bytes());
+    constant_time_eq(expected.as_bytes(), hex_sig.to_ascii_lowercase().as_bytes())
 }
 
 /// 恒定时间字节比较
@@ -205,4 +629,121 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= (byte ^ b.get(i).copied().unwrap_or(0)) as usize;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sunmao_shared::pipeline::PrTriggerConfig;
+
+    #[test]
+    fn test_verify_github_signature_hmac_sha256() {
+        let secret = "top-secret-webhook";
+        let body = br#"{"ref":"refs/heads/main"}"#;
+
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body);
+        let sig = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+
+        assert!(verify_github_signature(secret, body, &sig));
+        assert!(!verify_github_signature(secret, br#"{"ref":"refs/heads/evil"}"#, &sig));
+        assert!(!verify_github_signature(secret, body, "bad-header"));
+        assert!(!verify_github_signature(secret, body, ""));
+    }
+
+    #[test]
+    fn test_trigger_matching_default_branches_tags_paths_and_pr() {
+        let push_feat = NormalizedGitEvent {
+            provider: GitProvider::Github,
+            repo_urls: vec!["https://github.com/org/app".into()],
+            event_kind: GitEventKind::Push,
+            branch: "feature/login".into(),
+            target_branch: None,
+            pr_number: None,
+            commit_sha: Some("abc123".into()),
+            commit_msg: Some("feat".into()),
+            changed_files: vec!["backend/src/main.rs".into()],
+        };
+        // 默认无 triggers：只放行默认分支 Push
+        assert!(!matches_pipeline_triggers(None, "main", &push_feat));
+
+        let push_main = NormalizedGitEvent {
+            branch: "main".into(),
+            ..push_feat.clone()
+        };
+        assert!(matches_pipeline_triggers(None, "main", &push_main));
+
+        // 配置 branches + branches_ignore + paths
+        let cfg = TriggerConfig {
+            branches: vec!["main".into(), "feature/*".into()],
+            branches_ignore: vec!["feature/wip-*".into()],
+            tags: vec!["v*".into()],
+            pull_request: Some(PrTriggerConfig {
+                enabled: true,
+                target_branches: vec!["main".into(), "release/*".into()],
+            }),
+            paths: vec!["backend/**".into()],
+            report_commit_status: true,
+        };
+        assert!(matches_pipeline_triggers(Some(&cfg), "main", &push_feat));
+
+        let push_frontend_only = NormalizedGitEvent {
+            changed_files: vec!["frontend/src/App.tsx".into()],
+            ..push_feat.clone()
+        };
+        assert!(!matches_pipeline_triggers(Some(&cfg), "main", &push_frontend_only));
+
+        let push_ignored = NormalizedGitEvent {
+            branch: "feature/wip-test".into(),
+            ..push_feat.clone()
+        };
+        assert!(!matches_pipeline_triggers(Some(&cfg), "main", &push_ignored));
+
+        // Tag 匹配
+        let tag_ev = NormalizedGitEvent {
+            event_kind: GitEventKind::Tag,
+            branch: "v1.2.0".into(),
+            ..push_feat.clone()
+        };
+        assert!(matches_pipeline_triggers(Some(&cfg), "main", &tag_ev));
+
+        // PR 匹配目标分支
+        let pr_ev = NormalizedGitEvent {
+            event_kind: GitEventKind::PullRequest,
+            branch: "feature/login".into(),
+            target_branch: Some("release/1.0".into()),
+            pr_number: Some(42),
+            ..push_feat
+        };
+        assert!(matches_pipeline_triggers(Some(&cfg), "main", &pr_ev));
+    }
+
+    #[test]
+    fn test_normalize_github_pr_payload() {
+        let raw = r#"{
+            "action": "opened",
+            "number": 12,
+            "pull_request": {
+                "number": 12,
+                "title": "Add CI",
+                "head": { "ref": "feat/ci", "sha": "deadbeef" },
+                "base": { "ref": "main" }
+            },
+            "repository": {
+                "url": "https://api.github.com/repos/org/app",
+                "html_url": "https://github.com/org/app",
+                "clone_url": "https://github.com/org/app.git"
+            }
+        }"#;
+        let payload: PullRequestPayload = serde_json::from_str(raw).unwrap();
+        let ev = normalize_pr_payload(GitProvider::Github, payload).unwrap();
+        assert_eq!(ev.event_kind, GitEventKind::PullRequest);
+        assert_eq!(ev.branch, "feat/ci");
+        assert_eq!(ev.target_branch.as_deref(), Some("main"));
+        assert_eq!(ev.pr_number, Some(12));
+        assert_eq!(ev.commit_sha.as_deref(), Some("deadbeef"));
+        assert!(ev.repo_urls.contains(&"https://github.com/org/app.git".to_string()));
+    }
 }

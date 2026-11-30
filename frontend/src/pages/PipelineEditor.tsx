@@ -121,9 +121,9 @@ const PipelineEditor: React.FC = () => {
       } catch (e: unknown) {
         throw new Error(`YAML 解析错误: ${(e as Error).message}`);
       }
-      // 提交保存前先做一次服务端静态校验（DSL 表达式 / for_each 展开）
+      // 提交保存前先做一次服务端静态校验（DSL 表达式 / for_each 展开 / 凭据归属）
       try {
-        await validatePipelineYaml(content);
+        await validatePipelineYaml(content, projectId);
       } catch (e: unknown) {
         const msg = (e as Error & { response?: { data?: { message?: string } } })?.response?.data?.message
           ?? (e as Error).message;

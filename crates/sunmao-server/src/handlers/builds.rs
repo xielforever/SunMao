@@ -219,7 +219,7 @@ pub(crate) fn default_build_params(
 }
 
 /// 根据 ParamDef 校验与合并触发参数（必填缺失/枚举越界/未声明参数拒绝）
-fn resolve_build_params(
+pub(crate) fn resolve_build_params(
     def: &sunmao_shared::pipeline::PipelineDef,
     provided: &HashMap<String, String>,
 ) -> Result<HashMap<String, String>, sunmao_shared::AppError> {

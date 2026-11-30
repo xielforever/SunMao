@@ -260,6 +260,8 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
     values['_continue_on_error'] = (step as any).continue_on_error ?? false;
     values['_workspace'] = (step as any).workspace ?? false;
     values['_parallel_group'] = (step as any).parallel_group;
+    values['_retries'] = (step as any).retries ?? 0;
+    values['_retry_delay_secs'] = (step as any).retry_delay_secs;
     form.setFieldsValue(values);
   }, [step, config, substructs, form]);
 
@@ -329,6 +331,16 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
       else delete updated['workspace'];
       if (values['_parallel_group']) updated['parallel_group'] = values['_parallel_group'];
       else delete updated['parallel_group'];
+      if (typeof values['_retries'] === 'number' && values['_retries'] > 0) {
+        updated['retries'] = Math.min(5, Math.floor(values['_retries']));
+      } else {
+        delete updated['retries'];
+      }
+      if (typeof values['_retry_delay_secs'] === 'number' && values['_retry_delay_secs'] > 0) {
+        updated['retry_delay_secs'] = Math.min(300, Math.floor(values['_retry_delay_secs']));
+      } else {
+        delete updated['retry_delay_secs'];
+      }
 
       // Clean image_overrides empty entries
       if (updated.image_overrides) {
@@ -387,13 +399,14 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
             label: (
               <span style={{ fontSize: 13, color: palette.textSecondary }}>
                 公共字段
-                {((step as any).workspace || (step as any).when || (step as any).continue_on_error || (step as any).parallel_group) && (
+                {((step as any).workspace || (step as any).when || (step as any).continue_on_error || (step as any).parallel_group || (step as any).retries > 0) && (
                   <span style={{ marginLeft: 8, fontSize: 11, color: palette.primary }}>
                     {[
                       (step as any).workspace ? 'workspace' : null,
                       (step as any).when ? 'when' : null,
                       (step as any).continue_on_error ? 'continue_on_error' : null,
                       (step as any).parallel_group ? `parallel:${(step as any).parallel_group}` : null,
+                      (step as any).retries > 0 ? `retries:${(step as any).retries}` : null,
                     ].filter(Boolean).join(' · ')}
                   </span>
                 )}
@@ -415,6 +428,12 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
                     <Input placeholder="相同分组名的相邻步骤并行执行" />
                   </Form.Item>
                 )}
+                <Form.Item name="_retries" label="retries (失败重试次数, 0-5)">
+                  <InputNumber style={{ width: '100%' }} min={0} max={5} placeholder="0（不重试）" />
+                </Form.Item>
+                <Form.Item name="_retry_delay_secs" label="retry_delay_secs (重试间隔秒, 1-300)">
+                  <InputNumber style={{ width: '100%' }} min={1} max={300} placeholder="默认 5 秒" />
+                </Form.Item>
               </div>
             ),
           }]}

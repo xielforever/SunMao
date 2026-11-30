@@ -30,6 +30,7 @@ import {
   ClusterOutlined,
   TeamOutlined,
   KeyOutlined,
+  SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useLocation, Outlet, Link } from 'react-router-dom';
 import { useMutation, useQuery } from '@tanstack/react-query';
@@ -221,6 +222,12 @@ const AppLayout: React.FC = () => {
         pwdForm.resetFields();
         setPwdOpen(true);
       },
+    },
+    {
+      key: 'api-tokens',
+      icon: <SafetyCertificateOutlined />,
+      label: '个人访问令牌 (PAT)',
+      onClick: () => navigate('/settings?tab=tokens'),
     },
     {
       key: 'logout',

@@ -1092,7 +1092,7 @@ impl PipelineRunner {
                     kubernetes: self.kube.is_some(),
                     local_docker: crate::clients::docker::local_docker_available().await,
                 };
-                let choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if matches!(
                     choice,
@@ -1100,7 +1100,9 @@ impl PipelineRunner {
                         | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
                 ) {
                     log.append(&format!("[docker] build {destination}\n"));
-                    let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
+                    let auth_ctx = self
+                        .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
+                        .await?;
                     let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
@@ -1375,8 +1377,11 @@ impl PipelineRunner {
                     kubernetes: false,
                     local_docker: true,
                 };
-                let choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
+                let auth_ctx = self
+                    .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
+                    .await?;
                 let spec = crate::clients::docker::ContainerDeploySpec {
                     image: image.clone(),
                     container_name: container_name.clone(),
@@ -1390,7 +1395,6 @@ impl PipelineRunner {
                 };
                 let plans = crate::clients::docker::plan_container_deploy(&choice, &spec)
                     .map_err(|err| anyhow::anyhow!(err))?;
-                let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
 
                 if let Some(cred_raw) = registry_credential
                     .as_deref()
@@ -1622,8 +1626,18 @@ impl PipelineRunner {
                     kubernetes: self.kube.is_some(),
                     local_docker: crate::clients::docker::local_docker_available().await,
                 };
-                let choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
+                let auth_ctx = if matches!(
+                    choice,
+                    crate::clients::docker::RuntimeChoice::LocalDocker
+                        | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
+                ) {
+                    self.prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
+                        .await?
+                } else {
+                    None
+                };
                 let (ext_cred_id, ext_namespace, env_name) = match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
                         name,
@@ -1656,7 +1670,6 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
                         log.append(&format!("[shell] execution environment: remote docker {name}\n"));
-                        let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
                         let plan = crate::clients::docker::plan_shell_run(
                             &choice,
                             &image,
@@ -1961,7 +1974,7 @@ impl PipelineRunner {
                     kubernetes: self.kube.is_some(),
                     local_docker: crate::clients::docker::local_docker_available().await,
                 };
-                let choice =
+                let mut choice =
                     crate::clients::docker::select_runtime(requested, &registered, capabilities)
                         .map_err(|err| anyhow::anyhow!(err))?;
 
@@ -1995,7 +2008,9 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker
                     | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => {
-                        let auth_ctx = self.load_docker_auth_context(build_id, project_id, masker, &choice).await?;
+                        let auth_ctx = self
+                            .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
+                            .await?;
                         log.append("[helm_deploy] execution environment: temporary docker container\n");
                         steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
                     }
@@ -2410,27 +2425,59 @@ impl PipelineRunner {
     async fn load_execution_environments(
         &self,
     ) -> anyhow::Result<Vec<crate::clients::docker::ExecutionEnvironment>> {
-        let rows: Vec<(String, String, Option<String>, String, Option<String>, Option<String>, bool, bool)> =
-            sqlx::query_as(
-                "SELECT name, kind, docker_host, auth_mode, credential_id::text, k8s_namespace, enabled, is_default \
-                 FROM execution_environments",
-            )
-            .fetch_all(&self.db)
-            .await
-            .map_err(|err| anyhow::anyhow!("failed to load execution environments: {err}"))?;
+        let rows: Vec<(
+            String,
+            String,
+            Option<String>,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+            bool,
+        )> = sqlx::query_as(
+            "SELECT name, kind, docker_host, auth_mode, runtime_adapter, \
+                    last_test_details->>'recommended_adapter' AS recommended_adapter, \
+                    credential_id::text, k8s_namespace, enabled, is_default \
+             FROM execution_environments",
+        )
+        .fetch_all(&self.db)
+        .await
+        .map_err(|err| anyhow::anyhow!("failed to load execution environments: {err}"))?;
 
         rows.into_iter()
             .map(
-                |(name, kind, docker_host, auth_mode, credential_id, k8s_namespace, enabled, is_default)| {
+                |(
+                    name,
+                    kind,
+                    docker_host,
+                    auth_mode,
+                    runtime_adapter_raw,
+                    recommended_raw,
+                    credential_id,
+                    k8s_namespace,
+                    enabled,
+                    is_default,
+                )| {
                     let kind = crate::clients::docker::parse_kind(&kind)
                         .map_err(|err| anyhow::anyhow!(err))?;
                     let auth_mode = crate::clients::docker::parse_auth_mode(&auth_mode)
                         .map_err(|err| anyhow::anyhow!(err))?;
+                    let runtime_adapter =
+                        crate::clients::docker::parse_runtime_adapter(&runtime_adapter_raw)
+                            .unwrap_or_default();
+                    let recommended_adapter = recommended_raw
+                        .as_deref()
+                        .and_then(|r| crate::clients::docker::parse_runtime_adapter(r).ok())
+                        .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto);
                     Ok(crate::clients::docker::ExecutionEnvironment {
                         name,
                         kind,
                         docker_host,
                         auth_mode,
+                        runtime_adapter,
+                        recommended_adapter,
                         credential_id,
                         k8s_namespace,
                         enabled,
@@ -2439,6 +2486,70 @@ impl PipelineRunner {
                 },
             )
             .collect()
+    }
+
+    async fn prepare_docker_runtime(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        registered: &[crate::clients::docker::ExecutionEnvironment],
+        choice: &mut crate::clients::docker::RuntimeChoice,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<Option<crate::clients::docker::DockerAuthContext>> {
+        let auth_ctx = self
+            .load_docker_auth_context(build_id, project_id, masker, choice)
+            .await?;
+
+        if let crate::clients::docker::RuntimeChoice::RemoteDocker {
+            name,
+            docker_host,
+            auth_mode: crate::clients::docker::DockerAuthMode::Ssh,
+            runtime_adapter,
+            ..
+        } = choice
+        {
+            let needs_cold_probe = registered
+                .iter()
+                .find(|env| env.name == *name)
+                .is_some_and(|env| {
+                    env.runtime_adapter == crate::clients::docker::RuntimeAdapter::Auto
+                        && env.recommended_adapter.is_none()
+                });
+            if needs_cold_probe {
+                let probe = crate::clients::docker::probe_remote_ssh_runtime(
+                    docker_host,
+                    auth_ctx.as_ref(),
+                    crate::clients::docker::RuntimeAdapter::Auto,
+                )
+                .await;
+                if let Some(rec) = probe
+                    .diagnostics
+                    .effective_adapter
+                    .as_deref()
+                    .or(probe.diagnostics.recommended_adapter.as_deref())
+                    .and_then(|s| crate::clients::docker::parse_runtime_adapter(s).ok())
+                    .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto)
+                {
+                    *runtime_adapter = rec;
+                    log.append(&format!(
+                        "[runtime] auto-probed adapter={} for env '{}'\n",
+                        rec.as_str(),
+                        name
+                    ));
+                } else if !probe.ok {
+                    log.append(&format!("[runtime] preflight note: {}\n", probe.message));
+                }
+            }
+            log.append(&format!(
+                "[runtime] env={} adapter={} target={}\n",
+                name,
+                runtime_adapter.as_str(),
+                crate::clients::docker::redact_docker_host(docker_host)
+            ));
+        }
+
+        Ok(auth_ctx)
     }
 
     /// 根据 RuntimeChoice 加载远程 Docker 的临时认证上下文（mTLS 或 SSH）

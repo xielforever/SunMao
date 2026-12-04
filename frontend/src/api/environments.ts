@@ -4,6 +4,7 @@ import type {
   ExecutionEnvAuthMode,
   ExecutionEnvKind,
   ExecutionEnvironment,
+  RuntimeAdapter,
   TestExecutionEnvResult,
 } from '../types';
 
@@ -13,6 +14,7 @@ export interface ExecutionEnvPayload {
   description?: string;
   docker_host?: string | null;
   auth_mode?: ExecutionEnvAuthMode;
+  runtime_adapter?: RuntimeAdapter;
   credential_id?: string | null;
   k8s_namespace?: string | null;
   enabled?: boolean;
@@ -53,6 +55,7 @@ export async function testDraftExecutionEnvironment(payload: {
   kind: ExecutionEnvKind;
   docker_host?: string | null;
   auth_mode?: ExecutionEnvAuthMode;
+  runtime_adapter?: RuntimeAdapter;
   credential_id?: string | null;
   k8s_namespace?: string | null;
 }): Promise<TestExecutionEnvResult> {

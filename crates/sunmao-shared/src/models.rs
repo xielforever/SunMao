@@ -208,6 +208,9 @@ pub struct ExecutionEnvironment {
     pub last_tested_at: Option<DateTime<Utc>>,
     pub last_test_ok: Option<bool>,
     pub last_test_message: Option<String>,
+    pub runtime_adapter: String,
+    pub detected_runtime: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -556,7 +556,18 @@ pub async fn execute_in_docker(
     args.push(script);
 
     let mut cmd = Command::new("docker");
-    if let RuntimeChoice::RemoteDocker { docker_host, .. } = choice {
+    if let RuntimeChoice::RemoteDocker {
+        docker_host,
+        runtime_adapter,
+        ..
+    } = choice
+    {
+        if runtime_adapter.is_ssh_cli() {
+            anyhow::bail!(
+                "helm_deploy 暂不支持 {} 模式（需要本地卷挂载临时凭据），请改用 Kubernetes 或 docker_socket 执行环境",
+                runtime_adapter.as_str()
+            );
+        }
         log.append(&format!(
             "[helm_deploy] DOCKER_HOST={}\n",
             redact_docker_host(docker_host)

@@ -541,6 +541,8 @@ pub struct CreateExecutionEnvironmentRequest {
     pub docker_host: Option<String>,
     #[serde(default = "default_auth_mode")]
     pub auth_mode: String,
+    #[serde(default = "default_runtime_adapter")]
+    pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
     pub k8s_namespace: Option<String>,
     #[serde(default = "default_env_enabled")]
@@ -551,6 +553,10 @@ pub struct CreateExecutionEnvironmentRequest {
 
 fn default_auth_mode() -> String {
     "none".to_string()
+}
+
+fn default_runtime_adapter() -> String {
+    "auto".to_string()
 }
 
 fn default_env_enabled() -> bool {
@@ -565,6 +571,7 @@ pub struct UpdateExecutionEnvironmentRequest {
     pub description: Option<String>,
     pub docker_host: Option<String>,
     pub auth_mode: Option<String>,
+    pub runtime_adapter: Option<String>,
     pub credential_id: Option<Uuid>,
     pub k8s_namespace: Option<String>,
     pub enabled: Option<bool>,
@@ -578,8 +585,42 @@ pub struct TestExecutionEnvironmentRequest {
     pub docker_host: Option<String>,
     #[serde(default = "default_auth_mode")]
     pub auth_mode: String,
+    #[serde(default = "default_runtime_adapter")]
+    pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
     pub k8s_namespace: Option<String>,
+}
+
+/// 执行环境单项检查结果
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvDiagnosticCheck {
+    pub key: String,
+    pub label: String,
+    /// `ok` | `warn` | `fail` | `skip`
+    pub status: String,
+    pub detail: String,
+}
+
+/// 一键修复命令建议
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvFixCommand {
+    pub title: String,
+    pub command: String,
+}
+
+/// 结构化执行环境诊断明细
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvDiagnostics {
+    pub remote_user: Option<String>,
+    #[serde(default)]
+    pub remote_groups: Vec<String>,
+    pub detected_runtime: Option<String>,
+    pub recommended_adapter: Option<String>,
+    pub effective_adapter: Option<String>,
+    #[serde(default)]
+    pub checks: Vec<EnvDiagnosticCheck>,
+    #[serde(default)]
+    pub fix_commands: Vec<EnvFixCommand>,
 }
 
 /// 测试执行环境连通性响应
@@ -588,6 +629,8 @@ pub struct TestExecutionEnvironmentResponse {
     pub ok: bool,
     pub message: String,
     pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<EnvDiagnostics>,
 }
 
 /// SunMao 当前宿主执行能力探测结果
@@ -608,6 +651,8 @@ pub struct ExecutionEnvironmentResponse {
     pub description: String,
     pub docker_host: Option<String>,
     pub auth_mode: String,
+    pub runtime_adapter: String,
+    pub detected_runtime: Option<String>,
     pub credential_id: Option<Uuid>,
     pub credential_name: Option<String>,
     pub k8s_namespace: Option<String>,
@@ -616,6 +661,7 @@ pub struct ExecutionEnvironmentResponse {
     pub last_tested_at: Option<DateTime<Utc>>,
     pub last_test_ok: Option<bool>,
     pub last_test_message: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -629,6 +675,8 @@ impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse 
             description: row.description,
             docker_host: row.docker_host,
             auth_mode: row.auth_mode,
+            runtime_adapter: row.runtime_adapter,
+            detected_runtime: row.detected_runtime,
             credential_id: row.credential_id,
             credential_name: None,
             k8s_namespace: row.k8s_namespace,
@@ -637,6 +685,7 @@ impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse 
             last_tested_at: row.last_tested_at,
             last_test_ok: row.last_test_ok,
             last_test_message: row.last_test_message,
+            last_test_details: row.last_test_details,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }

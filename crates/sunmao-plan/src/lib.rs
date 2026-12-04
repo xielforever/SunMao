@@ -20,6 +20,84 @@ pub enum DockerAuthMode {
     Ssh,
 }
 
+/// 容器主机执行传输适配器白名单。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RuntimeAdapter {
+    #[default]
+    Auto,
+    DockerSocket,
+    SshCliDocker,
+    SshCliPodman,
+    SshCliSudoDocker,
+    SshCliSudoPodman,
+}
+
+impl RuntimeAdapter {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::DockerSocket => "docker_socket",
+            Self::SshCliDocker => "ssh_cli_docker",
+            Self::SshCliPodman => "ssh_cli_podman",
+            Self::SshCliSudoDocker => "ssh_cli_sudo_docker",
+            Self::SshCliSudoPodman => "ssh_cli_sudo_podman",
+        }
+    }
+
+    pub fn is_ssh_cli(&self) -> bool {
+        matches!(
+            self,
+            Self::SshCliDocker | Self::SshCliPodman | Self::SshCliSudoDocker | Self::SshCliSudoPodman
+        )
+    }
+
+    pub fn ssh_cli_prefix(&self) -> Option<&'static [&'static str]> {
+        match self {
+            Self::SshCliDocker => Some(&["docker"]),
+            Self::SshCliPodman => Some(&["podman"]),
+            Self::SshCliSudoDocker => Some(&["sudo", "-n", "docker"]),
+            Self::SshCliSudoPodman => Some(&["sudo", "-n", "podman"]),
+            Self::Auto | Self::DockerSocket => None,
+        }
+    }
+
+    /// 结合显式配置、最近探测推荐及认证模式解析最终生效适配器。
+    pub fn resolve_effective(
+        configured: RuntimeAdapter,
+        recommended: Option<RuntimeAdapter>,
+        auth_mode: DockerAuthMode,
+    ) -> RuntimeAdapter {
+        if configured != Self::Auto {
+            if configured.is_ssh_cli() && auth_mode != DockerAuthMode::Ssh {
+                return Self::DockerSocket;
+            }
+            return configured;
+        }
+        if auth_mode != DockerAuthMode::Ssh {
+            return Self::DockerSocket;
+        }
+        match recommended {
+            Some(rec) if rec != Self::Auto => rec,
+            _ => Self::DockerSocket,
+        }
+    }
+}
+
+/// 解析数据库或请求中的 runtime_adapter 白名单。
+pub fn parse_runtime_adapter(raw: &str) -> Result<RuntimeAdapter, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "auto" => Ok(RuntimeAdapter::Auto),
+        "docker_socket" => Ok(RuntimeAdapter::DockerSocket),
+        "ssh_cli_docker" => Ok(RuntimeAdapter::SshCliDocker),
+        "ssh_cli_podman" => Ok(RuntimeAdapter::SshCliPodman),
+        "ssh_cli_sudo_docker" => Ok(RuntimeAdapter::SshCliSudoDocker),
+        "ssh_cli_sudo_podman" => Ok(RuntimeAdapter::SshCliSudoPodman),
+        other => Err(format!(
+            "unknown runtime_adapter '{other}': must be auto, docker_socket, ssh_cli_docker, ssh_cli_podman, ssh_cli_sudo_docker or ssh_cli_sudo_podman"
+        )),
+    }
+}
+
 /// 已登记的执行环境。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionEnvironment {
@@ -27,16 +105,19 @@ pub struct ExecutionEnvironment {
     pub kind: EnvKind,
     pub docker_host: Option<String>,
     pub auth_mode: DockerAuthMode,
+    pub runtime_adapter: RuntimeAdapter,
+    pub recommended_adapter: Option<RuntimeAdapter>,
     pub credential_id: Option<String>,
     pub k8s_namespace: Option<String>,
     pub enabled: bool,
     pub is_default: bool,
 }
 
-/// 一次 `docker run` 的参数。`docker_host` 为 None 时使用本机 Docker。
+/// 一次容器操作命令计划。`docker_host` 为 None 时使用本机 Docker。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockerRunPlan {
     pub docker_host: Option<String>,
+    pub adapter: RuntimeAdapter,
     pub args: Vec<String>,
 }
 
@@ -80,6 +161,7 @@ pub enum RuntimeChoice {
         name: String,
         docker_host: String,
         auth_mode: DockerAuthMode,
+        runtime_adapter: RuntimeAdapter,
         credential_id: Option<String>,
     },
     Host,
@@ -152,10 +234,16 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
                     )
                 })?
                 .to_string();
+            let runtime_adapter = RuntimeAdapter::resolve_effective(
+                env.runtime_adapter,
+                env.recommended_adapter,
+                env.auth_mode,
+            );
             Ok(RuntimeChoice::RemoteDocker {
                 name: env.name.clone(),
                 docker_host,
                 auth_mode: env.auth_mode,
+                runtime_adapter,
                 credential_id: env.credential_id.clone(),
             })
         }
@@ -181,20 +269,32 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
     }
 }
 
-/// 为 shell 步骤生成 docker run 计划。远程环境必须带 docker_host。
+fn docker_target_from_choice(
+    choice: &RuntimeChoice,
+    non_docker_msg: &str,
+) -> Result<(Option<String>, RuntimeAdapter), String> {
+    match choice {
+        RuntimeChoice::LocalDocker => Ok((None, RuntimeAdapter::DockerSocket)),
+        RuntimeChoice::RemoteDocker {
+            docker_host,
+            runtime_adapter,
+            ..
+        } => Ok((Some(docker_host.clone()), *runtime_adapter)),
+        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
+            Err(non_docker_msg.to_string())
+        }
+    }
+}
+
+/// 为 shell 步骤生成容器执行计划。远程环境必须带 docker_host。
 pub fn plan_shell_run(
     choice: &RuntimeChoice,
     image: &str,
     script: &str,
     workspace_host_path: Option<&str>,
 ) -> Result<DockerRunPlan, String> {
-    let docker_host = match choice {
-        RuntimeChoice::LocalDocker => None,
-        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
-            return Err("docker plan requested for a non-docker runtime".to_string());
-        }
-    };
+    let (docker_host, adapter) =
+        docker_target_from_choice(choice, "docker plan requested for a non-docker runtime")?;
 
     let mut args = vec!["run".to_string(), "--rm".to_string()];
     if matches!(choice, RuntimeChoice::LocalDocker) {
@@ -210,7 +310,11 @@ pub fn plan_shell_run(
     args.push("-c".to_string());
     args.push(script.to_string());
 
-    Ok(DockerRunPlan { docker_host, args })
+    Ok(DockerRunPlan {
+        docker_host,
+        adapter,
+        args,
+    })
 }
 
 /// 幂等容器部署规格
@@ -243,13 +347,8 @@ pub fn plan_container_deploy(
     choice: &RuntimeChoice,
     spec: &ContainerDeploySpec,
 ) -> Result<ContainerDeployPlans, String> {
-    let docker_host = match choice {
-        RuntimeChoice::LocalDocker => None,
-        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
-            return Err("container deploy requires the docker tier".to_string());
-        }
-    };
+    let (docker_host, adapter) =
+        docker_target_from_choice(choice, "container deploy requires the docker tier")?;
     if spec.image.trim().is_empty() {
         return Err("container_deploy requires a non-empty image".to_string());
     }
@@ -317,22 +416,27 @@ pub fn plan_container_deploy(
     Ok(ContainerDeployPlans {
         pull: DockerRunPlan {
             docker_host: docker_host.clone(),
+            adapter,
             args: vec!["pull".to_string(), spec.image.clone()],
         },
         image_inspect: DockerRunPlan {
             docker_host: docker_host.clone(),
+            adapter,
             args: vec!["image".to_string(), "inspect".to_string(), spec.image.clone()],
         },
         remove_old: DockerRunPlan {
             docker_host: docker_host.clone(),
+            adapter,
             args: vec!["rm".to_string(), "-f".to_string(), spec.container_name.clone()],
         },
         run: DockerRunPlan {
             docker_host: docker_host.clone(),
+            adapter,
             args: run_args,
         },
         inspect: DockerRunPlan {
             docker_host: docker_host.clone(),
+            adapter,
             args: vec![
                 "inspect".to_string(),
                 "-f".to_string(),
@@ -342,6 +446,7 @@ pub fn plan_container_deploy(
         },
         logs: DockerRunPlan {
             docker_host,
+            adapter,
             args: vec![
                 "logs".to_string(),
                 "--tail".to_string(),
@@ -358,15 +463,11 @@ pub fn plan_container_run(
     image: &str,
     container_name: &str,
 ) -> Result<DockerRunPlan, String> {
-    let docker_host = match choice {
-        RuntimeChoice::LocalDocker => None,
-        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
-            return Err("container deploy requires the docker tier".to_string());
-        }
-    };
+    let (docker_host, adapter) =
+        docker_target_from_choice(choice, "container deploy requires the docker tier")?;
     Ok(DockerRunPlan {
         docker_host,
+        adapter,
         args: vec![
             "run".to_string(),
             "-d".to_string(),
@@ -384,15 +485,17 @@ pub fn plan_image_build(
     context: &str,
     destination: &str,
 ) -> Result<(DockerRunPlan, DockerRunPlan), String> {
-    let docker_host = match choice {
-        RuntimeChoice::LocalDocker => None,
-        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
-            return Err("image build requires the docker tier or kubernetes".to_string());
-        }
-    };
+    let (docker_host, adapter) =
+        docker_target_from_choice(choice, "image build requires the docker tier or kubernetes")?;
+    if adapter.is_ssh_cli() {
+        return Err(format!(
+            "image_build 暂不支持 {} 模式（需要传输本地构建上下文），请改用 Kubernetes (Kaniko) 或将执行环境升级为 docker_socket 模式",
+            adapter.as_str()
+        ));
+    }
     let build = DockerRunPlan {
         docker_host: docker_host.clone(),
+        adapter,
         args: vec![
             "build".to_string(),
             "-f".to_string(),
@@ -404,6 +507,7 @@ pub fn plan_image_build(
     };
     let push = DockerRunPlan {
         docker_host,
+        adapter,
         args: vec!["push".to_string(), destination.to_string()],
     };
     Ok((build, push))
@@ -415,15 +519,11 @@ pub fn plan_docker_login(
     registry: &str,
     username: &str,
 ) -> Result<DockerRunPlan, String> {
-    let docker_host = match choice {
-        RuntimeChoice::LocalDocker => None,
-        RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.clone()),
-        RuntimeChoice::Kubernetes { .. } | RuntimeChoice::Host => {
-            return Err("docker login requires the docker tier".to_string());
-        }
-    };
+    let (docker_host, adapter) =
+        docker_target_from_choice(choice, "docker login requires the docker tier")?;
     Ok(DockerRunPlan {
         docker_host,
+        adapter,
         args: vec![
             "login".to_string(),
             registry.to_string(),
@@ -638,6 +738,8 @@ mod tests {
             kind: EnvKind::LocalDocker,
             docker_host: None,
             auth_mode: DockerAuthMode::None,
+            runtime_adapter: RuntimeAdapter::Auto,
+            recommended_adapter: None,
             credential_id: None,
             k8s_namespace: None,
             enabled: true,
@@ -651,6 +753,8 @@ mod tests {
             kind: EnvKind::RemoteDocker,
             docker_host: Some("tcp://10.0.0.8:2376".to_string()),
             auth_mode: DockerAuthMode::Tls,
+            runtime_adapter: RuntimeAdapter::Auto,
+            recommended_adapter: None,
             credential_id: Some("cred-tls".to_string()),
             k8s_namespace: None,
             enabled: true,
@@ -664,6 +768,8 @@ mod tests {
             kind: EnvKind::Kubernetes,
             docker_host: None,
             auth_mode: DockerAuthMode::None,
+            runtime_adapter: RuntimeAdapter::Auto,
+            recommended_adapter: None,
             credential_id: Some("cred-kube".to_string()),
             k8s_namespace: Some("ext-ns".to_string()),
             enabled: true,
@@ -917,5 +1023,78 @@ mod tests {
         assert!(plan_container_deploy(&RuntimeChoice::LocalDocker, &spec).is_err());
         spec.restart_policy = "unless-stopped".to_string();
         assert!(plan_container_deploy(&RuntimeChoice::Host, &spec).is_err());
+    }
+
+    #[test]
+    fn runtime_adapter_whitelist_and_fallback_work() {
+        assert_eq!(parse_runtime_adapter("").unwrap(), RuntimeAdapter::Auto);
+        assert_eq!(parse_runtime_adapter("AUTO").unwrap(), RuntimeAdapter::Auto);
+        assert_eq!(
+            parse_runtime_adapter("docker_socket").unwrap(),
+            RuntimeAdapter::DockerSocket
+        );
+        assert_eq!(
+            parse_runtime_adapter("ssh_cli_docker").unwrap(),
+            RuntimeAdapter::SshCliDocker
+        );
+        assert_eq!(
+            parse_runtime_adapter("ssh_cli_podman").unwrap(),
+            RuntimeAdapter::SshCliPodman
+        );
+        assert_eq!(
+            parse_runtime_adapter("ssh_cli_sudo_docker").unwrap(),
+            RuntimeAdapter::SshCliSudoDocker
+        );
+        assert_eq!(
+            parse_runtime_adapter("ssh_cli_sudo_podman").unwrap(),
+            RuntimeAdapter::SshCliSudoPodman
+        );
+        assert!(parse_runtime_adapter("bash -c id").is_err());
+        assert!(parse_runtime_adapter("ssh_cli_podman;rm").is_err());
+
+        assert_eq!(
+            RuntimeAdapter::resolve_effective(
+                RuntimeAdapter::Auto,
+                Some(RuntimeAdapter::SshCliPodman),
+                DockerAuthMode::Ssh
+            ),
+            RuntimeAdapter::SshCliPodman
+        );
+        // Existing non-SSH env falls back cleanly to docker_socket
+        assert_eq!(
+            RuntimeAdapter::resolve_effective(
+                RuntimeAdapter::Auto,
+                Some(RuntimeAdapter::SshCliPodman),
+                DockerAuthMode::Tls
+            ),
+            RuntimeAdapter::DockerSocket
+        );
+        assert_eq!(
+            RuntimeAdapter::resolve_effective(RuntimeAdapter::Auto, None, DockerAuthMode::Ssh),
+            RuntimeAdapter::DockerSocket
+        );
+        // Explicit override wins for SSH
+        assert_eq!(
+            RuntimeAdapter::resolve_effective(
+                RuntimeAdapter::SshCliSudoDocker,
+                Some(RuntimeAdapter::DockerSocket),
+                DockerAuthMode::Ssh
+            ),
+            RuntimeAdapter::SshCliSudoDocker
+        );
+    }
+
+    #[test]
+    fn image_build_rejects_ssh_cli_adapters_with_clear_message() {
+        let choice = RuntimeChoice::RemoteDocker {
+            name: "podman-node".to_string(),
+            docker_host: "ssh://ops@10.0.0.2".to_string(),
+            auth_mode: DockerAuthMode::Ssh,
+            runtime_adapter: RuntimeAdapter::SshCliPodman,
+            credential_id: Some("cred-ssh".to_string()),
+        };
+        let err = plan_image_build(&choice, "Dockerfile", ".", "example/app:v1").unwrap_err();
+        assert!(err.contains("ssh_cli_podman"));
+        assert!(err.contains("docker_socket"));
     }
 }

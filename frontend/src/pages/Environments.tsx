@@ -23,7 +23,9 @@ import {
   CheckCircleOutlined,
   CloseCircleOutlined,
   ClusterOutlined,
+  CopyOutlined,
   EditOutlined,
+  InfoCircleOutlined,
   PlusOutlined,
   StarOutlined,
 } from '@ant-design/icons';
@@ -41,9 +43,11 @@ import {
 import { useAuth } from '../hooks/useAuth';
 import { tintStyle, tokens, type ToneName } from '../theme';
 import type {
+  EnvDiagnostics,
   ExecutionEnvAuthMode,
   ExecutionEnvKind,
   ExecutionEnvironment,
+  RuntimeAdapter,
   TestExecutionEnvResult,
 } from '../types';
 
@@ -60,6 +64,132 @@ const authModeLabel: Record<ExecutionEnvAuthMode, string> = {
   kubeconfig: 'Kubeconfig',
 };
 
+const runtimeAdapterMeta: Record<RuntimeAdapter, { label: string; short: string; tone: ToneName }> = {
+  auto: { label: '自动适配（推荐）', short: 'auto', tone: 'blue' },
+  docker_socket: { label: 'Docker Socket（支持 image_build）', short: 'docker_socket', tone: 'green' },
+  ssh_cli_docker: { label: 'SSH CLI · Docker（无 dial-stdio）', short: 'ssh_cli_docker', tone: 'teal' },
+  ssh_cli_podman: { label: 'SSH CLI · Podman（兼容 3.x/4.x/5.x）', short: 'ssh_cli_podman', tone: 'purple' },
+  ssh_cli_sudo_docker: { label: 'SSH CLI · sudo -n docker', short: 'ssh_cli_sudo_docker', tone: 'orange' },
+  ssh_cli_sudo_podman: { label: 'SSH CLI · sudo -n podman', short: 'ssh_cli_sudo_podman', tone: 'orange' },
+};
+
+const checkStatusTone: Record<string, { label: string; tone: ToneName }> = {
+  ok: { label: '通过', tone: 'green' },
+  warn: { label: '告警', tone: 'orange' },
+  fail: { label: '失败', tone: 'red' },
+  skip: { label: '跳过', tone: 'gray' },
+};
+
+async function copyCmdText(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+    message.success('修复命令已复制');
+  } catch {
+    message.warning('自动复制失败，请手动选中复制');
+  }
+}
+
+function renderDiagnosticsCard(diag: EnvDiagnostics) {
+  const effectiveMeta = diag.effective_adapter
+    ? runtimeAdapterMeta[diag.effective_adapter as RuntimeAdapter]
+    : undefined;
+  const recommendedMeta = diag.recommended_adapter
+    ? runtimeAdapterMeta[diag.recommended_adapter as RuntimeAdapter]
+    : undefined;
+
+  return (
+    <Card size="small" style={{ marginTop: 8, background: 'rgba(0, 0, 0, 0.02)' }}>
+      <Space direction="vertical" size="small" style={{ width: '100%' }}>
+        <Space wrap size={[6, 6]}>
+          {diag.detected_runtime && (
+            <Tag bordered={false} style={tintStyle('blue')}>
+              运行时：{diag.detected_runtime}
+            </Tag>
+          )}
+          {diag.remote_user && (
+            <Tag bordered={false} style={tintStyle('teal')}>
+              远端用户：{diag.remote_user}
+            </Tag>
+          )}
+          {recommendedMeta && (
+            <Tag bordered={false} style={tintStyle(recommendedMeta.tone)}>
+              推荐通道：{recommendedMeta.short}
+            </Tag>
+          )}
+          {effectiveMeta && (
+            <Tag bordered={false} style={tintStyle('green')}>
+              生效通道：{effectiveMeta.short}
+            </Tag>
+          )}
+        </Space>
+
+        {diag.checks && diag.checks.length > 0 && (
+          <Space direction="vertical" size={6} style={{ width: '100%' }}>
+            {diag.checks.map((chk) => {
+              const st = checkStatusTone[chk.status] || { label: chk.status, tone: 'gray' as ToneName };
+              return (
+                <div
+                  key={`${chk.key}-${chk.label}`}
+                  style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 }}
+                >
+                  <Tag bordered={false} style={{ ...tintStyle(st.tone), flexShrink: 0 }}>
+                    {st.label}
+                  </Tag>
+                  <div>
+                    <Typography.Text strong style={{ marginRight: 6 }}>
+                      {chk.label}：
+                    </Typography.Text>
+                    <Typography.Text type="secondary">{chk.detail}</Typography.Text>
+                  </div>
+                </div>
+              );
+            })}
+          </Space>
+        )}
+
+        {diag.fix_commands && diag.fix_commands.length > 0 && (
+          <div style={{ marginTop: 4 }}>
+            <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
+              排查与一键修复建议
+            </Typography.Text>
+            <Space direction="vertical" size="small" style={{ width: '100%' }}>
+              {diag.fix_commands.map((fx) => (
+                <div key={fx.title}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 4,
+                    }}
+                  >
+                    <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                      {fx.title}
+                    </Typography.Text>
+                    <Button
+                      size="small"
+                      icon={<CopyOutlined />}
+                      onClick={() => copyCmdText(fx.command)}
+                    >
+                      复制命令
+                    </Button>
+                  </div>
+                  <Input.TextArea
+                    readOnly
+                    autoSize={{ minRows: 1, maxRows: 3 }}
+                    className="sm-mono"
+                    value={fx.command}
+                  />
+                </div>
+              ))}
+            </Space>
+          </div>
+        )}
+      </Space>
+    </Card>
+  );
+}
+
 const Environments: React.FC = () => {
   const queryClient = useQueryClient();
   const { modal } = App.useApp();
@@ -68,6 +198,7 @@ const Environments: React.FC = () => {
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<ExecutionEnvironment | null>(null);
+  const [detailEnv, setDetailEnv] = useState<ExecutionEnvironment | null>(null);
   const [testingRowId, setTestingRowId] = useState<string | null>(null);
   const [draftTesting, setDraftTesting] = useState(false);
   const [draftResult, setDraftResult] = useState<TestExecutionEnvResult | null>(null);
@@ -127,7 +258,8 @@ const Environments: React.FC = () => {
     form.resetFields();
     form.setFieldsValue({
       kind: 'remote_docker',
-      auth_mode: 'tls',
+      auth_mode: 'ssh',
+      runtime_adapter: 'auto',
       enabled: true,
       is_default: false,
     });
@@ -144,6 +276,7 @@ const Environments: React.FC = () => {
       kind: env.kind,
       docker_host: env.docker_host || '',
       auth_mode: env.auth_mode || (env.kind === 'kubernetes' ? 'kubeconfig' : 'none'),
+      runtime_adapter: env.runtime_adapter || 'auto',
       credential_id: env.credential_id || undefined,
       k8s_namespace: env.k8s_namespace || '',
       enabled: env.enabled ?? true,
@@ -165,6 +298,10 @@ const Environments: React.FC = () => {
           : v.kind === 'local_docker'
             ? ('none' as const)
             : (v.auth_mode as ExecutionEnvAuthMode),
+      runtime_adapter:
+        v.kind === 'remote_docker'
+          ? ((v.runtime_adapter || 'auto') as RuntimeAdapter)
+          : ('auto' as const),
       credential_id:
         v.kind === 'local_docker' || (v.kind === 'remote_docker' && v.auth_mode === 'none')
           ? null
@@ -183,13 +320,21 @@ const Environments: React.FC = () => {
 
   const handleDraftTest = async () => {
     try {
-      const v = await form.validateFields(['kind', 'docker_host', 'auth_mode', 'credential_id', 'k8s_namespace']);
+      const v = await form.validateFields([
+        'kind',
+        'docker_host',
+        'auth_mode',
+        'runtime_adapter',
+        'credential_id',
+        'k8s_namespace',
+      ]);
       setDraftTesting(true);
       setDraftResult(null);
       const res = await testDraftExecutionEnvironment({
         kind: v.kind,
         docker_host: v.kind === 'remote_docker' ? v.docker_host : null,
         auth_mode: v.kind === 'kubernetes' ? 'kubeconfig' : v.kind === 'local_docker' ? 'none' : v.auth_mode,
+        runtime_adapter: v.kind === 'remote_docker' ? v.runtime_adapter || 'auto' : 'auto',
         credential_id: v.credential_id ?? null,
         k8s_namespace: v.kind === 'kubernetes' ? v.k8s_namespace || null : null,
       });
@@ -295,15 +440,38 @@ const Environments: React.FC = () => {
       },
     },
     {
-      title: '认证方式',
+      title: '认证与执行通道',
       key: 'auth',
-      width: 180,
+      width: 240,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const mode = r.auth_mode || 'none';
+        const effectiveAdapter =
+          r.last_test_details?.effective_adapter ||
+          r.last_test_details?.recommended_adapter ||
+          (r.runtime_adapter && r.runtime_adapter !== 'auto' ? r.runtime_adapter : undefined);
+        const adapterMeta = effectiveAdapter
+          ? runtimeAdapterMeta[effectiveAdapter as RuntimeAdapter]
+          : undefined;
         return (
-          <Space size={4} wrap>
-            <Tag>{authModeLabel[mode] || mode}</Tag>
-            {r.credential_name && <Typography.Text type="secondary">{r.credential_name}</Typography.Text>}
+          <Space direction="vertical" size={4}>
+            <Space size={4} wrap>
+              <Tag>{authModeLabel[mode] || mode}</Tag>
+              {r.credential_name && <Typography.Text type="secondary">{r.credential_name}</Typography.Text>}
+            </Space>
+            {r.kind === 'remote_docker' && (
+              <Space size={4} wrap>
+                <Tag bordered={false} style={tintStyle(adapterMeta?.tone || 'blue')}>
+                  {r.runtime_adapter === 'auto' && adapterMeta
+                    ? `auto → ${adapterMeta.short}`
+                    : runtimeAdapterMeta[r.runtime_adapter || 'auto']?.short || r.runtime_adapter || 'auto'}
+                </Tag>
+                {r.detected_runtime && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {r.detected_runtime}
+                  </Typography.Text>
+                )}
+              </Space>
+            )}
           </Space>
         );
       },
@@ -324,24 +492,37 @@ const Environments: React.FC = () => {
     {
       title: '最近探测',
       key: 'last_test',
-      width: 165,
+      width: 215,
       render: (_: unknown, r: ExecutionEnvironment) => {
         if (r.last_test_ok === undefined || r.last_test_ok === null) {
           return <Typography.Text type="secondary">未探测</Typography.Text>;
         }
         return (
-          <Tooltip title={r.last_test_message || ''}>
-            <Space size={4}>
-              <Tag bordered={false} style={tintStyle(r.last_test_ok ? 'green' : 'red')}>
-                {r.last_test_ok ? '连通' : '异常'}
-              </Tag>
-              {r.last_tested_at && (
-                <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                  {dayjs(r.last_tested_at).fromNow()}
-                </Typography.Text>
-              )}
-            </Space>
-          </Tooltip>
+          <Space size={4} wrap>
+            <Tooltip title={r.last_test_message || ''}>
+              <Space size={4}>
+                <Tag bordered={false} style={tintStyle(r.last_test_ok ? 'green' : 'red')}>
+                  {r.last_test_ok ? '连通' : '异常'}
+                </Tag>
+                {r.last_tested_at && (
+                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                    {dayjs(r.last_tested_at).fromNow()}
+                  </Typography.Text>
+                )}
+              </Space>
+            </Tooltip>
+            {r.last_test_details && (
+              <Button
+                type="link"
+                size="small"
+                style={{ paddingInline: 4 }}
+                icon={<InfoCircleOutlined />}
+                onClick={() => setDetailEnv(r)}
+              >
+                诊断详情
+              </Button>
+            )}
+          </Space>
         );
       },
     },
@@ -479,19 +660,38 @@ const Environments: React.FC = () => {
 
           {kindWatch === 'remote_docker' && (
             <>
-              <Form.Item name="auth_mode" label="Docker 认证方式" rules={[{ required: true }]}>
-                <Select
-                  onChange={() => {
-                    form.setFieldValue('credential_id', undefined);
-                    setDraftResult(null);
-                  }}
-                  options={[
-                    { value: 'tls', label: 'mTLS 证书（tcp:// + docker_tls 凭证）' },
-                    { value: 'ssh', label: 'SSH 隧道（ssh:// + ssh_key 凭证）' },
-                    { value: 'none', label: '无认证（仅限内网调试）' },
-                  ]}
-                />
-              </Form.Item>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
+                <Form.Item name="auth_mode" label="Docker 认证方式" rules={[{ required: true }]}>
+                  <Select
+                    onChange={(val: ExecutionEnvAuthMode) => {
+                      form.setFieldValue('credential_id', undefined);
+                      if (val !== 'ssh') {
+                        form.setFieldValue('runtime_adapter', 'auto');
+                      }
+                      setDraftResult(null);
+                    }}
+                    options={[
+                      { value: 'ssh', label: 'SSH 隧道（ssh:// + ssh_key 凭证，支持自适应）' },
+                      { value: 'tls', label: 'mTLS 证书（tcp:// + docker_tls 凭证）' },
+                      { value: 'none', label: '无认证（仅限内网调试）' },
+                    ]}
+                  />
+                </Form.Item>
+                <Form.Item
+                  name="runtime_adapter"
+                  label="执行通道"
+                  tooltip="auto 模式将在测试连接或首次运行前自动探测远端 Docker / Podman 最佳通道"
+                >
+                  <Select
+                    onChange={() => setDraftResult(null)}
+                    options={(Object.keys(runtimeAdapterMeta) as RuntimeAdapter[]).map((k) => ({
+                      value: k,
+                      label: runtimeAdapterMeta[k].label,
+                      disabled: authModeWatch !== 'ssh' && k.startsWith('ssh_cli_'),
+                    }))}
+                  />
+                </Form.Item>
+              </div>
               <Form.Item
                 name="docker_host"
                 label="DOCKER_HOST"
@@ -565,14 +765,45 @@ const Environments: React.FC = () => {
             </Button>
           </div>
           {draftResult && (
-            <Alert
-              type={draftResult.ok ? 'success' : 'error'}
-              message={draftResult.message}
-              showIcon
-              style={{ marginBottom: 8 }}
-            />
+            <div style={{ marginBottom: 8 }}>
+              <Alert
+                type={draftResult.ok ? 'success' : 'error'}
+                message={draftResult.message}
+                showIcon
+              />
+              {draftResult.diagnostics && renderDiagnosticsCard(draftResult.diagnostics)}
+            </div>
           )}
         </Form>
+      </Modal>
+
+      <Modal
+        title={`执行环境诊断详情：${detailEnv?.name ?? ''}`}
+        open={Boolean(detailEnv)}
+        width={680}
+        onCancel={() => setDetailEnv(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setDetailEnv(null)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        {detailEnv && (
+          <div>
+            {detailEnv.last_test_message && (
+              <Alert
+                type={detailEnv.last_test_ok ? 'success' : 'error'}
+                message={detailEnv.last_test_message}
+                showIcon
+              />
+            )}
+            {detailEnv.last_test_details ? (
+              renderDiagnosticsCard(detailEnv.last_test_details)
+            ) : (
+              <Typography.Text type="secondary">暂无结构化诊断记录，请点击列表中的「测试」重新探测。</Typography.Text>
+            )}
+          </div>
+        )}
       </Modal>
     </div>
   );

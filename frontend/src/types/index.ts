@@ -282,6 +282,35 @@ export interface GenerateSshKeyResponse {
 
 export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';
 export type ExecutionEnvAuthMode = 'none' | 'tls' | 'ssh' | 'kubeconfig';
+export type RuntimeAdapter =
+  | 'auto'
+  | 'docker_socket'
+  | 'ssh_cli_docker'
+  | 'ssh_cli_podman'
+  | 'ssh_cli_sudo_docker'
+  | 'ssh_cli_sudo_podman';
+
+export interface EnvDiagnosticCheck {
+  key: string;
+  label: string;
+  status: 'ok' | 'warn' | 'fail' | 'skip' | string;
+  detail: string;
+}
+
+export interface EnvFixCommand {
+  title: string;
+  command: string;
+}
+
+export interface EnvDiagnostics {
+  remote_user?: string | null;
+  remote_groups?: string[];
+  detected_runtime?: string | null;
+  recommended_adapter?: string | null;
+  effective_adapter?: string | null;
+  checks?: EnvDiagnosticCheck[];
+  fix_commands?: EnvFixCommand[];
+}
 
 export interface ExecutionEnvironment {
   id: string;
@@ -290,6 +319,8 @@ export interface ExecutionEnvironment {
   description?: string;
   docker_host?: string | null;
   auth_mode?: ExecutionEnvAuthMode;
+  runtime_adapter?: RuntimeAdapter;
+  detected_runtime?: string | null;
   credential_id?: string | null;
   credential_name?: string | null;
   k8s_namespace?: string | null;
@@ -298,6 +329,7 @@ export interface ExecutionEnvironment {
   last_tested_at?: string | null;
   last_test_ok?: boolean | null;
   last_test_message?: string | null;
+  last_test_details?: EnvDiagnostics | null;
   created_at: string;
   updated_at?: string;
 }
@@ -313,6 +345,7 @@ export interface TestExecutionEnvResult {
   ok: boolean;
   message: string;
   version?: string | null;
+  diagnostics?: EnvDiagnostics | null;
 }
 
 export type GlobalPermission =

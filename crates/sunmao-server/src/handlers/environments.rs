@@ -5,8 +5,9 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
 use sunmao_engine::clients::docker::{
-    local_docker_available, probe_docker_version, redact_docker_host, DockerAuthContext,
-    DockerAuthMaterial,
+    local_docker_available, parse_runtime_adapter, parse_ssh_docker_host, probe_docker_version,
+    probe_remote_ssh_runtime, redact_docker_host, DockerAuthContext, DockerAuthMaterial,
+    RuntimeAdapter,
 };
 use sunmao_engine::clients::kubernetes::KubeClient;
 use uuid::Uuid;
@@ -16,9 +17,9 @@ use crate::middleware::audit::log_audit;
 use crate::middleware::auth::AuthUser;
 use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{
-    CreateExecutionEnvironmentRequest, ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse,
-    TestExecutionEnvironmentRequest, TestExecutionEnvironmentResponse,
-    UpdateExecutionEnvironmentRequest,
+    CreateExecutionEnvironmentRequest, EnvDiagnosticCheck, EnvDiagnostics,
+    ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse, TestExecutionEnvironmentRequest,
+    TestExecutionEnvironmentResponse, UpdateExecutionEnvironmentRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::ExecutionEnvironment;
@@ -29,49 +30,61 @@ pub struct DeleteEnvQuery {
     pub force: bool,
 }
 
+const ENV_MODEL_COLS: &str = "id, name, kind, description, docker_host, auth_mode, runtime_adapter, detected_runtime, \
+    credential_id, k8s_namespace, enabled, is_default, last_tested_at, last_test_ok, \
+    last_test_message, last_test_details, created_at, updated_at";
+
 const ENV_SELECT_SQL: &str = "SELECT e.id, e.name, e.kind, e.description, e.docker_host, e.auth_mode, \
-    e.credential_id, c.name AS credential_name, e.k8s_namespace, e.enabled, e.is_default, \
-    e.last_tested_at, e.last_test_ok, e.last_test_message, e.created_at, e.updated_at \
+    e.runtime_adapter, e.detected_runtime, e.credential_id, c.name AS credential_name, e.k8s_namespace, \
+    e.enabled, e.is_default, e.last_tested_at, e.last_test_ok, e.last_test_message, \
+    e.last_test_details, e.created_at, e.updated_at \
     FROM execution_environments e \
     LEFT JOIN credentials c ON c.id = e.credential_id";
 
-type EnvJoinRow = (
-    Uuid,
-    String,
-    String,
-    String,
-    Option<String>,
-    String,
-    Option<Uuid>,
-    Option<String>,
-    Option<String>,
-    bool,
-    bool,
-    Option<chrono::DateTime<chrono::Utc>>,
-    Option<bool>,
-    Option<String>,
-    chrono::DateTime<chrono::Utc>,
-    chrono::DateTime<chrono::Utc>,
-);
+#[derive(sqlx::FromRow)]
+struct EnvJoinRow {
+    id: Uuid,
+    name: String,
+    kind: String,
+    description: String,
+    docker_host: Option<String>,
+    auth_mode: String,
+    runtime_adapter: String,
+    detected_runtime: Option<String>,
+    credential_id: Option<Uuid>,
+    credential_name: Option<String>,
+    k8s_namespace: Option<String>,
+    enabled: bool,
+    is_default: bool,
+    last_tested_at: Option<chrono::DateTime<chrono::Utc>>,
+    last_test_ok: Option<bool>,
+    last_test_message: Option<String>,
+    last_test_details: Option<serde_json::Value>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+}
 
 fn row_to_response(r: EnvJoinRow) -> ExecutionEnvironmentResponse {
     ExecutionEnvironmentResponse {
-        id: r.0,
-        name: r.1,
-        kind: r.2,
-        description: r.3,
-        docker_host: r.4,
-        auth_mode: r.5,
-        credential_id: r.6,
-        credential_name: r.7,
-        k8s_namespace: r.8,
-        enabled: r.9,
-        is_default: r.10,
-        last_tested_at: r.11,
-        last_test_ok: r.12,
-        last_test_message: r.13,
-        created_at: r.14,
-        updated_at: r.15,
+        id: r.id,
+        name: r.name,
+        kind: r.kind,
+        description: r.description,
+        docker_host: r.docker_host,
+        auth_mode: r.auth_mode,
+        runtime_adapter: r.runtime_adapter,
+        detected_runtime: r.detected_runtime,
+        credential_id: r.credential_id,
+        credential_name: r.credential_name,
+        k8s_namespace: r.k8s_namespace,
+        enabled: r.enabled,
+        is_default: r.is_default,
+        last_tested_at: r.last_tested_at,
+        last_test_ok: r.last_test_ok,
+        last_test_message: r.last_test_message,
+        last_test_details: r.last_test_details,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
     }
 }
 
@@ -80,11 +93,13 @@ async fn validate_env_config(
     kind: &str,
     docker_host: Option<&str>,
     auth_mode: &str,
+    runtime_adapter: &str,
     credential_id: Option<Uuid>,
     k8s_namespace: Option<&str>,
-) -> AppResult<(Option<String>, String, Option<Uuid>, Option<String>)> {
+) -> AppResult<(Option<String>, String, String, Option<Uuid>, Option<String>)> {
+    let parsed_adapter = parse_runtime_adapter(runtime_adapter).map_err(AppError::Validation)?;
     match kind {
-        "local_docker" => Ok((None, "none".to_string(), None, None)),
+        "local_docker" => Ok((None, "none".to_string(), "auto".to_string(), None, None)),
         "remote_docker" => {
             let host = docker_host
                 .map(str::trim)
@@ -98,6 +113,12 @@ async fn validate_env_config(
                     ))
                 }
             };
+            if mode != "ssh" && parsed_adapter.is_ssh_cli() {
+                return Err(AppError::Validation(format!(
+                    "执行通道 '{}' 仅适用于 SSH 认证模式",
+                    parsed_adapter.as_str()
+                )));
+            }
             let cred_id = match mode.as_str() {
                 "none" => None,
                 "tls" => {
@@ -113,11 +134,7 @@ async fn validate_env_config(
                     Some(cid)
                 }
                 "ssh" => {
-                    if !host.starts_with("ssh://") {
-                        return Err(AppError::Validation(
-                            "SSH 认证模式需要 ssh://user@host 格式的 DOCKER_HOST".into(),
-                        ));
-                    }
+                    parse_ssh_docker_host(host).map_err(AppError::Validation)?;
                     let cid = credential_id.ok_or_else(|| {
                         AppError::Validation("SSH 认证模式必须关联 ssh_key 凭证".into())
                     })?;
@@ -126,7 +143,13 @@ async fn validate_env_config(
                 }
                 _ => unreachable!(),
             };
-            Ok((Some(host.to_string()), mode, cred_id, None))
+            Ok((
+                Some(host.to_string()),
+                mode,
+                parsed_adapter.as_str().to_string(),
+                cred_id,
+                None,
+            ))
         }
         "kubernetes" => {
             let cid = credential_id.ok_or_else(|| {
@@ -137,7 +160,7 @@ async fn validate_env_config(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            Ok((None, "kubeconfig".to_string(), Some(cid), ns))
+            Ok((None, "kubeconfig".to_string(), "auto".to_string(), Some(cid), ns))
         }
         _ => Err(AppError::Validation(
             "kind must be local_docker, remote_docker or kubernetes".into(),
@@ -259,32 +282,36 @@ pub async fn create(
     if name.is_empty() {
         return Err(AppError::Validation("name is required".into()));
     }
-    let (docker_host, auth_mode, credential_id, k8s_namespace) = validate_env_config(
-        &state.db,
-        &req.kind,
-        req.docker_host.as_deref(),
-        &req.auth_mode,
-        req.credential_id,
-        req.k8s_namespace.as_deref(),
-    )
-    .await?;
+
+    let (docker_host, auth_mode, runtime_adapter, credential_id, k8s_namespace) =
+        validate_env_config(
+            &state.db,
+            &req.kind,
+            req.docker_host.as_deref(),
+            &req.auth_mode,
+            &req.runtime_adapter,
+            req.credential_id,
+            req.k8s_namespace.as_deref(),
+        )
+        .await?;
 
     let mut tx = state.db.begin().await?;
     if req.is_default {
         clear_tier_default(&mut tx, &req.kind).await?;
     }
-    let inserted: ExecutionEnvironment = sqlx::query_as(
+    let insert_sql = format!(
         "INSERT INTO execution_environments \
-             (name, kind, description, docker_host, auth_mode, credential_id, k8s_namespace, enabled, is_default) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
-         RETURNING id, name, kind, description, docker_host, auth_mode, credential_id, k8s_namespace, \
-                   enabled, is_default, last_tested_at, last_test_ok, last_test_message, created_at, updated_at",
-    )
+             (name, kind, description, docker_host, auth_mode, runtime_adapter, credential_id, k8s_namespace, enabled, is_default) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+         RETURNING {ENV_MODEL_COLS}"
+    );
+    let inserted: ExecutionEnvironment = sqlx::query_as(&insert_sql)
     .bind(name)
     .bind(&req.kind)
     .bind(req.description.trim())
     .bind(&docker_host)
     .bind(&auth_mode)
+    .bind(&runtime_adapter)
     .bind(credential_id)
     .bind(&k8s_namespace)
     .bind(req.enabled)
@@ -326,11 +353,10 @@ pub async fn update(
 ) -> AppResult<Json<ExecutionEnvironmentResponse>> {
     require_global(auth.as_ref().map(|e| &e.0), "environment.manage")?;
 
-    let existing: ExecutionEnvironment = sqlx::query_as(
-        "SELECT id, name, kind, description, docker_host, auth_mode, credential_id, k8s_namespace, \
-                enabled, is_default, last_tested_at, last_test_ok, last_test_message, created_at, updated_at \
-         FROM execution_environments WHERE id = $1",
-    )
+    let select_sql = format!(
+        "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
+    );
+    let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
     .bind(id)
     .fetch_optional(&state.db)
     .await?
@@ -350,20 +376,23 @@ pub async fn update(
         .unwrap_or(existing.description);
     let new_host_in = req.docker_host.or(existing.docker_host);
     let new_auth_mode_in = req.auth_mode.unwrap_or(existing.auth_mode);
+    let new_adapter_in = req.runtime_adapter.unwrap_or(existing.runtime_adapter);
     let new_cred_in = req.credential_id.or(existing.credential_id);
     let new_ns_in = req.k8s_namespace.or(existing.k8s_namespace);
     let new_enabled = req.enabled.unwrap_or(existing.enabled);
     let new_is_default = req.is_default.unwrap_or(existing.is_default);
 
-    let (docker_host, auth_mode, credential_id, k8s_namespace) = validate_env_config(
-        &state.db,
-        &new_kind,
-        new_host_in.as_deref(),
-        &new_auth_mode_in,
-        new_cred_in,
-        new_ns_in.as_deref(),
-    )
-    .await?;
+    let (docker_host, auth_mode, runtime_adapter, credential_id, k8s_namespace) =
+        validate_env_config(
+            &state.db,
+            &new_kind,
+            new_host_in.as_deref(),
+            &new_auth_mode_in,
+            &new_adapter_in,
+            new_cred_in,
+            new_ns_in.as_deref(),
+        )
+        .await?;
 
     let mut tx = state.db.begin().await?;
     if new_is_default {
@@ -372,7 +401,7 @@ pub async fn update(
     sqlx::query(
         "UPDATE execution_environments \
          SET name = $2, kind = $3, description = $4, docker_host = $5, auth_mode = $6, \
-             credential_id = $7, k8s_namespace = $8, enabled = $9, is_default = $10, updated_at = now() \
+             runtime_adapter = $7, credential_id = $8, k8s_namespace = $9, enabled = $10, is_default = $11, updated_at = now() \
          WHERE id = $1",
     )
     .bind(id)
@@ -381,6 +410,7 @@ pub async fn update(
     .bind(&new_desc)
     .bind(&docker_host)
     .bind(&auth_mode)
+    .bind(&runtime_adapter)
     .bind(credential_id)
     .bind(&k8s_namespace)
     .bind(new_enabled)
@@ -413,36 +443,85 @@ pub async fn update(
     Ok(Json(fetch_one_response(&state.db, id).await?))
 }
 
+fn simple_diagnostics(
+    ok: bool,
+    key: &str,
+    label: &str,
+    detail: &str,
+    detected_runtime: Option<String>,
+    adapter: Option<&str>,
+) -> EnvDiagnostics {
+    EnvDiagnostics {
+        remote_user: None,
+        remote_groups: vec![],
+        detected_runtime,
+        recommended_adapter: adapter.map(str::to_string),
+        effective_adapter: if ok { adapter.map(str::to_string) } else { None },
+        checks: vec![EnvDiagnosticCheck {
+            key: key.to_string(),
+            label: label.to_string(),
+            status: if ok { "ok" } else { "fail" }.to_string(),
+            detail: detail.to_string(),
+        }],
+        fix_commands: vec![],
+    }
+}
+
 async fn run_connectivity_probe(
     state: &AppState,
     kind: &str,
     docker_host: Option<&str>,
     auth_mode: &str,
+    runtime_adapter: &str,
     credential_id: Option<Uuid>,
     k8s_namespace: Option<&str>,
 ) -> AppResult<TestExecutionEnvironmentResponse> {
-    let (host, mode, cred_id, k8s_ns) = validate_env_config(
+    let (host, mode, adapter_norm, cred_id, k8s_ns) = validate_env_config(
         &state.db,
         kind,
         docker_host,
         auth_mode,
+        runtime_adapter,
         credential_id,
         k8s_namespace,
     )
     .await?;
+    let requested_adapter = parse_runtime_adapter(&adapter_norm).unwrap_or(RuntimeAdapter::Auto);
 
     match kind {
         "local_docker" => match probe_docker_version(None, None).await {
-            Ok(ver) => Ok(TestExecutionEnvironmentResponse {
-                ok: true,
-                message: format!("本机 Docker 连接成功 (Server {ver})"),
-                version: Some(ver),
-            }),
-            Err(err) => Ok(TestExecutionEnvironmentResponse {
-                ok: false,
-                message: format!("本机 Docker 不可用：{err}"),
-                version: None,
-            }),
+            Ok(ver) => {
+                let msg = format!("本机 Docker 连接成功 (Server {ver})");
+                Ok(TestExecutionEnvironmentResponse {
+                    ok: true,
+                    message: msg.clone(),
+                    version: Some(ver.clone()),
+                    diagnostics: Some(simple_diagnostics(
+                        true,
+                        "docker",
+                        "本地 Docker",
+                        &msg,
+                        Some(format!("docker {ver}")),
+                        Some("docker_socket"),
+                    )),
+                })
+            }
+            Err(err) => {
+                let msg = format!("本机 Docker 不可用：{err}");
+                Ok(TestExecutionEnvironmentResponse {
+                    ok: false,
+                    message: msg.clone(),
+                    version: None,
+                    diagnostics: Some(simple_diagnostics(
+                        false,
+                        "docker",
+                        "本地 Docker",
+                        &msg,
+                        None,
+                        None,
+                    )),
+                })
+            }
         },
         "remote_docker" => {
             let auth_ctx = if mode == "none" {
@@ -463,10 +542,19 @@ async fn run_connectivity_probe(
                             || client_cert.trim().is_empty()
                             || client_key.trim().is_empty()
                         {
+                            let msg = "TLS 凭证缺少 ca_cert / client_cert / client_key".to_string();
                             return Ok(TestExecutionEnvironmentResponse {
                                 ok: false,
-                                message: "TLS 凭证缺少 ca_cert / client_cert / client_key".to_string(),
+                                message: msg.clone(),
                                 version: None,
+                                diagnostics: Some(simple_diagnostics(
+                                    false,
+                                    "credential",
+                                    "TLS 凭证",
+                                    &msg,
+                                    None,
+                                    None,
+                                )),
                             });
                         }
                         DockerAuthMaterial::Tls {
@@ -481,10 +569,19 @@ async fn run_connectivity_probe(
                             .unwrap_or_default()
                             .to_string();
                         if private_key.trim().is_empty() {
+                            let msg = "SSH 凭证缺少 private_key".to_string();
                             return Ok(TestExecutionEnvironmentResponse {
                                 ok: false,
-                                message: "SSH 凭证缺少 private_key".to_string(),
+                                message: msg.clone(),
                                 version: None,
+                                diagnostics: Some(simple_diagnostics(
+                                    false,
+                                    "credential",
+                                    "SSH 凭证",
+                                    &msg,
+                                    None,
+                                    None,
+                                )),
                             });
                         }
                         let passphrase = data["passphrase"].as_str().map(str::to_string);
@@ -498,23 +595,55 @@ async fn run_connectivity_probe(
                 Some(DockerAuthContext::from_material(material).map_err(|e| AppError::Internal(e.to_string()))?)
             };
             let host_str = host.as_deref().unwrap_or_default();
+            if mode == "ssh" {
+                let outcome =
+                    probe_remote_ssh_runtime(host_str, auth_ctx.as_ref(), requested_adapter).await;
+                return Ok(TestExecutionEnvironmentResponse {
+                    ok: outcome.ok,
+                    message: outcome.message,
+                    version: outcome.version,
+                    diagnostics: Some(outcome.diagnostics),
+                });
+            }
             match probe_docker_version(Some(host_str), auth_ctx.as_ref()).await {
-                Ok(ver) => Ok(TestExecutionEnvironmentResponse {
-                    ok: true,
-                    message: format!(
+                Ok(ver) => {
+                    let msg = format!(
                         "远程 Docker ({}) 连接成功 (Server {ver})",
                         redact_docker_host(host_str)
-                    ),
-                    version: Some(ver),
-                }),
-                Err(err) => Ok(TestExecutionEnvironmentResponse {
-                    ok: false,
-                    message: format!(
+                    );
+                    Ok(TestExecutionEnvironmentResponse {
+                        ok: true,
+                        message: msg.clone(),
+                        version: Some(ver.clone()),
+                        diagnostics: Some(simple_diagnostics(
+                            true,
+                            "docker",
+                            "远程 Docker (Socket)",
+                            &msg,
+                            Some(format!("docker {ver}")),
+                            Some("docker_socket"),
+                        )),
+                    })
+                }
+                Err(err) => {
+                    let msg = format!(
                         "远程 Docker ({}) 连接失败：{err}",
                         redact_docker_host(host_str)
-                    ),
-                    version: None,
-                }),
+                    );
+                    Ok(TestExecutionEnvironmentResponse {
+                        ok: false,
+                        message: msg.clone(),
+                        version: None,
+                        diagnostics: Some(simple_diagnostics(
+                            false,
+                            "docker",
+                            "远程 Docker (Socket)",
+                            &msg,
+                            None,
+                            Some("docker_socket"),
+                        )),
+                    })
+                }
             }
         }
         "kubernetes" => {
@@ -525,33 +654,70 @@ async fn run_connectivity_probe(
                 .or_else(|| data["kubeconfig"].as_str())
                 .unwrap_or_default();
             if kubeconfig.trim().is_empty() {
+                let msg = "Kubeconfig 凭证内容为空".to_string();
                 return Ok(TestExecutionEnvironmentResponse {
                     ok: false,
-                    message: "Kubeconfig 凭证内容为空".to_string(),
+                    message: msg.clone(),
                     version: None,
+                    diagnostics: Some(simple_diagnostics(
+                        false,
+                        "kubernetes",
+                        "Kubeconfig 凭证",
+                        &msg,
+                        None,
+                        None,
+                    )),
                 });
             }
             let client = match KubeClient::from_kubeconfig_yaml(kubeconfig).await {
                 Ok(c) => c,
                 Err(e) => {
+                    let msg = format!("Kubeconfig 解析失败：{e}");
                     return Ok(TestExecutionEnvironmentResponse {
                         ok: false,
-                        message: format!("Kubeconfig 解析失败：{e}"),
+                        message: msg.clone(),
                         version: None,
+                        diagnostics: Some(simple_diagnostics(
+                            false,
+                            "kubernetes",
+                            "Kubernetes 连通性",
+                            &msg,
+                            None,
+                            None,
+                        )),
                     });
                 }
             };
             let ns = k8s_ns.as_deref().unwrap_or("default");
             match client.probe_connectivity(ns).await {
-                Ok(ver_str) => Ok(TestExecutionEnvironmentResponse {
-                    ok: true,
-                    message: format!("Kubernetes 连接成功 ({ver_str}，命名空间 {ns} 可访问)"),
-                    version: Some(ver_str),
-                }),
+                Ok(ver_str) => {
+                    let msg = format!("Kubernetes 连接成功 ({ver_str}，命名空间 {ns} 可访问)");
+                    Ok(TestExecutionEnvironmentResponse {
+                        ok: true,
+                        message: msg.clone(),
+                        version: Some(ver_str.clone()),
+                        diagnostics: Some(simple_diagnostics(
+                            true,
+                            "kubernetes",
+                            "Kubernetes 连通性",
+                            &msg,
+                            Some(format!("kubernetes {ver_str}")),
+                            None,
+                        )),
+                    })
+                }
                 Err(msg) => Ok(TestExecutionEnvironmentResponse {
                     ok: false,
-                    message: msg,
+                    message: msg.clone(),
                     version: None,
+                    diagnostics: Some(simple_diagnostics(
+                        false,
+                        "kubernetes",
+                        "Kubernetes 连通性",
+                        &msg,
+                        None,
+                        None,
+                    )),
                 }),
             }
         }
@@ -590,6 +756,7 @@ pub async fn test_draft(
         &req.kind,
         req.docker_host.as_deref(),
         &req.auth_mode,
+        &req.runtime_adapter,
         req.credential_id,
         req.k8s_namespace.as_deref(),
     )
@@ -605,11 +772,10 @@ pub async fn test_existing(
 ) -> AppResult<Json<TestExecutionEnvironmentResponse>> {
     require_global(auth.as_ref().map(|e| &e.0), "environment.manage")?;
 
-    let existing: ExecutionEnvironment = sqlx::query_as(
-        "SELECT id, name, kind, description, docker_host, auth_mode, credential_id, k8s_namespace, \
-                enabled, is_default, last_tested_at, last_test_ok, last_test_message, created_at, updated_at \
-         FROM execution_environments WHERE id = $1",
-    )
+    let select_sql = format!(
+        "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
+    );
+    let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
     .bind(id)
     .fetch_optional(&state.db)
     .await?
@@ -620,19 +786,32 @@ pub async fn test_existing(
         &existing.kind,
         existing.docker_host.as_deref(),
         &existing.auth_mode,
+        &existing.runtime_adapter,
         existing.credential_id,
         existing.k8s_namespace.as_deref(),
     )
     .await?;
 
+    let detected_runtime = result
+        .diagnostics
+        .as_ref()
+        .and_then(|d| d.detected_runtime.clone());
+    let details_json = result
+        .diagnostics
+        .as_ref()
+        .and_then(|d| serde_json::to_value(d).ok());
+
     sqlx::query(
         "UPDATE execution_environments \
-         SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, updated_at = now() \
+         SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
+             detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
          WHERE id = $1",
     )
     .bind(id)
     .bind(result.ok)
     .bind(&result.message)
+    .bind(&detected_runtime)
+    .bind(&details_json)
     .execute(&state.db)
     .await?;
 
@@ -697,4 +876,21 @@ pub async fn remove(
     .await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_environment_runtime_adapter_and_ssh_host_validation() {
+        assert_eq!(parse_runtime_adapter("auto").unwrap(), RuntimeAdapter::Auto);
+        assert_eq!(
+            parse_runtime_adapter("ssh_cli_podman").unwrap(),
+            RuntimeAdapter::SshCliPodman
+        );
+        assert!(parse_runtime_adapter("bash -c id").is_err());
+        assert!(parse_ssh_docker_host("ssh://root@10.240.125.113").is_ok());
+        assert!(parse_ssh_docker_host("ssh://-oProxyCommand=id@10.0.0.1").is_err());
+    }
 }

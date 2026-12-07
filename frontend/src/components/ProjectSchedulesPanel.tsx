@@ -162,21 +162,20 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '任务名称',
       dataIndex: 'name',
       key: 'name',
-      width: 145,
       render: (v: string) => (
-        <Space size={6} style={{ maxWidth: '100%' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <ClockCircleOutlined style={{ color: palette.primary, flex: 'none' }} />
-          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: 105 }}>
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ minWidth: 0 }}>
             {v}
           </Typography.Text>
-        </Space>
+        </div>
       ),
     },
     {
       title: '关联管道',
       dataIndex: 'pipeline_name',
       key: 'pipeline_name',
-      width: 145,
+      width: 125,
       render: (name: string | null | undefined, r: PipelineSchedule) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {name || r.pipeline_id.slice(0, 8)}
@@ -186,7 +185,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
     {
       title: 'Cron / 时区',
       key: 'cron',
-      width: 175,
+      width: 155,
       render: (_: unknown, r: PipelineSchedule) => (
         <div>
           <Typography.Text code>{r.cron_expr}</Typography.Text>
@@ -198,7 +197,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '目标分支',
       dataIndex: 'branch',
       key: 'branch',
-      width: 105,
+      width: 96,
       render: (b: string) => (
         <Tag bordered={false} style={{ ...tintStyle('gray'), maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {b || '默认分支'}
@@ -209,14 +208,14 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '下次执行',
       dataIndex: 'next_run_at',
       key: 'next_run_at',
-      width: 145,
+      width: 125,
       render: (v: string | null) =>
         v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm:ss')}</span> : '-',
     },
     {
       title: '最近执行',
       key: 'last_run',
-      width: 145,
+      width: 135,
       render: (_: unknown, r: PipelineSchedule) =>
         r.last_run_at ? (
           <Space size={6}>
@@ -231,7 +230,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '启用',
       dataIndex: 'enabled',
       key: 'enabled',
-      width: 68,
+      width: 64,
       render: (enabled: boolean, r: PipelineSchedule) => (
         <Switch
           size="small"
@@ -244,7 +243,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
     {
       title: '操作',
       key: 'actions',
-      width: 210,
+      width: 196,
       render: (_: unknown, r: PipelineSchedule) => (
         <Space size={4}>
           {canTriggerBuild && (

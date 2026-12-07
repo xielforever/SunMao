@@ -155,7 +155,7 @@ const Settings: React.FC = () => {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
-      width: 170,
+      width: 155,
       render: (v: string) => (
         <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -166,10 +166,13 @@ const Settings: React.FC = () => {
       title: '作用域',
       dataIndex: 'scope',
       key: 'scope',
-      width: 170,
+      width: 155,
       render: (scope: string | undefined, record: Credential) =>
         scope === 'project' ? (
-          <Tag bordered={false} style={tintStyle('blue')}>
+          <Tag
+            bordered={false}
+            style={{ ...tintStyle('blue'), maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}
+          >
             项目: {record.project_name || record.project_id?.slice(0, 8)}
           </Tag>
         ) : (
@@ -212,7 +215,7 @@ const Settings: React.FC = () => {
       title: '类型',
       dataIndex: 'cred_type',
       key: 'cred_type',
-      width: 160,
+      width: 155,
       render: (t: string) => (
         <Tag bordered={false} style={tintStyle(credTypeTones[t] || 'gray')}>
           {credTypeLabels[t] || t}
@@ -223,13 +226,13 @@ const Settings: React.FC = () => {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 155,
+      width: 145,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 245,
+      width: 255,
       render: (_: unknown, record: Credential) => {
         const canModifyThis = canManageGlobal || record.scope === 'project';
         return (
@@ -422,7 +425,7 @@ const Settings: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 1020 }}
+          scroll={{ x: 960 }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

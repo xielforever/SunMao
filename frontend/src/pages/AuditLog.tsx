@@ -86,7 +86,7 @@ const AuditLogPage: React.FC = () => {
       title: '操作',
       dataIndex: 'action',
       key: 'action',
-      width: 175,
+      width: 168,
       render: (action: string) => (
         <Tag bordered={false} style={tintStyle(getActionTone(action))}>
           {action}
@@ -96,7 +96,7 @@ const AuditLogPage: React.FC = () => {
     {
       title: '资源',
       key: 'resource',
-      width: 165,
+      width: 152,
       render: (_: unknown, record: { resource?: string; resource_id?: string | null }) => (
         <Space direction="vertical" size={0} style={{ width: '100%' }}>
           <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
@@ -155,8 +155,12 @@ const AuditLogPage: React.FC = () => {
       title: '时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 165,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm:ss')}</span>,
+      width: 185,
+      render: (v: string) => (
+        <span style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
+          {dayjs(v).format('YYYY-MM-DD HH:mm:ss')}
+        </span>
+      ),
     },
   ];
 

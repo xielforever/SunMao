@@ -267,11 +267,11 @@ const Users: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 240,
+      width: 260,
       render: (_: unknown, r: UserItem) => {
         const isSelf = currentUser?.id === r.id;
         return (
-          <Space size="small">
+          <Space size={4}>
             <Button size="small" onClick={() => openEdit(r)}>
               编辑权限
             </Button>

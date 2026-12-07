@@ -12,9 +12,13 @@ use crate::app_state::AppState;
 use crate::middleware::audit::log_audit_full;
 use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::{has_global_perm, require_global, visible_project_ids};
+use sunmao_engine::clients::docker::{
+    self, DockerAuthContext, ImageAuthPolicy, ImageProfilePlan, ImagePullPolicy,
+    RegistryBindingPlan, ResolvedAuth, RuntimeAdapter,
+};
 use sunmao_shared::dto::{
-    EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand, EnvRegistryBindingInput,
-    EnvRegistryBindingResponse, TestExecutionEnvironmentResponse, TestRegistryResponse,
+    EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand, EnvImageCheck, EnvRegistryBindingInput,
+    EnvRegistryBindingResponse, ImageProfile, TestExecutionEnvironmentResponse, TestRegistryResponse,
 };
 use sunmao_shared::error::{AppError, AppResult};
 
@@ -213,10 +217,12 @@ pub async fn append_registry_login_checks(
     let diag = result.diagnostics.get_or_insert_with(|| EnvDiagnostics {
         remote_user: None,
         remote_groups: vec![],
+        target_platform: None,
         detected_runtime: None,
         recommended_adapter: None,
         effective_adapter: None,
         checks: vec![],
+        image_checks: vec![],
         fix_commands: vec![],
     });
 
@@ -297,6 +303,891 @@ fn normalize_registry_base(raw: &str) -> String {
         trimmed.to_string()
     } else {
         format!("https://{trimmed}")
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoadedRegistryCred {
+    pub credential_id: Uuid,
+    pub credential_name: String,
+    pub registry: String,
+    pub repo_prefix: String,
+    pub auth_mode: String,
+    pub username: String,
+    pub password: String,
+    pub tls_verify: bool,
+    pub ca_cert: Option<String>,
+}
+
+/// 校验并归一化环境 `image_profile` JSONB（白名单拒绝空白/控制字符/`..`/非法策略），返回清洗后 JSONB 与规划结构体
+pub fn parse_and_validate_image_profile(
+    raw: Option<&serde_json::Value>,
+) -> AppResult<(serde_json::Value, ImageProfilePlan)> {
+    let Some(val) = raw else {
+        return Ok((serde_json::json!({}), ImageProfilePlan::default()));
+    };
+    if val.is_null() {
+        return Ok((serde_json::json!({}), ImageProfilePlan::default()));
+    }
+    let obj = val
+        .as_object()
+        .ok_or_else(|| AppError::Validation("image_profile 必须是 JSON 对象".to_string()))?;
+    if obj.is_empty() {
+        return Ok((serde_json::json!({}), ImageProfilePlan::default()));
+    }
+
+    let dto: ImageProfile = serde_json::from_value(val.clone())
+        .map_err(|e| AppError::Validation(format!("image_profile 字段格式无效: {e}")))?;
+
+    let image_auth_policy_enum =
+        docker::parse_image_auth_policy(&dto.image_auth_policy).map_err(AppError::Validation)?;
+    let pull_policy_enum =
+        docker::parse_image_pull_policy(&dto.pull_policy).map_err(AppError::Validation)?;
+
+    let clean_opt = |opt: Option<String>| -> Option<String> {
+        opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    };
+    let clean_git = clean_opt(dto.git_clone_image);
+    let clean_kaniko = clean_opt(dto.kaniko_image);
+    let clean_helm = clean_opt(dto.helm_image);
+    let clean_build = clean_opt(dto.default_build_image);
+    let clean_runtime = clean_opt(dto.default_runtime_image);
+
+    let mut clean_aliases = HashMap::new();
+    for (k, v) in dto.image_aliases {
+        let ks = k.trim().to_string();
+        let vs = v.trim().to_string();
+        if !ks.is_empty() && !vs.is_empty() {
+            clean_aliases.insert(ks, vs);
+        }
+    }
+
+    let mut clean_mirrors = HashMap::new();
+    for (k, v) in dto.registry_mirrors {
+        let host = docker::normalize_registry_host_token(&k);
+        let target = v.trim().trim_end_matches('/').to_string();
+        if !host.is_empty() && !target.is_empty() {
+            clean_mirrors.insert(host, target);
+        }
+    }
+
+    let mut seen_req = HashSet::new();
+    let mut clean_required = Vec::new();
+    for item in dto.required_images {
+        let trimmed = item.trim().to_string();
+        if !trimmed.is_empty() && seen_req.insert(trimmed.clone()) {
+            clean_required.push(trimmed);
+        }
+    }
+
+    let mut plan = ImageProfilePlan {
+        image_auth_policy: image_auth_policy_enum,
+        pull_policy: pull_policy_enum,
+        git_clone_image: clean_git,
+        kaniko_image: clean_kaniko,
+        helm_image: clean_helm,
+        default_build_image: clean_build,
+        default_runtime_image: clean_runtime,
+        image_aliases: clean_aliases,
+        registry_mirrors: clean_mirrors,
+        required_images: clean_required,
+    };
+    docker::validate_image_profile_plan(&mut plan).map_err(AppError::Validation)?;
+
+    let sanitized = ImageProfile {
+        image_auth_policy: plan.image_auth_policy.as_str().to_string(),
+        pull_policy: plan.pull_policy.as_str().to_string(),
+        git_clone_image: plan.git_clone_image.clone(),
+        kaniko_image: plan.kaniko_image.clone(),
+        helm_image: plan.helm_image.clone(),
+        default_build_image: plan.default_build_image.clone(),
+        default_runtime_image: plan.default_runtime_image.clone(),
+        image_aliases: plan.image_aliases.clone(),
+        registry_mirrors: plan.registry_mirrors.clone(),
+        required_images: plan.required_images.clone(),
+    };
+    let json_val = serde_json::to_value(&sanitized)
+        .map_err(|e| AppError::Internal(format!("序列化 image_profile 失败: {e}")))?;
+    Ok((json_val, plan))
+}
+
+/// 批量加载执行环境关联镜像仓库凭证与纯规划摘要（供诊断与预拉取复用，不回传明文给前端）
+pub(crate) async fn load_env_registry_plans_and_creds(
+    db: &sqlx::PgPool,
+    default_registry_credential_id: Option<Uuid>,
+    bindings: &[EnvRegistryBindingInput],
+) -> AppResult<(Vec<RegistryBindingPlan>, HashMap<String, LoadedRegistryCred>)> {
+    let mut ordered: Vec<(Uuid, String, i32, bool)> = Vec::new();
+    for b in bindings {
+        ordered.push((
+            b.credential_id,
+            b.repo_prefix.trim().trim_matches('/').to_string(),
+            b.priority,
+            default_registry_credential_id == Some(b.credential_id),
+        ));
+    }
+    if let Some(def_id) = default_registry_credential_id {
+        if !ordered.iter().any(|(id, _, _, _)| *id == def_id) {
+            ordered.push((def_id, String::new(), 100, true));
+        }
+    }
+    if ordered.is_empty() {
+        return Ok((vec![], HashMap::new()));
+    }
+
+    let ids: Vec<Uuid> = ordered
+        .iter()
+        .map(|(id, _, _, _)| *id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let rows: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
+        "SELECT id, name, cred_type, data FROM credentials WHERE id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await?;
+
+    let enc_key = sunmao_shared::crypto::load_encryption_key();
+    let mut by_id: HashMap<Uuid, (String, String, serde_json::Value)> = HashMap::new();
+    for (id, name, ctype, mut data) in rows {
+        if let Some(ref key) = enc_key {
+            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, key)
+                .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
+        }
+        by_id.insert(id, (name, ctype, data));
+    }
+
+    let mut plans = Vec::new();
+    let mut cred_map = HashMap::new();
+    for (cid, prefix, priority, is_default) in ordered {
+        let Some((cred_name, ctype, data)) = by_id.get(&cid) else {
+            continue;
+        };
+        if ctype != "swr_auth" && ctype != "docker_registry" {
+            continue;
+        }
+        let registry = data
+            .get("registry")
+            .and_then(|v| v.as_str())
+            .map(docker::normalize_registry_host_token)
+            .unwrap_or_default();
+        if registry.is_empty() {
+            continue;
+        }
+        let auth_mode = data
+            .get("auth_mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("credentials")
+            .to_string();
+        let username = data
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("")
+            .to_string();
+        let password = data
+            .get("password")
+            .or_else(|| data.get("token"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tls_verify = data
+            .get("tls_verify")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let ca_cert = data
+            .get("ca_cert")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let is_anonymous = auth_mode == "anonymous" || username.is_empty() || password.is_empty();
+
+        plans.push(RegistryBindingPlan {
+            credential_id: cid.to_string(),
+            credential_name: cred_name.clone(),
+            registry_host: registry.clone(),
+            repo_prefix: prefix.clone(),
+            priority,
+            is_default,
+            is_anonymous,
+        });
+        cred_map.entry(cid.to_string()).or_insert_with(|| LoadedRegistryCred {
+            credential_id: cid,
+            credential_name: cred_name.clone(),
+            registry,
+            repo_prefix: prefix,
+            auth_mode,
+            username,
+            password,
+            tls_verify,
+            ca_cert,
+        });
+    }
+
+    Ok((plans, cred_map))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestProbeOutcome {
+    Pullable(String),
+    AuthFailed(String),
+    NotFound(String),
+    RateLimited(String),
+    TlsError(String),
+    NetworkError(String),
+}
+
+fn build_registry_http_client(
+    tls_verify: bool,
+    ca_cert: Option<&str>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(timeout_secs));
+    if !tls_verify {
+        builder = builder.danger_accept_invalid_certs(true);
+    }
+    if let Some(pem) = ca_cert.map(str::trim).filter(|s| !s.is_empty()) {
+        let cert = reqwest::Certificate::from_pem(pem.as_bytes())
+            .map_err(|e| format!("自定义 CA 证书 PEM 解析失败: {e}"))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("构建 HTTP 客户端失败: {e}"))
+}
+
+fn classify_reqwest_error(registry_host: &str, err: &reqwest::Error) -> ManifestProbeOutcome {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("certificate")
+        || lower.contains("x509")
+        || lower.contains("unknown issuer")
+        || lower.contains("self-signed")
+        || lower.contains("self signed")
+        || lower.contains("tls")
+    {
+        ManifestProbeOutcome::TlsError(format!("镜像仓库 '{registry_host}' TLS 证书校验失败: {raw}"))
+    } else {
+        ManifestProbeOutcome::NetworkError(format!("无法访问镜像仓库 '{registry_host}': {raw}"))
+    }
+}
+
+async fn probe_registry_manifest(
+    norm: &docker::NormalizedImageRef,
+    cred: Option<&LoadedRegistryCred>,
+) -> ManifestProbeOutcome {
+    let tls_verify = cred.map(|c| c.tls_verify).unwrap_or(true);
+    let ca_cert = cred.and_then(|c| c.ca_cert.as_deref());
+    let client = match build_registry_http_client(tls_verify, ca_cert, 8) {
+        Ok(c) => c,
+        Err(msg) => return ManifestProbeOutcome::TlsError(msg),
+    };
+
+    let base_url = if docker::hosts_match(&norm.registry_host, "docker.io") {
+        "https://registry-1.docker.io".to_string()
+    } else {
+        normalize_registry_base(&norm.registry_host)
+    };
+    let reference = norm
+        .digest
+        .as_deref()
+        .or(norm.tag.as_deref())
+        .unwrap_or("latest");
+    let manifest_url = format!("{base_url}/v2/{}/manifests/{reference}", norm.repository);
+    let accept_val = "application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json";
+
+    let initial = match client
+        .head(&manifest_url)
+        .header(reqwest::header::ACCEPT, accept_val)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return classify_reqwest_error(&norm.registry_host, &e),
+    };
+
+    let code = initial.status().as_u16();
+    if initial.status().is_success() {
+        return ManifestProbeOutcome::Pullable(format!(
+            "仓库 Manifest 可达（HTTP {code}）"
+        ));
+    }
+
+    if code == 401 {
+        let www_auth = initial
+            .headers()
+            .get(reqwest::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let has_login = cred.is_some_and(|c| c.auth_mode != "anonymous" && !c.username.is_empty());
+
+        let retry = if let Some((realm, service, scope)) = parse_bearer_challenge(&www_auth) {
+            let mut token_req = client.get(&realm);
+            let mut query_params: Vec<(&str, String)> = Vec::new();
+            if let Some(svc) = service {
+                query_params.push(("service", svc));
+            }
+            let effective_scope = scope.unwrap_or_else(|| format!("repository:{}:pull", norm.repository));
+            query_params.push(("scope", effective_scope));
+            token_req = token_req.query(&query_params);
+            if has_login {
+                if let Some(c) = cred {
+                    token_req = token_req.basic_auth(&c.username, Some(&c.password));
+                }
+            }
+            let token_resp = match token_req.send().await {
+                Ok(r) => r,
+                Err(e) => return classify_reqwest_error(&norm.registry_host, &e),
+            };
+            if !token_resp.status().is_success() {
+                let tcode = token_resp.status().as_u16();
+                return ManifestProbeOutcome::AuthFailed(format!(
+                    "仓库 '{}' Token 鉴权失败（HTTP {tcode}）",
+                    norm.registry_host
+                ));
+            }
+            let token_json: serde_json::Value = token_resp.json().await.unwrap_or_default();
+            let bearer = token_json
+                .get("token")
+                .or_else(|| token_json.get("access_token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if bearer.is_empty() {
+                return ManifestProbeOutcome::AuthFailed(format!(
+                    "仓库 '{}' Token 响应缺少 token 字段",
+                    norm.registry_host
+                ));
+            }
+            match client
+                .head(&manifest_url)
+                .header(reqwest::header::ACCEPT, accept_val)
+                .bearer_auth(bearer)
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return classify_reqwest_error(&norm.registry_host, &e),
+            }
+        } else if has_login {
+            let c = cred.expect("has_login checked");
+            match client
+                .head(&manifest_url)
+                .header(reqwest::header::ACCEPT, accept_val)
+                .basic_auth(&c.username, Some(&c.password))
+                .send()
+                .await
+            {
+                Ok(r) => r,
+                Err(e) => return classify_reqwest_error(&norm.registry_host, &e),
+            }
+        } else {
+            return ManifestProbeOutcome::AuthFailed(format!(
+                "仓库 '{}' 需要登录凭证（HTTP 401）",
+                norm.registry_host
+            ));
+        };
+
+        let retry_code = retry.status().as_u16();
+        if retry.status().is_success() {
+            return ManifestProbeOutcome::Pullable(format!(
+                "仓库 Manifest 与鉴权可达（HTTP {retry_code}）"
+            ));
+        }
+        return match retry_code {
+            401 | 403 => ManifestProbeOutcome::AuthFailed(format!(
+                "仓库 '{}' 鉴权未通过或无拉取权限（HTTP {retry_code}）",
+                norm.registry_host
+            )),
+            404 => ManifestProbeOutcome::NotFound(format!(
+                "仓库 '{}' 中未找到镜像 Manifest（HTTP 404）",
+                norm.registry_host
+            )),
+            429 => ManifestProbeOutcome::RateLimited(format!(
+                "仓库 '{}' 请求限流（HTTP 429）",
+                norm.registry_host
+            )),
+            _ => ManifestProbeOutcome::NetworkError(format!(
+                "仓库 '{}' Manifest 探测返回 HTTP {retry_code}",
+                norm.registry_host
+            )),
+        };
+    }
+
+    match code {
+        403 => ManifestProbeOutcome::AuthFailed(format!(
+            "仓库 '{}' 访问被拒绝（HTTP 403）",
+            norm.registry_host
+        )),
+        404 => ManifestProbeOutcome::NotFound(format!(
+            "仓库 '{}' 中未找到镜像 Manifest（HTTP 404）",
+            norm.registry_host
+        )),
+        429 => ManifestProbeOutcome::RateLimited(format!(
+            "仓库 '{}' 请求限流（HTTP 429）",
+            norm.registry_host
+        )),
+        _ => ManifestProbeOutcome::NetworkError(format!(
+            "仓库 '{}' Manifest 探测返回异常 HTTP {code}",
+            norm.registry_host
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageFixReason {
+    OfflineMissing,
+    TlsCert,
+    Auth,
+    NotFound,
+    RateLimited,
+    Network,
+}
+
+pub(crate) fn build_image_fix_commands(
+    env_kind: &str,
+    adapter: Option<&str>,
+    remote_user: Option<&str>,
+    target_platform: Option<&str>,
+    original_image: &str,
+    effective_image: &str,
+    registry_host: &str,
+    reason: ImageFixReason,
+) -> Vec<EnvFixCommand> {
+    let platform = target_platform
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linux/amd64");
+    let adapter_lower = adapter
+        .map(|a| a.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_podman = adapter_lower.contains("podman");
+    let runtime_bin = if is_podman { "podman" } else { "docker" };
+    let is_rootless = is_podman
+        && !adapter_lower.contains("sudo")
+        && remote_user
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .is_some_and(|u| u != "root");
+
+    let mut cmds = Vec::new();
+    let offline_export_cmd = format!(
+        "# 1. 在联网机器按目标架构拉取并导出\ndocker pull --platform {platform} {original_image}\ndocker save -o sunmao-image.tar {original_image}\n# 2. 拷贝到目标节点导入\n{runtime_bin} load -i sunmao-image.tar"
+    );
+
+    if env_kind == "kubernetes" {
+        if matches!(reason, ImageFixReason::Auth) {
+            cmds.push(EnvFixCommand {
+                title: "在 K8s 目标命名空间配置 imagePullSecret".to_string(),
+                command: format!(
+                    "kubectl create secret docker-registry regcred \\\n  --docker-server={registry_host} \\\n  --docker-username=<USER> --docker-password=<PASS> -n <NAMESPACE>"
+                ),
+            });
+        }
+        cmds.push(EnvFixCommand {
+            title: "验证 K8s 节点侧镜像拉取或预加载".to_string(),
+            command: format!(
+                "# 在联网环境验证 Manifest 并按节点架构导出：\ndocker manifest inspect {effective_image}\ndocker pull --platform {platform} {effective_image}"
+            ),
+        });
+        return cmds;
+    }
+
+    match reason {
+        ImageFixReason::OfflineMissing => {
+            cmds.push(EnvFixCommand {
+                title: format!("按目标架构 {platform} 离线导出并导入镜像"),
+                command: offline_export_cmd,
+            });
+        }
+        ImageFixReason::TlsCert => {
+            if is_podman {
+                let (certs_dir, registries_conf) = if is_rootless {
+                    (
+                        format!("~/.config/containers/certs.d/{registry_host}/ca.crt"),
+                        "~/.config/containers/registries.conf",
+                    )
+                } else {
+                    (
+                        format!("/etc/containers/certs.d/{registry_host}/ca.crt"),
+                        "/etc/containers/registries.conf",
+                    )
+                };
+                cmds.push(EnvFixCommand {
+                    title: if is_rootless {
+                        "配置 Podman Rootless CA 证书与 registries.conf"
+                    } else {
+                        "配置 Podman Rootful CA 证书与 registries.conf"
+                    }
+                    .to_string(),
+                    command: format!(
+                        "mkdir -p $(dirname {certs_dir}) && cp registry-ca.crt {certs_dir}\n# 若需自签/Mirror 重写，检查 {registries_conf} 中 [[registry]] 配置：\n# [[registry]]\n# location = \"{registry_host}\"\n# insecure = true"
+                    ),
+                });
+            } else {
+                cmds.push(EnvFixCommand {
+                    title: "安装 Docker 私有仓库 CA 证书".to_string(),
+                    command: format!(
+                        "sudo mkdir -p /etc/docker/certs.d/{registry_host}\nsudo cp registry-ca.crt /etc/docker/certs.d/{registry_host}/ca.crt"
+                    ),
+                });
+            }
+            cmds.push(EnvFixCommand {
+                title: format!("或改用离线导入（{platform}）"),
+                command: offline_export_cmd,
+            });
+        }
+        ImageFixReason::Auth => {
+            cmds.push(EnvFixCommand {
+                title: "检查环境关联凭证或配置节点显式凭证".to_string(),
+                command: format!(
+                    "printf '%s\\n' \"<PASSWORD>\" | {runtime_bin} login {registry_host} -u <USERNAME> --password-stdin && {runtime_bin} pull {effective_image}"
+                ),
+            });
+        }
+        ImageFixReason::NotFound => {
+            cmds.push(EnvFixCommand {
+                title: "核对镜像名称、Tag 与 registry_mirrors / image_aliases 映射".to_string(),
+                command: format!("{runtime_bin} pull {effective_image}"),
+            });
+        }
+        ImageFixReason::RateLimited => {
+            cmds.push(EnvFixCommand {
+                title: "配置 registry_mirrors 内网加速镜像或关联仓库认证凭证".to_string(),
+                command: offline_export_cmd,
+            });
+        }
+        ImageFixReason::Network => {
+            cmds.push(EnvFixCommand {
+                title: "排查宿主机到仓库网络，或使用离线包导入".to_string(),
+                command: offline_export_cmd,
+            });
+        }
+    }
+
+    cmds
+}
+
+pub(crate) fn collect_preflight_images(profile: &ImageProfilePlan) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in profile
+        .required_images
+        .iter()
+        .chain(profile.git_clone_image.iter())
+        .chain(profile.kaniko_image.iter())
+        .chain(profile.helm_image.iter())
+        .chain(profile.default_build_image.iter())
+        .chain(profile.default_runtime_image.iter())
+    {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= 20 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// 在宿主机连通性与仓库凭据探测之后，追加 4 态镜像可用性预检（`READY` / `PULLABLE` / `ACTION_REQUIRED` / `SKIPPED`）
+pub async fn append_image_preflight_checks(
+    db: &sqlx::PgPool,
+    result: &mut TestExecutionEnvironmentResponse,
+    kind: &str,
+    docker_host: Option<&str>,
+    auth_ctx: Option<&DockerAuthContext>,
+    runtime_adapter: &str,
+    default_registry_credential_id: Option<Uuid>,
+    bindings: &[EnvRegistryBindingInput],
+    profile: &ImageProfilePlan,
+) {
+    let target_images = collect_preflight_images(profile);
+    if target_images.is_empty() {
+        return;
+    }
+
+    let (binding_plans, cred_map) =
+        match load_env_registry_plans_and_creds(db, default_registry_credential_id, bindings).await {
+            Ok(v) => v,
+            Err(e) => {
+                let diag = result.diagnostics.get_or_insert_with(|| EnvDiagnostics {
+                    remote_user: None,
+                    remote_groups: vec![],
+                    target_platform: None,
+                    detected_runtime: None,
+                    recommended_adapter: None,
+                    effective_adapter: None,
+                    checks: vec![],
+                    image_checks: vec![],
+                    fix_commands: vec![],
+                });
+                diag.image_checks.push(EnvImageCheck {
+                    image: target_images[0].clone(),
+                    resolved_image: target_images[0].clone(),
+                    status: "SKIPPED".to_string(),
+                    credential_name: None,
+                    detail: format!("加载环境关联仓库凭证失败：{e}"),
+                    fix_commands: vec![],
+                });
+                return;
+            }
+        };
+
+    let diag = result.diagnostics.get_or_insert_with(|| EnvDiagnostics {
+        remote_user: None,
+        remote_groups: vec![],
+        target_platform: None,
+        detected_runtime: None,
+        recommended_adapter: None,
+        effective_adapter: None,
+        checks: vec![],
+        image_checks: vec![],
+        fix_commands: vec![],
+    });
+    let target_platform = diag.target_platform.clone();
+    let remote_user = diag.remote_user.clone();
+    let effective_adapter_str = diag
+        .effective_adapter
+        .as_deref()
+        .unwrap_or(runtime_adapter)
+        .to_string();
+    let adapter_enum = docker::parse_runtime_adapter(&effective_adapter_str).unwrap_or(RuntimeAdapter::DockerSocket);
+
+    let mut resolved_items: Vec<(String, Result<docker::ResolvedImage, String>)> = Vec::with_capacity(target_images.len());
+    for raw in &target_images {
+        let res = docker::resolve_image(raw, None, None, profile, &binding_plans);
+        resolved_items.push((raw.clone(), res));
+    }
+
+    if kind == "host" || !result.ok {
+        let reason = if kind == "host" {
+            "Host 直接执行环境不使用容器镜像".to_string()
+        } else {
+            "执行环境连通性尚未就绪，跳过镜像预检".to_string()
+        };
+        for (raw, res) in resolved_items {
+            let (effective, cred_label) = match res {
+                Ok(r) => (
+                    r.effective_image.clone(),
+                    r.auth.credential_label().map(str::to_string),
+                ),
+                Err(_) => (raw.clone(), None),
+            };
+            diag.image_checks.push(EnvImageCheck {
+                image: raw,
+                resolved_image: effective,
+                status: "SKIPPED".to_string(),
+                credential_name: cred_label,
+                detail: reason.clone(),
+                fix_commands: vec![],
+            });
+        }
+        return;
+    }
+
+    let is_offline = profile.pull_policy == ImagePullPolicy::Never
+        || profile.image_auth_policy == ImageAuthPolicy::LocalOnly;
+
+    if kind == "kubernetes" {
+        for (raw, res) in resolved_items {
+            let resolved = match res {
+                Ok(r) => r,
+                Err(err) => {
+                    diag.image_checks.push(EnvImageCheck {
+                        image: raw.clone(),
+                        resolved_image: raw,
+                        status: "ACTION_REQUIRED".to_string(),
+                        credential_name: None,
+                        detail: err,
+                        fix_commands: vec![],
+                    });
+                    continue;
+                }
+            };
+            let cred_label = resolved.auth.credential_label().map(str::to_string);
+            if is_offline {
+                diag.image_checks.push(EnvImageCheck {
+                    image: resolved.original_image,
+                    resolved_image: resolved.effective_image,
+                    status: "SKIPPED".to_string(),
+                    credential_name: cred_label,
+                    detail: "K8s 节点本地镜像缓存无法从控制面直接探测；离线/local_only 模式请确认 Worker 节点已预加载该镜像".to_string(),
+                    fix_commands: vec![],
+                });
+                continue;
+            }
+            let matched_cred = match &resolved.auth {
+                ResolvedAuth::EnvBinding { credential_id, .. } => cred_map.get(credential_id),
+                _ => None,
+            };
+            match probe_registry_manifest(&resolved.normalized_effective, matched_cred).await {
+                ManifestProbeOutcome::Pullable(msg) => {
+                    diag.image_checks.push(EnvImageCheck {
+                        image: resolved.original_image,
+                        resolved_image: resolved.effective_image,
+                        status: "PULLABLE".to_string(),
+                        credential_name: cred_label,
+                        detail: format!("{msg}（K8s 节点实际拉取仍依赖集群网络/CA 与 ImagePullSecret）"),
+                        fix_commands: vec![],
+                    });
+                }
+                other => {
+                    let (reason, msg) = match other {
+                        ManifestProbeOutcome::AuthFailed(m) => (ImageFixReason::Auth, m),
+                        ManifestProbeOutcome::NotFound(m) => (ImageFixReason::NotFound, m),
+                        ManifestProbeOutcome::RateLimited(m) => (ImageFixReason::RateLimited, m),
+                        ManifestProbeOutcome::TlsError(m) => (ImageFixReason::TlsCert, m),
+                        ManifestProbeOutcome::NetworkError(m) => (ImageFixReason::Network, m),
+                        ManifestProbeOutcome::Pullable(_) => unreachable!(),
+                    };
+                    let fixes = build_image_fix_commands(
+                        kind,
+                        None,
+                        None,
+                        target_platform.as_deref(),
+                        &resolved.original_image,
+                        &resolved.effective_image,
+                        &resolved.normalized_effective.registry_host,
+                        reason,
+                    );
+                    diag.image_checks.push(EnvImageCheck {
+                        image: resolved.original_image,
+                        resolved_image: resolved.effective_image,
+                        status: "ACTION_REQUIRED".to_string(),
+                        credential_name: cred_label,
+                        detail: msg,
+                        fix_commands: fixes,
+                    });
+                }
+            }
+        }
+        return;
+    }
+
+    // local_docker / remote_docker: batch local inspect first
+    let mut valid_indices: Vec<usize> = Vec::new();
+    let mut candidate_groups: Vec<Vec<String>> = Vec::new();
+    for (idx, (_, res)) in resolved_items.iter().enumerate() {
+        if let Ok(r) = res {
+            valid_indices.push(idx);
+            candidate_groups.push(r.local_candidates.clone());
+        }
+    }
+
+    let local_hits: Vec<Option<String>> = if candidate_groups.is_empty() {
+        vec![]
+    } else {
+        docker::inspect_local_images(docker_host, auth_ctx, adapter_enum, &candidate_groups)
+            .await
+            .unwrap_or_else(|_| vec![None; candidate_groups.len()])
+    };
+    let mut hit_by_idx: HashMap<usize, Option<String>> = HashMap::new();
+    for (pos, orig_idx) in valid_indices.into_iter().enumerate() {
+        hit_by_idx.insert(orig_idx, local_hits.get(pos).cloned().unwrap_or(None));
+    }
+
+    for (idx, (raw, res)) in resolved_items.into_iter().enumerate() {
+        let resolved = match res {
+            Ok(r) => r,
+            Err(err) => {
+                diag.image_checks.push(EnvImageCheck {
+                    image: raw.clone(),
+                    resolved_image: raw,
+                    status: "ACTION_REQUIRED".to_string(),
+                    credential_name: None,
+                    detail: err,
+                    fix_commands: vec![],
+                });
+                continue;
+            }
+        };
+        let cred_label = resolved.auth.credential_label().map(str::to_string);
+        if let Some(Some(hit)) = hit_by_idx.get(&idx) {
+            diag.image_checks.push(EnvImageCheck {
+                image: resolved.original_image,
+                resolved_image: resolved.effective_image,
+                status: "READY".to_string(),
+                credential_name: cred_label,
+                detail: format!("宿主机本地已缓存（命中: {hit}）"),
+                fix_commands: vec![],
+            });
+            continue;
+        }
+
+        if is_offline {
+            let fixes = build_image_fix_commands(
+                kind,
+                Some(&effective_adapter_str),
+                remote_user.as_deref(),
+                target_platform.as_deref(),
+                &resolved.original_image,
+                &resolved.effective_image,
+                &resolved.normalized_effective.registry_host,
+                ImageFixReason::OfflineMissing,
+            );
+            diag.image_checks.push(EnvImageCheck {
+                image: resolved.original_image,
+                resolved_image: resolved.effective_image,
+                status: "ACTION_REQUIRED".to_string(),
+                credential_name: cred_label,
+                detail: format!(
+                    "离线/local_only 策略下宿主机缺少本地镜像（已检查: {}）",
+                    resolved.local_candidates.join(", ")
+                ),
+                fix_commands: fixes,
+            });
+            continue;
+        }
+
+        let matched_cred = match &resolved.auth {
+            ResolvedAuth::EnvBinding { credential_id, .. } => cred_map.get(credential_id),
+            _ => None,
+        };
+        match probe_registry_manifest(&resolved.normalized_effective, matched_cred).await {
+            ManifestProbeOutcome::Pullable(msg) => {
+                diag.image_checks.push(EnvImageCheck {
+                    image: resolved.original_image,
+                    resolved_image: resolved.effective_image,
+                    status: "PULLABLE".to_string(),
+                    credential_name: cred_label,
+                    detail: format!("宿主机尚未缓存；{msg}（可在构建时按需拉取或点击预拉取）"),
+                    fix_commands: vec![],
+                });
+            }
+            other => {
+                let (reason, msg) = match other {
+                    ManifestProbeOutcome::AuthFailed(m) => (ImageFixReason::Auth, m),
+                    ManifestProbeOutcome::NotFound(m) => (ImageFixReason::NotFound, m),
+                    ManifestProbeOutcome::RateLimited(m) => (ImageFixReason::RateLimited, m),
+                    ManifestProbeOutcome::TlsError(m) => (ImageFixReason::TlsCert, m),
+                    ManifestProbeOutcome::NetworkError(m) => (ImageFixReason::Network, m),
+                    ManifestProbeOutcome::Pullable(_) => unreachable!(),
+                };
+                let fixes = build_image_fix_commands(
+                    kind,
+                    Some(&effective_adapter_str),
+                    remote_user.as_deref(),
+                    target_platform.as_deref(),
+                    &resolved.original_image,
+                    &resolved.effective_image,
+                    &resolved.normalized_effective.registry_host,
+                    reason,
+                );
+                diag.image_checks.push(EnvImageCheck {
+                    image: resolved.original_image,
+                    resolved_image: resolved.effective_image,
+                    status: "ACTION_REQUIRED".to_string(),
+                    credential_name: cred_label,
+                    detail: msg,
+                    fix_commands: fixes,
+                });
+            }
+        }
     }
 }
 
@@ -618,5 +1509,88 @@ mod tests {
     fn test_normalize_registry_base_adds_https() {
         assert_eq!(normalize_registry_base("ghcr.io/"), "https://ghcr.io");
         assert_eq!(normalize_registry_base("http://10.0.0.5:5000/"), "http://10.0.0.5:5000");
+    }
+
+    #[test]
+    fn test_parse_and_validate_image_profile_sanitizes_and_rejects_invalid() {
+        let (empty_val, empty_plan) = parse_and_validate_image_profile(None).expect("empty ok");
+        assert_eq!(empty_val, serde_json::json!({}));
+        assert_eq!(empty_plan.pull_policy, ImagePullPolicy::IfNotPresent);
+
+        let valid = serde_json::json!({
+            "image_auth_policy": "explicit",
+            "pull_policy": "never",
+            "git_clone_image": "  harbor.corp/ci/git:v2  ",
+            "registry_mirrors": {
+                "https://Docker.io/": "harbor.corp/dockerhub-cache/"
+            },
+            "image_aliases": {
+                "alpine:3.19": "harbor.corp/base/alpine:3.19"
+            },
+            "required_images": ["nginx:alpine", "nginx:alpine", "  "]
+        });
+        let (sanitized, plan) = parse_and_validate_image_profile(Some(&valid)).expect("valid profile");
+        assert_eq!(plan.image_auth_policy, ImageAuthPolicy::Explicit);
+        assert_eq!(plan.pull_policy, ImagePullPolicy::Never);
+        assert_eq!(plan.git_clone_image.as_deref(), Some("harbor.corp/ci/git:v2"));
+        assert_eq!(plan.required_images, vec!["nginx:alpine"]);
+        assert_eq!(
+            sanitized["registry_mirrors"]["docker.io"].as_str(),
+            Some("harbor.corp/dockerhub-cache")
+        );
+
+        let bad_policy = serde_json::json!({ "image_auth_policy": "magic" });
+        assert!(parse_and_validate_image_profile(Some(&bad_policy)).is_err());
+
+        let bad_injection = serde_json::json!({ "kaniko_image": "alpine:3.19;rm -rf /" });
+        assert!(parse_and_validate_image_profile(Some(&bad_injection)).is_err());
+    }
+
+    #[test]
+    fn test_build_image_fix_commands_covers_platform_and_podman_ca_paths() {
+        let offline = build_image_fix_commands(
+            "remote_docker",
+            Some("ssh_cli_docker"),
+            Some("ubuntu"),
+            Some("linux/arm64"),
+            "nginx:alpine",
+            "harbor.corp/cache/nginx:alpine",
+            "harbor.corp",
+            ImageFixReason::OfflineMissing,
+        );
+        assert_eq!(offline.len(), 1);
+        assert!(offline[0].command.contains("docker pull --platform linux/arm64 nginx:alpine"));
+        assert!(offline[0].command.contains("docker load -i sunmao-image.tar"));
+
+        let rootless_podman_tls = build_image_fix_commands(
+            "remote_docker",
+            Some("ssh_cli_podman"),
+            Some("deployer"),
+            Some("linux/amd64"),
+            "nginx:alpine",
+            "harbor.corp:8443/lib/nginx:alpine",
+            "harbor.corp:8443",
+            ImageFixReason::TlsCert,
+        );
+        assert!(rootless_podman_tls[0]
+            .command
+            .contains("~/.config/containers/certs.d/harbor.corp:8443/ca.crt"));
+        assert!(rootless_podman_tls[0]
+            .command
+            .contains("~/.config/containers/registries.conf"));
+
+        let rootful_podman_tls = build_image_fix_commands(
+            "remote_docker",
+            Some("ssh_cli_podman"),
+            Some("root"),
+            Some("linux/amd64"),
+            "nginx:alpine",
+            "harbor.corp/lib/nginx:alpine",
+            "harbor.corp",
+            ImageFixReason::TlsCert,
+        );
+        assert!(rootful_podman_tls[0]
+            .command
+            .contains("/etc/containers/certs.d/harbor.corp/ca.crt"));
     }
 }

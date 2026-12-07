@@ -625,6 +625,96 @@ pub struct UpdateExecutionEnvironmentRequest {
     pub is_default: Option<bool>,
 }
 
+/// 执行环境镜像治理配置 (`image_profile` JSONB 结构)
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageProfile {
+    #[serde(default = "default_image_auth_policy")]
+    pub image_auth_policy: String,
+    #[serde(default = "default_image_pull_policy")]
+    pub pull_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_clone_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kaniko_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helm_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_build_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_runtime_image: Option<String>,
+    #[serde(default)]
+    pub image_aliases: HashMap<String, String>,
+    #[serde(default)]
+    pub registry_mirrors: HashMap<String, String>,
+    #[serde(default)]
+    pub required_images: Vec<String>,
+}
+
+fn default_image_auth_policy() -> String {
+    "auto_by_domain".to_string()
+}
+
+fn default_image_pull_policy() -> String {
+    "if_not_present".to_string()
+}
+
+impl Default for ImageProfile {
+    fn default() -> Self {
+        Self {
+            image_auth_policy: default_image_auth_policy(),
+            pull_policy: default_image_pull_policy(),
+            git_clone_image: None,
+            kaniko_image: None,
+            helm_image: None,
+            default_build_image: None,
+            default_runtime_image: None,
+            image_aliases: HashMap::new(),
+            registry_mirrors: HashMap::new(),
+            required_images: Vec::new(),
+        }
+    }
+}
+
+/// 镜像预检单项结果（独立于宿主机 `checks`，支持 READY/PULLABLE/ACTION_REQUIRED/SKIPPED）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvImageCheck {
+    pub image: String,
+    pub resolved_image: String,
+    /// `READY` | `PULLABLE` | `ACTION_REQUIRED` | `SKIPPED`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+    pub detail: String,
+    #[serde(default)]
+    pub fix_commands: Vec<EnvFixCommand>,
+}
+
+/// 预拉取缺失镜像请求
+#[derive(Debug, Default, Deserialize)]
+pub struct PrepullImagesRequest {
+    #[serde(default)]
+    pub images: Vec<String>,
+}
+
+/// 预拉取缺失镜像单项结果
+#[derive(Debug, Clone, Serialize)]
+pub struct PrepullImageItemResult {
+    pub image: String,
+    pub resolved_image: String,
+    pub ok: bool,
+    pub message: String,
+}
+
+/// 预拉取缺失镜像响应
+#[derive(Debug, Serialize)]
+pub struct PrepullImagesResponse {
+    pub ok: bool,
+    pub message: String,
+    pub results: Vec<PrepullImageItemResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<EnvDiagnostics>,
+}
+
 /// 测试执行环境连通性请求（支持保存前草稿测试）
 #[derive(Debug, Deserialize)]
 pub struct TestExecutionEnvironmentRequest {
@@ -639,6 +729,8 @@ pub struct TestExecutionEnvironmentRequest {
     pub default_registry_credential_id: Option<Uuid>,
     #[serde(default)]
     pub registries: Vec<EnvRegistryBindingInput>,
+    #[serde(default)]
+    pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
 }
 
@@ -665,11 +757,15 @@ pub struct EnvDiagnostics {
     pub remote_user: Option<String>,
     #[serde(default)]
     pub remote_groups: Vec<String>,
+    #[serde(default)]
+    pub target_platform: Option<String>,
     pub detected_runtime: Option<String>,
     pub recommended_adapter: Option<String>,
     pub effective_adapter: Option<String>,
     #[serde(default)]
     pub checks: Vec<EnvDiagnosticCheck>,
+    #[serde(default)]
+    pub image_checks: Vec<EnvImageCheck>,
     #[serde(default)]
     pub fix_commands: Vec<EnvFixCommand>,
 }

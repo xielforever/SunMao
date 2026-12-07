@@ -4,26 +4,30 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
+use std::collections::HashSet;
 use sunmao_engine::clients::docker::{
-    local_docker_available, parse_runtime_adapter, parse_ssh_docker_host, probe_docker_version,
-    probe_remote_ssh_runtime, redact_docker_host, DockerAuthContext, DockerAuthMaterial,
-    RuntimeAdapter,
+    local_docker_available, normalize_target_platform, parse_auth_mode, parse_runtime_adapter,
+    parse_ssh_docker_host, probe_docker_version, probe_remote_ssh_runtime, pull_image_on_target,
+    redact_docker_host, resolve_image, DockerAuthContext, DockerAuthMaterial, ImageAuthPolicy,
+    ImageProfilePlan, ImagePullPolicy, ResolvedAuth, RuntimeAdapter,
 };
 use sunmao_engine::clients::kubernetes::KubeClient;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::handlers::registry_probe::{
-    append_registry_login_checks, fetch_env_registries_map, sync_env_registries,
-    validate_registry_bindings,
+    append_image_preflight_checks, append_registry_login_checks, collect_preflight_images,
+    fetch_env_registries_map, load_env_registry_plans_and_creds, parse_and_validate_image_profile,
+    sync_env_registries, validate_registry_bindings,
 };
 use crate::middleware::audit::log_audit;
 use crate::middleware::auth::AuthUser;
 use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{
     CreateExecutionEnvironmentRequest, EnvDiagnosticCheck, EnvDiagnostics,
-    EnvRegistryBindingResponse, ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse,
-    TestExecutionEnvironmentRequest, TestExecutionEnvironmentResponse,
+    EnvRegistryBindingInput, EnvRegistryBindingResponse, ExecutionCapabilitiesResponse,
+    ExecutionEnvironmentResponse, PrepullImageItemResult, PrepullImagesRequest,
+    PrepullImagesResponse, TestExecutionEnvironmentRequest, TestExecutionEnvironmentResponse,
     UpdateExecutionEnvironmentRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
@@ -330,9 +334,7 @@ pub async fn create(
         &req.registries,
     )
     .await?;
-    let image_profile = req
-        .image_profile
-        .unwrap_or_else(|| serde_json::json!({}));
+    let (image_profile, _) = parse_and_validate_image_profile(req.image_profile.as_ref())?;
 
     let mut tx = state.db.begin().await?;
     if req.is_default {
@@ -456,9 +458,11 @@ pub async fn update(
         req.default_registry_credential_id
             .or(existing.default_registry_credential_id)
     };
-    let new_image_profile = req
-        .image_profile
-        .unwrap_or_else(|| existing.image_profile.clone());
+    let (new_image_profile, _) = if let Some(ref raw_prof) = req.image_profile {
+        parse_and_validate_image_profile(Some(raw_prof))?
+    } else {
+        parse_and_validate_image_profile(Some(&existing.image_profile))?
+    };
     let new_ns_in = req.k8s_namespace.or_else(|| existing.k8s_namespace.clone());
     let new_enabled = req.enabled.unwrap_or(existing.enabled);
     let new_is_default = req.is_default.unwrap_or(existing.is_default);
@@ -569,10 +573,12 @@ fn simple_diagnostics(
     detail: &str,
     detected_runtime: Option<String>,
     adapter: Option<&str>,
+    target_platform: Option<String>,
 ) -> EnvDiagnostics {
     EnvDiagnostics {
         remote_user: None,
         remote_groups: vec![],
+        target_platform,
         detected_runtime,
         recommended_adapter: adapter.map(str::to_string),
         effective_adapter: if ok { adapter.map(str::to_string) } else { None },
@@ -582,11 +588,12 @@ fn simple_diagnostics(
             status: if ok { "ok" } else { "fail" }.to_string(),
             detail: detail.to_string(),
         }],
+        image_checks: vec![],
         fix_commands: vec![],
     }
 }
 
-async fn run_connectivity_probe(
+async fn run_connectivity_probe_with_auth(
     state: &AppState,
     kind: &str,
     docker_host: Option<&str>,
@@ -594,7 +601,12 @@ async fn run_connectivity_probe(
     runtime_adapter: &str,
     credential_id: Option<Uuid>,
     k8s_namespace: Option<&str>,
-) -> AppResult<TestExecutionEnvironmentResponse> {
+) -> AppResult<(
+    TestExecutionEnvironmentResponse,
+    Option<String>,
+    Option<DockerAuthContext>,
+    String,
+)> {
     let (host, mode, adapter_norm, cred_id, k8s_ns) = validate_env_config(
         &state.db,
         kind,
@@ -608,43 +620,50 @@ async fn run_connectivity_probe(
     let requested_adapter = parse_runtime_adapter(&adapter_norm).unwrap_or(RuntimeAdapter::Auto);
 
     match kind {
-        "local_docker" => match probe_docker_version(None, None).await {
-            Ok(ver) => {
-                let msg = format!("本机 Docker 连接成功 (Server {ver})");
-                Ok(TestExecutionEnvironmentResponse {
-                    ok: true,
-                    message: msg.clone(),
-                    version: Some(ver.clone()),
-                    diagnostics: Some(simple_diagnostics(
-                        true,
-                        "docker",
-                        "本地 Docker",
-                        &msg,
-                        Some(format!("docker {ver}")),
-                        Some("docker_socket"),
-                    )),
-                })
-            }
-            Err(err) => {
-                let msg = format!("本机 Docker 不可用：{err}");
-                Ok(TestExecutionEnvironmentResponse {
-                    ok: false,
-                    message: msg.clone(),
-                    version: None,
-                    diagnostics: Some(simple_diagnostics(
-                        false,
-                        "docker",
-                        "本地 Docker",
-                        &msg,
-                        None,
-                        None,
-                    )),
-                })
-            }
-        },
+        "local_docker" => {
+            let auth_ctx = DockerAuthContext::from_material(DockerAuthMaterial::LocalConfig).ok();
+            let platform = Some(normalize_target_platform(std::env::consts::ARCH));
+            let res = match probe_docker_version(None, auth_ctx.as_ref()).await {
+                Ok(ver) => {
+                    let msg = format!("本机 Docker 连接成功 (Server {ver})");
+                    TestExecutionEnvironmentResponse {
+                        ok: true,
+                        message: msg.clone(),
+                        version: Some(ver.clone()),
+                        diagnostics: Some(simple_diagnostics(
+                            true,
+                            "docker",
+                            "本地 Docker",
+                            &msg,
+                            Some(format!("docker {ver}")),
+                            Some("docker_socket"),
+                            platform,
+                        )),
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("本机 Docker 不可用：{err}");
+                    TestExecutionEnvironmentResponse {
+                        ok: false,
+                        message: msg.clone(),
+                        version: None,
+                        diagnostics: Some(simple_diagnostics(
+                            false,
+                            "docker",
+                            "本地 Docker",
+                            &msg,
+                            None,
+                            None,
+                            platform,
+                        )),
+                    }
+                }
+            };
+            Ok((res, None, auth_ctx, "docker_socket".to_string()))
+        }
         "remote_docker" => {
             let auth_ctx = if mode == "none" {
-                None
+                DockerAuthContext::from_material(DockerAuthMaterial::LocalConfig).ok()
             } else {
                 let cid = cred_id.expect("validated credential_id");
                 let data = load_decrypted_credential_data(&state.db, cid).await?;
@@ -662,19 +681,25 @@ async fn run_connectivity_probe(
                             || client_key.trim().is_empty()
                         {
                             let msg = "TLS 凭证缺少 ca_cert / client_cert / client_key".to_string();
-                            return Ok(TestExecutionEnvironmentResponse {
-                                ok: false,
-                                message: msg.clone(),
-                                version: None,
-                                diagnostics: Some(simple_diagnostics(
-                                    false,
-                                    "credential",
-                                    "TLS 凭证",
-                                    &msg,
-                                    None,
-                                    None,
-                                )),
-                            });
+                            return Ok((
+                                TestExecutionEnvironmentResponse {
+                                    ok: false,
+                                    message: msg.clone(),
+                                    version: None,
+                                    diagnostics: Some(simple_diagnostics(
+                                        false,
+                                        "credential",
+                                        "TLS 凭证",
+                                        &msg,
+                                        None,
+                                        None,
+                                        None,
+                                    )),
+                                },
+                                host,
+                                None,
+                                adapter_norm,
+                            ));
                         }
                         DockerAuthMaterial::Tls {
                             ca_cert,
@@ -689,19 +714,25 @@ async fn run_connectivity_probe(
                             .to_string();
                         if private_key.trim().is_empty() {
                             let msg = "SSH 凭证缺少 private_key".to_string();
-                            return Ok(TestExecutionEnvironmentResponse {
-                                ok: false,
-                                message: msg.clone(),
-                                version: None,
-                                diagnostics: Some(simple_diagnostics(
-                                    false,
-                                    "credential",
-                                    "SSH 凭证",
-                                    &msg,
-                                    None,
-                                    None,
-                                )),
-                            });
+                            return Ok((
+                                TestExecutionEnvironmentResponse {
+                                    ok: false,
+                                    message: msg.clone(),
+                                    version: None,
+                                    diagnostics: Some(simple_diagnostics(
+                                        false,
+                                        "credential",
+                                        "SSH 凭证",
+                                        &msg,
+                                        None,
+                                        None,
+                                        None,
+                                    )),
+                                },
+                                host,
+                                None,
+                                adapter_norm,
+                            ));
                         }
                         let passphrase = data["passphrase"].as_str().map(str::to_string);
                         DockerAuthMaterial::Ssh {
@@ -713,24 +744,30 @@ async fn run_connectivity_probe(
                 };
                 Some(DockerAuthContext::from_material(material).map_err(|e| AppError::Internal(e.to_string()))?)
             };
-            let host_str = host.as_deref().unwrap_or_default();
+            let host_str = host.as_deref().unwrap_or_default().to_string();
             if mode == "ssh" {
                 let outcome =
-                    probe_remote_ssh_runtime(host_str, auth_ctx.as_ref(), requested_adapter).await;
-                return Ok(TestExecutionEnvironmentResponse {
+                    probe_remote_ssh_runtime(&host_str, auth_ctx.as_ref(), requested_adapter).await;
+                let effective = outcome
+                    .diagnostics
+                    .effective_adapter
+                    .clone()
+                    .unwrap_or_else(|| adapter_norm.clone());
+                let res = TestExecutionEnvironmentResponse {
                     ok: outcome.ok,
                     message: outcome.message,
                     version: outcome.version,
                     diagnostics: Some(outcome.diagnostics),
-                });
+                };
+                return Ok((res, host, auth_ctx, effective));
             }
-            match probe_docker_version(Some(host_str), auth_ctx.as_ref()).await {
+            let res = match probe_docker_version(Some(&host_str), auth_ctx.as_ref()).await {
                 Ok(ver) => {
                     let msg = format!(
                         "远程 Docker ({}) 连接成功 (Server {ver})",
-                        redact_docker_host(host_str)
+                        redact_docker_host(&host_str)
                     );
-                    Ok(TestExecutionEnvironmentResponse {
+                    TestExecutionEnvironmentResponse {
                         ok: true,
                         message: msg.clone(),
                         version: Some(ver.clone()),
@@ -741,15 +778,16 @@ async fn run_connectivity_probe(
                             &msg,
                             Some(format!("docker {ver}")),
                             Some("docker_socket"),
+                            None,
                         )),
-                    })
+                    }
                 }
                 Err(err) => {
                     let msg = format!(
                         "远程 Docker ({}) 连接失败：{err}",
-                        redact_docker_host(host_str)
+                        redact_docker_host(&host_str)
                     );
-                    Ok(TestExecutionEnvironmentResponse {
+                    TestExecutionEnvironmentResponse {
                         ok: false,
                         message: msg.clone(),
                         version: None,
@@ -760,10 +798,12 @@ async fn run_connectivity_probe(
                             &msg,
                             None,
                             Some("docker_socket"),
+                            None,
                         )),
-                    })
+                    }
                 }
-            }
+            };
+            Ok((res, host, auth_ctx, "docker_socket".to_string()))
         }
         "kubernetes" => {
             let cid = cred_id.expect("validated kubeconfig credential_id");
@@ -774,44 +814,56 @@ async fn run_connectivity_probe(
                 .unwrap_or_default();
             if kubeconfig.trim().is_empty() {
                 let msg = "Kubeconfig 凭证内容为空".to_string();
-                return Ok(TestExecutionEnvironmentResponse {
-                    ok: false,
-                    message: msg.clone(),
-                    version: None,
-                    diagnostics: Some(simple_diagnostics(
-                        false,
-                        "kubernetes",
-                        "Kubeconfig 凭证",
-                        &msg,
-                        None,
-                        None,
-                    )),
-                });
-            }
-            let client = match KubeClient::from_kubeconfig_yaml(kubeconfig).await {
-                Ok(c) => c,
-                Err(e) => {
-                    let msg = format!("Kubeconfig 解析失败：{e}");
-                    return Ok(TestExecutionEnvironmentResponse {
+                return Ok((
+                    TestExecutionEnvironmentResponse {
                         ok: false,
                         message: msg.clone(),
                         version: None,
                         diagnostics: Some(simple_diagnostics(
                             false,
                             "kubernetes",
-                            "Kubernetes 连通性",
+                            "Kubeconfig 凭证",
                             &msg,
                             None,
                             None,
+                            None,
                         )),
-                    });
+                    },
+                    None,
+                    None,
+                    adapter_norm,
+                ));
+            }
+            let client = match KubeClient::from_kubeconfig_yaml(kubeconfig).await {
+                Ok(c) => c,
+                Err(e) => {
+                    let msg = format!("Kubeconfig 解析失败：{e}");
+                    return Ok((
+                        TestExecutionEnvironmentResponse {
+                            ok: false,
+                            message: msg.clone(),
+                            version: None,
+                            diagnostics: Some(simple_diagnostics(
+                                false,
+                                "kubernetes",
+                                "Kubernetes 连通性",
+                                &msg,
+                                None,
+                                None,
+                                None,
+                            )),
+                        },
+                        None,
+                        None,
+                        adapter_norm,
+                    ));
                 }
             };
             let ns = k8s_ns.as_deref().unwrap_or("default");
-            match client.probe_connectivity(ns).await {
+            let res = match client.probe_connectivity(ns).await {
                 Ok(ver_str) => {
                     let msg = format!("Kubernetes 连接成功 ({ver_str}，命名空间 {ns} 可访问)");
-                    Ok(TestExecutionEnvironmentResponse {
+                    TestExecutionEnvironmentResponse {
                         ok: true,
                         message: msg.clone(),
                         version: Some(ver_str.clone()),
@@ -822,10 +874,11 @@ async fn run_connectivity_probe(
                             &msg,
                             Some(format!("kubernetes {ver_str}")),
                             None,
+                            None,
                         )),
-                    })
+                    }
                 }
-                Err(msg) => Ok(TestExecutionEnvironmentResponse {
+                Err(msg) => TestExecutionEnvironmentResponse {
                     ok: false,
                     message: msg.clone(),
                     version: None,
@@ -836,12 +889,68 @@ async fn run_connectivity_probe(
                         &msg,
                         None,
                         None,
+                        None,
                     )),
-                }),
-            }
+                },
+            };
+            Ok((res, None, None, adapter_norm))
         }
         _ => unreachable!(),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_full_probe(
+    state: &AppState,
+    kind: &str,
+    docker_host: Option<&str>,
+    auth_mode: &str,
+    runtime_adapter: &str,
+    credential_id: Option<Uuid>,
+    k8s_namespace: Option<&str>,
+    default_registry_credential_id: Option<Uuid>,
+    registries: &[EnvRegistryBindingInput],
+    profile: &ImageProfilePlan,
+) -> AppResult<(
+    TestExecutionEnvironmentResponse,
+    Option<String>,
+    Option<DockerAuthContext>,
+    String,
+)> {
+    let (mut result, host_opt, auth_ctx, effective_adapter) = run_connectivity_probe_with_auth(
+        state,
+        kind,
+        docker_host,
+        auth_mode,
+        runtime_adapter,
+        credential_id,
+        k8s_namespace,
+    )
+    .await?;
+
+    let reg_ids: Vec<Uuid> = registries.iter().map(|r| r.credential_id).collect();
+    append_registry_login_checks(
+        &state.db,
+        &mut result,
+        default_registry_credential_id,
+        &reg_ids,
+    )
+    .await;
+
+    append_image_preflight_checks(
+        &state.db,
+        &mut result,
+        kind,
+        host_opt.as_deref(),
+        auth_ctx.as_ref(),
+        &effective_adapter,
+        default_registry_credential_id,
+        registries,
+        profile,
+    )
+    .await;
+
+    Ok((result, host_opt, auth_ctx, effective_adapter))
 }
 
 async fn load_decrypted_credential_data(
@@ -876,8 +985,9 @@ pub async fn test_draft(
         &req.registries,
     )
     .await?;
+    let (_, profile_plan) = parse_and_validate_image_profile(req.image_profile.as_ref())?;
 
-    let mut result = run_connectivity_probe(
+    let (result, _host, _auth, _adapter) = execute_full_probe(
         &state,
         &req.kind,
         req.docker_host.as_deref(),
@@ -885,19 +995,79 @@ pub async fn test_draft(
         &req.runtime_adapter,
         req.credential_id,
         req.k8s_namespace.as_deref(),
+        req.default_registry_credential_id,
+        &normalized_regs,
+        &profile_plan,
     )
     .await?;
 
-    let reg_ids: Vec<Uuid> = normalized_regs.iter().map(|r| r.credential_id).collect();
-    append_registry_login_checks(
-        &state.db,
-        &mut result,
-        req.default_registry_credential_id,
-        &reg_ids,
-    )
-    .await;
-
     Ok(Json(result))
+}
+
+async fn run_and_persist_existing_probe(
+    state: &AppState,
+    existing: &ExecutionEnvironment,
+    registries: &[EnvRegistryBindingInput],
+    profile_plan: &ImageProfilePlan,
+) -> AppResult<TestExecutionEnvironmentResponse> {
+    let (result, _host, _auth, _adapter) = execute_full_probe(
+        state,
+        &existing.kind,
+        existing.docker_host.as_deref(),
+        &existing.auth_mode,
+        &existing.runtime_adapter,
+        existing.credential_id,
+        existing.k8s_namespace.as_deref(),
+        existing.default_registry_credential_id,
+        registries,
+        profile_plan,
+    )
+    .await?;
+
+    let detected_runtime = result
+        .diagnostics
+        .as_ref()
+        .and_then(|d| d.detected_runtime.clone());
+    let details_json = result
+        .diagnostics
+        .as_ref()
+        .and_then(|d| serde_json::to_value(d).ok());
+
+    sqlx::query(
+        "UPDATE execution_environments \
+         SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
+             detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
+         WHERE id = $1",
+    )
+    .bind(existing.id)
+    .bind(result.ok)
+    .bind(&result.message)
+    .bind(&detected_runtime)
+    .bind(&details_json)
+    .execute(&state.db)
+    .await?;
+
+    Ok(result)
+}
+
+async fn load_existing_reg_inputs(
+    db: &sqlx::PgPool,
+    env_id: Uuid,
+) -> AppResult<Vec<EnvRegistryBindingInput>> {
+    let reg_map = fetch_env_registries_map(db, &[env_id]).await?;
+    Ok(reg_map
+        .get(&env_id)
+        .map(|items| {
+            items
+                .iter()
+                .map(|i| EnvRegistryBindingInput {
+                    credential_id: i.credential_id,
+                    repo_prefix: i.repo_prefix.clone(),
+                    priority: i.priority,
+                })
+                .collect()
+        })
+        .unwrap_or_default())
 }
 
 /// POST /api/execution-environments/{id}/test
@@ -917,7 +1087,119 @@ pub async fn test_existing(
         .await?
         .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
 
-    let mut result = run_connectivity_probe(
+    let registries = load_existing_reg_inputs(&state.db, id).await?;
+    let (_, profile_plan) = parse_and_validate_image_profile(Some(&existing.image_profile))?;
+    let result = run_and_persist_existing_probe(&state, &existing, &registries, &profile_plan).await?;
+    Ok(Json(result))
+}
+
+fn validate_prepull_preconditions(kind: &str, profile: &ImageProfilePlan) -> AppResult<()> {
+    if kind != "local_docker" && kind != "remote_docker" {
+        return Err(AppError::Validation(format!(
+            "仅 local_docker / remote_docker 执行环境支持宿主机预拉取镜像（当前类型: {kind}）"
+        )));
+    }
+    if profile.pull_policy == ImagePullPolicy::Never
+        || profile.image_auth_policy == ImageAuthPolicy::LocalOnly
+    {
+        return Err(AppError::Validation(
+            "当前环境处于离线策略（pull_policy=never 或 image_auth_policy=local_only），禁止在线预拉取".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_prepull_targets(
+    requested: &[String],
+    last_test_details: Option<&serde_json::Value>,
+    profile: &ImageProfilePlan,
+) -> AppResult<Vec<String>> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    if !requested.is_empty() {
+        for raw in requested {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                targets.push(trimmed.to_string());
+            }
+        }
+    } else if let Some(diag_val) = last_test_details {
+        if let Ok(diag) = serde_json::from_value::<EnvDiagnostics>(diag_val.clone()) {
+            if !diag.image_checks.is_empty() {
+                for chk in diag.image_checks {
+                    if chk.status != "READY" && chk.status != "SKIPPED" {
+                        let trimmed = chk.image.trim();
+                        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                            targets.push(trimmed.to_string());
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return Err(AppError::Validation(
+                        "当前环境所有预检镜像均已就绪或已跳过，无需预拉取".to_string(),
+                    ));
+                }
+            }
+        }
+    }
+
+    if targets.is_empty() && requested.is_empty() {
+        for raw in collect_preflight_images(profile) {
+            if seen.insert(raw.clone()) {
+                targets.push(raw);
+            }
+        }
+    }
+
+    if targets.is_empty() {
+        return Err(AppError::Validation(
+            "未指定要预拉取的镜像，且当前环境未配置预检清单或工具镜像".to_string(),
+        ));
+    }
+    if targets.len() > 10 {
+        return Err(AppError::Validation(format!(
+            "单次最多预拉取 10 个镜像（当前 {} 个），请分批执行",
+            targets.len()
+        )));
+    }
+    Ok(targets)
+}
+
+/// POST /api/execution-environments/{id}/prepull
+pub async fn prepull_images(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    Json(req): Json<PrepullImagesRequest>,
+) -> AppResult<Json<PrepullImagesResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "environment.manage")?;
+
+    let select_sql = format!(
+        "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
+    );
+    let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
+
+    let (_, profile_plan) = parse_and_validate_image_profile(Some(&existing.image_profile))?;
+    validate_prepull_preconditions(&existing.kind, &profile_plan)?;
+    let targets = resolve_prepull_targets(
+        &req.images,
+        existing.last_test_details.as_ref(),
+        &profile_plan,
+    )?;
+
+    let registries = load_existing_reg_inputs(&state.db, id).await?;
+    let (binding_plans, cred_map) = load_env_registry_plans_and_creds(
+        &state.db,
+        existing.default_registry_credential_id,
+        &registries,
+    )
+    .await?;
+
+    let (probe_res, host_opt, auth_ctx, effective_adapter) = run_connectivity_probe_with_auth(
         &state,
         &existing.kind,
         existing.docker_host.as_deref(),
@@ -928,43 +1210,102 @@ pub async fn test_existing(
     )
     .await?;
 
-    let reg_map = fetch_env_registries_map(&state.db, &[id]).await?;
-    let reg_ids: Vec<Uuid> = reg_map
-        .get(&id)
-        .map(|items| items.iter().map(|i| i.credential_id).collect())
-        .unwrap_or_default();
-    append_registry_login_checks(
-        &state.db,
-        &mut result,
-        existing.default_registry_credential_id,
-        &reg_ids,
+    if !probe_res.ok {
+        return Err(AppError::Validation(format!(
+            "宿主机连通性未就绪，无法执行预拉取：{}",
+            probe_res.message
+        )));
+    }
+
+    let auth_mode_enum = parse_auth_mode(&existing.auth_mode).unwrap_or(sunmao_engine::clients::docker::DockerAuthMode::None);
+    let configured_adapter = parse_runtime_adapter(&existing.runtime_adapter).unwrap_or(RuntimeAdapter::Auto);
+    let recommended_adapter = parse_runtime_adapter(&effective_adapter)
+        .ok()
+        .filter(|a| *a != RuntimeAdapter::Auto);
+    let adapter_enum = RuntimeAdapter::resolve_effective(configured_adapter, recommended_adapter, auth_mode_enum);
+
+    let mut results = Vec::with_capacity(targets.len());
+    for raw_image in targets {
+        let resolved = match resolve_image(&raw_image, None, None, &profile_plan, &binding_plans) {
+            Ok(r) => r,
+            Err(err) => {
+                results.push(PrepullImageItemResult {
+                    image: raw_image.clone(),
+                    resolved_image: raw_image,
+                    ok: false,
+                    message: err,
+                });
+                continue;
+            }
+        };
+
+        let matched_cred = match &resolved.auth {
+            ResolvedAuth::EnvBinding {
+                credential_id,
+                is_anonymous: false,
+                ..
+            } => cred_map.get(credential_id),
+            _ => None,
+        };
+        let reg_auth = matched_cred
+            .filter(|c| !c.username.is_empty() && !c.password.is_empty())
+            .map(|c| (c.registry.as_str(), c.username.as_str(), c.password.as_str()));
+
+        match pull_image_on_target(
+            host_opt.as_deref(),
+            auth_ctx.as_ref(),
+            adapter_enum,
+            &resolved.effective_image,
+            reg_auth,
+        )
+        .await
+        {
+            Ok(msg) => results.push(PrepullImageItemResult {
+                image: resolved.original_image,
+                resolved_image: resolved.effective_image,
+                ok: true,
+                message: msg,
+            }),
+            Err(err) => results.push(PrepullImageItemResult {
+                image: resolved.original_image,
+                resolved_image: resolved.effective_image,
+                ok: false,
+                message: err,
+            }),
+        }
+    }
+
+    drop(auth_ctx);
+    let refreshed = run_and_persist_existing_probe(&state, &existing, &registries, &profile_plan).await?;
+
+    let ok_count = results.iter().filter(|r| r.ok).count();
+    let total = results.len();
+    let all_ok = ok_count == total;
+    let message = if all_ok {
+        format!("预拉取完成：{ok_count}/{total} 个镜像已就绪")
+    } else {
+        format!("部分镜像预拉取失败：{ok_count}/{total} 成功")
+    };
+
+    let actor = auth
+        .as_ref()
+        .map(|e| e.0.username.clone())
+        .unwrap_or_else(|| "system".to_string());
+    log_audit(
+        &state,
+        "prepull_execution_environment_images",
+        "execution_environment",
+        Some(&id.to_string()),
+        &actor,
     )
     .await;
 
-    let detected_runtime = result
-        .diagnostics
-        .as_ref()
-        .and_then(|d| d.detected_runtime.clone());
-    let details_json = result
-        .diagnostics
-        .as_ref()
-        .and_then(|d| serde_json::to_value(d).ok());
-
-    sqlx::query(
-        "UPDATE execution_environments \
-         SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
-             detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(result.ok)
-    .bind(&result.message)
-    .bind(&detected_runtime)
-    .bind(&details_json)
-    .execute(&state.db)
-    .await?;
-
-    Ok(Json(result))
+    Ok(Json(PrepullImagesResponse {
+        ok: all_ok,
+        message,
+        results,
+        diagnostics: refreshed.diagnostics,
+    }))
 }
 
 /// DELETE /api/execution-environments/{id}
@@ -1184,5 +1525,59 @@ mod tests {
             false,
             &Some("prod".to_string()),
         ));
+    }
+
+    #[test]
+    fn test_validate_prepull_preconditions_blocks_k8s_host_and_offline() {
+        let online = ImageProfilePlan::default();
+        assert!(validate_prepull_preconditions("local_docker", &online).is_ok());
+        assert!(validate_prepull_preconditions("remote_docker", &online).is_ok());
+        assert!(validate_prepull_preconditions("kubernetes", &online).is_err());
+        assert!(validate_prepull_preconditions("host", &online).is_err());
+
+        let offline_pull = ImageProfilePlan {
+            pull_policy: ImagePullPolicy::Never,
+            ..Default::default()
+        };
+        assert!(validate_prepull_preconditions("remote_docker", &offline_pull).is_err());
+
+        let offline_auth = ImageProfilePlan {
+            image_auth_policy: ImageAuthPolicy::LocalOnly,
+            ..Default::default()
+        };
+        assert!(validate_prepull_preconditions("local_docker", &offline_auth).is_err());
+    }
+
+    #[test]
+    fn test_resolve_prepull_targets_uses_non_ready_diagnostics_and_caps_at_ten() {
+        let profile = ImageProfilePlan {
+            git_clone_image: Some("harbor.corp/ci/git:v1".to_string()),
+            required_images: vec!["nginx:alpine".to_string(), "redis:7".to_string()],
+            ..Default::default()
+        };
+        let diag = serde_json::json!({
+            "remote_user": "root",
+            "image_checks": [
+                {
+                    "image": "nginx:alpine",
+                    "resolved_image": "harbor.corp/cache/nginx:alpine",
+                    "status": "READY",
+                    "detail": "ok",
+                    "fix_commands": []
+                },
+                {
+                    "image": "redis:7",
+                    "resolved_image": "harbor.corp/cache/redis:7",
+                    "status": "PULLABLE",
+                    "detail": "pullable",
+                    "fix_commands": []
+                }
+            ]
+        });
+        let targets = resolve_prepull_targets(&[], Some(&diag), &profile).expect("non-ready target");
+        assert_eq!(targets, vec!["redis:7".to_string()]);
+
+        let eleven: Vec<String> = (0..11).map(|i| format!("alpine:3.{i}")).collect();
+        assert!(resolve_prepull_targets(&eleven, None, &profile).is_err());
     }
 }

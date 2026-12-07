@@ -304,6 +304,8 @@ export interface EnvRegistryBinding {
 
 export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';
 export type ExecutionEnvAuthMode = 'none' | 'tls' | 'ssh' | 'kubeconfig';
+export type ImageAuthPolicy = 'auto_by_domain' | 'public' | 'local_only' | 'explicit';
+export type ImagePullPolicy = 'if_not_present' | 'always' | 'never';
 export type RuntimeAdapter =
   | 'auto'
   | 'docker_socket'
@@ -311,6 +313,19 @@ export type RuntimeAdapter =
   | 'ssh_cli_podman'
   | 'ssh_cli_sudo_docker'
   | 'ssh_cli_sudo_podman';
+
+export interface ImageProfile {
+  image_auth_policy?: ImageAuthPolicy;
+  pull_policy?: ImagePullPolicy;
+  git_clone_image?: string;
+  kaniko_image?: string;
+  helm_image?: string;
+  default_build_image?: string;
+  default_runtime_image?: string;
+  image_aliases?: Record<string, string>;
+  registry_mirrors?: Record<string, string>;
+  required_images?: string[];
+}
 
 export interface EnvDiagnosticCheck {
   key: string;
@@ -324,13 +339,24 @@ export interface EnvFixCommand {
   command: string;
 }
 
+export interface EnvImageCheck {
+  image: string;
+  resolved_image: string;
+  status: 'READY' | 'PULLABLE' | 'ACTION_REQUIRED' | 'SKIPPED' | string;
+  credential_name?: string | null;
+  detail: string;
+  fix_commands?: EnvFixCommand[];
+}
+
 export interface EnvDiagnostics {
   remote_user?: string | null;
   remote_groups?: string[];
+  target_platform?: string | null;
   detected_runtime?: string | null;
   recommended_adapter?: string | null;
   effective_adapter?: string | null;
   checks?: EnvDiagnosticCheck[];
+  image_checks?: EnvImageCheck[];
   fix_commands?: EnvFixCommand[];
 }
 
@@ -348,7 +374,7 @@ export interface ExecutionEnvironment {
   default_registry_credential_id?: string | null;
   default_registry_credential_name?: string | null;
   registries?: EnvRegistryBinding[];
-  image_profile?: Record<string, unknown> | null;
+  image_profile?: ImageProfile | null;
   k8s_namespace?: string | null;
   enabled?: boolean;
   is_default: boolean;
@@ -371,6 +397,20 @@ export interface TestExecutionEnvResult {
   ok: boolean;
   message: string;
   version?: string | null;
+  diagnostics?: EnvDiagnostics | null;
+}
+
+export interface PrepullImageItemResult {
+  image: string;
+  resolved_image: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface PrepullImagesResult {
+  ok: boolean;
+  message: string;
+  results: PrepullImageItemResult[];
   diagnostics?: EnvDiagnostics | null;
 }
 

@@ -25,6 +25,7 @@ import {
   ApiOutlined,
   CheckCircleOutlined,
   CloseCircleOutlined,
+  CloudDownloadOutlined,
   CloudServerOutlined,
   ClusterOutlined,
   CopyOutlined,
@@ -34,6 +35,7 @@ import {
   KeyOutlined,
   PlusOutlined,
   StarOutlined,
+  SyncOutlined,
   ThunderboltOutlined,
 } from '@ant-design/icons';
 import dayjs from 'dayjs';
@@ -43,6 +45,7 @@ import {
   deleteExecutionEnvironment,
   getExecutionCapabilities,
   getExecutionEnvironments,
+  prepullExecutionEnvironmentImages,
   testDraftExecutionEnvironment,
   testExecutionEnvironment,
   updateExecutionEnvironment,
@@ -54,6 +57,9 @@ import type {
   ExecutionEnvAuthMode,
   ExecutionEnvKind,
   ExecutionEnvironment,
+  ImageAuthPolicy,
+  ImageProfile,
+  ImagePullPolicy,
   RuntimeAdapter,
   TestExecutionEnvResult,
 } from '../types';
@@ -86,6 +92,56 @@ const checkStatusTone: Record<string, { label: string; tone: ToneName }> = {
   fail: { label: '失败', tone: 'red' },
   skip: { label: '跳过', tone: 'gray' },
 };
+
+const imageCheckStatusTone: Record<string, { label: string; tone: ToneName }> = {
+  READY: { label: '已就绪 (本地)', tone: 'green' },
+  PULLABLE: { label: '可拉取', tone: 'blue' },
+  ACTION_REQUIRED: { label: '待处理', tone: 'red' },
+  SKIPPED: { label: '已跳过', tone: 'gray' },
+};
+
+function parseMappingLines(raw?: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!raw) return out;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const eqIdx = trimmed.indexOf('=');
+    const arrowIdx = trimmed.indexOf('->');
+    const sep = eqIdx > 0 ? eqIdx : arrowIdx;
+    const sepLen = eqIdx > 0 ? 1 : 2;
+    if (sep <= 0) continue;
+    const k = trimmed.slice(0, sep).trim();
+    const v = trimmed.slice(sep + sepLen).trim();
+    if (k && v) out[k] = v;
+  }
+  return out;
+}
+
+function formatMappingLines(map?: Record<string, string>): string {
+  if (!map) return '';
+  return Object.entries(map)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('\n');
+}
+
+function parseImageListLines(raw?: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  if (!raw) return out;
+  for (const part of raw.split(/[\r\n,]+/)) {
+    const trimmed = part.trim();
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function formatImageListLines(items?: string[]): string {
+  return (items ?? []).join('\n');
+}
 
 function parseSshUriParts(uri: string): { user: string; host: string; port: string } {
   const trimmed = uri.trim();
@@ -148,6 +204,11 @@ function renderDiagnosticsCard(
               远端用户：{diag.remote_user}
             </Tag>
           )}
+          {diag.target_platform && (
+            <Tag bordered={false} style={tintStyle('purple')}>
+              目标架构：{diag.target_platform}
+            </Tag>
+          )}
           {recommendedMeta && (
             <Tag bordered={false} style={tintStyle(recommendedMeta.tone)}>
               推荐通道：{recommendedMeta.short}
@@ -193,6 +254,90 @@ function renderDiagnosticsCard(
               );
             })}
           </Space>
+        )}
+
+        {diag.image_checks && diag.image_checks.length > 0 && (
+          <div style={{ marginTop: 4 }}>
+            <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
+              镜像可用性预检 ({diag.image_checks.length})
+            </Typography.Text>
+            <Space direction="vertical" size={8} style={{ width: '100%' }}>
+              {diag.image_checks.map((imgChk) => {
+                const st = imageCheckStatusTone[imgChk.status] || {
+                  label: imgChk.status,
+                  tone: 'gray' as ToneName,
+                };
+                const rewritten =
+                  imgChk.resolved_image && imgChk.resolved_image !== imgChk.image;
+                return (
+                  <div
+                    key={`${imgChk.image}-${imgChk.resolved_image}`}
+                    style={{
+                      padding: '8px 10px',
+                      borderRadius: 6,
+                      background: 'rgba(255, 255, 255, 0.72)',
+                      border: `1px solid ${palette.border}`,
+                    }}
+                  >
+                    <Space wrap size={6} align="center" style={{ marginBottom: 4 }}>
+                      <Tag bordered={false} style={tintStyle(st.tone)}>
+                        {st.label}
+                      </Tag>
+                      <Typography.Text strong className="sm-mono" style={{ fontSize: 12 }}>
+                        {imgChk.image}
+                      </Typography.Text>
+                      {rewritten && (
+                        <Typography.Text type="secondary" className="sm-mono" style={{ fontSize: 12 }}>
+                          → {imgChk.resolved_image}
+                        </Typography.Text>
+                      )}
+                      {imgChk.credential_name && (
+                        <Tag bordered={false} style={tintStyle('purple')}>
+                          凭证：{imgChk.credential_name}
+                        </Tag>
+                      )}
+                    </Space>
+                    <div style={{ fontSize: 12 }}>
+                      <Typography.Text type="secondary">{imgChk.detail}</Typography.Text>
+                    </div>
+                    {imgChk.fix_commands && imgChk.fix_commands.length > 0 && (
+                      <Space direction="vertical" size={6} style={{ width: '100%', marginTop: 6 }}>
+                        {imgChk.fix_commands.map((fx) => (
+                          <div key={`${imgChk.image}-${fx.title}`}>
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                marginBottom: 2,
+                              }}
+                            >
+                              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                                {fx.title}
+                              </Typography.Text>
+                              <Button
+                                size="small"
+                                icon={<CopyOutlined />}
+                                onClick={() => copyCmdText(fx.command)}
+                              >
+                                复制命令
+                              </Button>
+                            </div>
+                            <Input.TextArea
+                              readOnly
+                              autoSize={{ minRows: 1, maxRows: 4 }}
+                              className="sm-mono"
+                              value={fx.command}
+                            />
+                          </div>
+                        ))}
+                      </Space>
+                    )}
+                  </div>
+                );
+              })}
+            </Space>
+          </div>
         )}
 
         {diag.fix_commands && diag.fix_commands.length > 0 && (
@@ -249,6 +394,8 @@ const Environments: React.FC = () => {
   const [editTarget, setEditTarget] = useState<ExecutionEnvironment | null>(null);
   const [detailEnv, setDetailEnv] = useState<ExecutionEnvironment | null>(null);
   const [testingRowId, setTestingRowId] = useState<string | null>(null);
+  const [modalProbing, setModalProbing] = useState(false);
+  const [modalPrepulling, setModalPrepulling] = useState(false);
   const [draftTesting, setDraftTesting] = useState(false);
   const [savingAndProbing, setSavingAndProbing] = useState(false);
   const [draftResult, setDraftResult] = useState<TestExecutionEnvResult | null>(null);
@@ -339,6 +486,16 @@ const Environments: React.FC = () => {
       runtime_adapter: 'auto',
       default_registry_credential_id: undefined,
       registry_credential_ids: [],
+      ip_auth_policy: 'auto_by_domain',
+      ip_pull_policy: 'if_not_present',
+      ip_git_clone_image: '',
+      ip_kaniko_image: '',
+      ip_helm_image: '',
+      ip_default_build_image: '',
+      ip_default_runtime_image: '',
+      ip_registry_mirrors_text: '',
+      ip_image_aliases_text: '',
+      ip_required_images_text: '',
       enabled: true,
       is_default: false,
     });
@@ -360,6 +517,7 @@ const Environments: React.FC = () => {
       setHostInputMode('uri');
     }
     form.resetFields();
+    const ip = env.image_profile ?? {};
     form.setFieldsValue({
       name: env.name,
       description: env.description || '',
@@ -370,6 +528,16 @@ const Environments: React.FC = () => {
       credential_id: env.credential_id || undefined,
       default_registry_credential_id: env.default_registry_credential_id || undefined,
       registry_credential_ids: (env.registries ?? []).map((r) => r.credential_id),
+      ip_auth_policy: ip.image_auth_policy || 'auto_by_domain',
+      ip_pull_policy: ip.pull_policy || 'if_not_present',
+      ip_git_clone_image: ip.git_clone_image || '',
+      ip_kaniko_image: ip.kaniko_image || '',
+      ip_helm_image: ip.helm_image || '',
+      ip_default_build_image: ip.default_build_image || '',
+      ip_default_runtime_image: ip.default_runtime_image || '',
+      ip_registry_mirrors_text: formatMappingLines(ip.registry_mirrors),
+      ip_image_aliases_text: formatMappingLines(ip.image_aliases),
+      ip_required_images_text: formatImageListLines(ip.required_images),
       k8s_namespace: env.k8s_namespace || '',
       enabled: env.enabled ?? true,
       is_default: env.is_default,
@@ -421,6 +589,47 @@ const Environments: React.FC = () => {
       priority: (idx + 1) * 10,
     }));
 
+  const buildImageProfilePayload = (v: Record<string, unknown>): ImageProfile | Record<string, never> => {
+    const authPolicy = (String(v.ip_auth_policy || 'auto_by_domain') as ImageAuthPolicy);
+    const pullPolicy = (String(v.ip_pull_policy || 'if_not_present') as ImagePullPolicy);
+    const gitClone = String(v.ip_git_clone_image || '').trim();
+    const kaniko = String(v.ip_kaniko_image || '').trim();
+    const helm = String(v.ip_helm_image || '').trim();
+    const buildImg = String(v.ip_default_build_image || '').trim();
+    const runtimeImg = String(v.ip_default_runtime_image || '').trim();
+    const mirrors = parseMappingLines(v.ip_registry_mirrors_text as string | undefined);
+    const aliases = parseMappingLines(v.ip_image_aliases_text as string | undefined);
+    const required = parseImageListLines(v.ip_required_images_text as string | undefined);
+
+    const hasSavedProfile =
+      Boolean(editTarget?.image_profile) &&
+      Object.keys(editTarget?.image_profile ?? {}).length > 0;
+    const hasCustomValue =
+      authPolicy !== 'auto_by_domain' ||
+      pullPolicy !== 'if_not_present' ||
+      Boolean(gitClone || kaniko || helm || buildImg || runtimeImg) ||
+      Object.keys(mirrors).length > 0 ||
+      Object.keys(aliases).length > 0 ||
+      required.length > 0;
+
+    if (!hasSavedProfile && !hasCustomValue) {
+      return {};
+    }
+
+    return {
+      image_auth_policy: authPolicy,
+      pull_policy: pullPolicy,
+      ...(gitClone ? { git_clone_image: gitClone } : {}),
+      ...(kaniko ? { kaniko_image: kaniko } : {}),
+      ...(helm ? { helm_image: helm } : {}),
+      ...(buildImg ? { default_build_image: buildImg } : {}),
+      ...(runtimeImg ? { default_runtime_image: runtimeImg } : {}),
+      image_aliases: aliases,
+      registry_mirrors: mirrors,
+      required_images: required,
+    };
+  };
+
   const handleSave = async (autoProbe: boolean) => {
     await form.validateFields();
     const v = form.getFieldsValue(true);
@@ -448,6 +657,7 @@ const Environments: React.FC = () => {
       default_registry_credential_id: defaultRegId,
       clear_default_registry: !defaultRegId,
       registries,
+      image_profile: buildImageProfilePayload(v),
       k8s_namespace: v.kind === 'kubernetes' ? v.k8s_namespace || null : null,
       enabled: v.enabled ?? true,
       is_default: !!v.is_default,
@@ -513,6 +723,7 @@ const Environments: React.FC = () => {
         credential_id: v.credential_id ?? null,
         default_registry_credential_id: v.default_registry_credential_id ?? null,
         registries: buildRegistryBindings(v.registry_credential_ids as string[] | undefined),
+        image_profile: buildImageProfilePayload(v),
         k8s_namespace: v.kind === 'kubernetes' ? v.k8s_namespace || null : null,
       });
       setDraftResult(res);
@@ -629,6 +840,7 @@ const Environments: React.FC = () => {
     {
       title: '目标地址 / 命名空间',
       key: 'target',
+      width: 220,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const targetText =
           r.kind === 'kubernetes'
@@ -1221,7 +1433,9 @@ const Environments: React.FC = () => {
           <Collapse
             size="small"
             defaultActiveKey={
-              editTarget?.default_registry_credential_id || (editTarget?.registries?.length ?? 0) > 0
+              editTarget?.default_registry_credential_id ||
+              (editTarget?.registries?.length ?? 0) > 0 ||
+              (editTarget?.image_profile && Object.keys(editTarget.image_profile).length > 0)
                 ? ['registries']
                 : []
             }
@@ -1233,7 +1447,7 @@ const Environments: React.FC = () => {
                 label: (
                   <Space size={6}>
                     <CloudServerOutlined style={{ color: palette.primary }} />
-                    <span>镜像仓库关联（可选，供流水线按域名自动继承）</span>
+                    <span>镜像仓库关联与镜像治理策略（可选）</span>
                   </Space>
                 ),
                 children: (
@@ -1271,6 +1485,130 @@ const Environments: React.FC = () => {
                           value: c.id,
                           label: c.account_url ? `${c.name} (${c.account_url})` : c.name,
                         }))}
+                      />
+                    </Form.Item>
+                    <Space style={{ display: 'flex', width: '100%' }} size={12} align="start">
+                      <Form.Item
+                        name="ip_auth_policy"
+                        label="环境鉴权策略"
+                        style={{ flex: 1 }}
+                      >
+                        <Select
+                          onChange={() => setDraftResult(null)}
+                          options={[
+                            { value: 'auto_by_domain', label: '按域名自动匹配 (auto_by_domain)' },
+                            { value: 'explicit', label: '必须显式绑定/凭证 (explicit)' },
+                            { value: 'public', label: '匿名公开优先 (public)' },
+                            { value: 'local_only', label: '纯本地离线 (local_only)' },
+                          ]}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name="ip_pull_policy"
+                        label="默认拉取策略"
+                        style={{ flex: 1 }}
+                      >
+                        <Select
+                          onChange={() => setDraftResult(null)}
+                          options={[
+                            { value: 'if_not_present', label: '本地缺失时拉取 (if_not_present)' },
+                            { value: 'always', label: '每次尝试拉取 (always)' },
+                            { value: 'never', label: '禁止拉取 / 严格离线 (never)' },
+                          ]}
+                        />
+                      </Form.Item>
+                    </Space>
+                    <Space style={{ display: 'flex', width: '100%' }} size={12} align="start">
+                      <Form.Item
+                        name="ip_git_clone_image"
+                        label="Git 克隆工具镜像覆盖"
+                        style={{ flex: 1 }}
+                      >
+                        <Input
+                          className="sm-mono"
+                          placeholder="如 harbor.corp/ci/alpine-git:v2.45"
+                          onChange={() => setDraftResult(null)}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name="ip_kaniko_image"
+                        label="Kaniko 构建镜像覆盖"
+                        style={{ flex: 1 }}
+                      >
+                        <Input
+                          className="sm-mono"
+                          placeholder="如 harbor.corp/ci/kaniko-executor:v1.23"
+                          onChange={() => setDraftResult(null)}
+                        />
+                      </Form.Item>
+                    </Space>
+                    <Space style={{ display: 'flex', width: '100%' }} size={12} align="start">
+                      <Form.Item
+                        name="ip_helm_image"
+                        label="Helm 工具镜像覆盖"
+                        style={{ flex: 1 }}
+                      >
+                        <Input
+                          className="sm-mono"
+                          placeholder="如 harbor.corp/ci/helm:3.16.4"
+                          onChange={() => setDraftResult(null)}
+                        />
+                      </Form.Item>
+                      <Form.Item
+                        name="ip_default_runtime_image"
+                        label="Shell 默认运行镜像"
+                        style={{ flex: 1 }}
+                      >
+                        <Input
+                          className="sm-mono"
+                          placeholder="步骤未指定 image 时回退（默认 alpine:3.19）"
+                          onChange={() => setDraftResult(null)}
+                        />
+                      </Form.Item>
+                    </Space>
+                    <Form.Item
+                      name="ip_default_build_image"
+                      label="默认构建基线镜像（可选）"
+                    >
+                      <Input
+                        className="sm-mono"
+                        placeholder="如 harbor.corp/base/golang:1.23"
+                        onChange={() => setDraftResult(null)}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="ip_registry_mirrors_text"
+                      label="Registry Mirror 前缀重写（每行一条：源域名=目标镜像库前缀）"
+                      extra="步骤未显式绑定冲突凭证时，自动将如 docker.io/library/nginx:alpine 重写为 harbor.corp/dockerhub-cache/library/nginx:alpine"
+                    >
+                      <Input.TextArea
+                        className="sm-mono"
+                        autoSize={{ minRows: 2, maxRows: 4 }}
+                        placeholder={'docker.io=harbor.corp/dockerhub-cache\ngcr.io=harbor.corp/gcr-cache'}
+                        onChange={() => setDraftResult(null)}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="ip_image_aliases_text"
+                      label="精确镜像别名重写（每行一条：原镜像=内网替代镜像）"
+                    >
+                      <Input.TextArea
+                        className="sm-mono"
+                        autoSize={{ minRows: 2, maxRows: 4 }}
+                        placeholder="alpine:3.19=harbor.corp/base/alpine:3.19"
+                        onChange={() => setDraftResult(null)}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="ip_required_images_text"
+                      label="预检关键镜像清单（每行或逗号分隔，最多 20 个）"
+                      extra="测试连接时仅探测这里与工具槽位镜像，不会自动触发拉取"
+                    >
+                      <Input.TextArea
+                        className="sm-mono"
+                        autoSize={{ minRows: 2, maxRows: 4 }}
+                        placeholder={'nginx:alpine\nharbor.corp/base/openjdk:21-jre'}
+                        onChange={() => setDraftResult(null)}
                       />
                     </Form.Item>
                   </>
@@ -1316,9 +1654,85 @@ const Environments: React.FC = () => {
       <Modal
         title={`执行环境诊断详情：${detailEnv?.name ?? ''}`}
         open={Boolean(detailEnv)}
-        width={680}
+        width={720}
         onCancel={() => setDetailEnv(null)}
         footer={[
+          ...(canManage &&
+          detailEnv &&
+          (detailEnv.kind === 'local_docker' || detailEnv.kind === 'remote_docker') &&
+          detailEnv.image_profile?.pull_policy !== 'never' &&
+          detailEnv.image_profile?.image_auth_policy !== 'local_only'
+            ? [
+                <Button
+                  key="prepull"
+                  icon={<CloudDownloadOutlined />}
+                  loading={modalPrepulling}
+                  onClick={async () => {
+                    if (!detailEnv) return;
+                    setModalPrepulling(true);
+                    try {
+                      const res = await prepullExecutionEnvironmentImages(detailEnv.id);
+                      if (res.ok) {
+                        message.success(res.message);
+                      } else {
+                        message.warning(res.message);
+                      }
+                      if (res.diagnostics) {
+                        setDetailEnv({
+                          ...detailEnv,
+                          last_test_details: res.diagnostics,
+                          detected_runtime:
+                            res.diagnostics.detected_runtime ?? detailEnv.detected_runtime,
+                        });
+                      }
+                      queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
+                    } catch (e: unknown) {
+                      message.error(e instanceof Error ? e.message : '预拉取镜像失败');
+                    } finally {
+                      setModalPrepulling(false);
+                    }
+                  }}
+                >
+                  预拉取缺失镜像
+                </Button>,
+              ]
+            : []),
+          ...(canManage && detailEnv
+            ? [
+                <Button
+                  key="recheck"
+                  icon={<SyncOutlined />}
+                  loading={modalProbing}
+                  onClick={async () => {
+                    if (!detailEnv) return;
+                    setModalProbing(true);
+                    try {
+                      const res = await testExecutionEnvironment(detailEnv.id);
+                      if (res.ok) {
+                        message.success(res.message);
+                      } else {
+                        message.warning(res.message);
+                      }
+                      setDetailEnv({
+                        ...detailEnv,
+                        last_test_ok: res.ok,
+                        last_test_message: res.message,
+                        last_test_details: res.diagnostics ?? detailEnv.last_test_details,
+                        detected_runtime:
+                          res.diagnostics?.detected_runtime ?? detailEnv.detected_runtime,
+                      });
+                      queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
+                    } catch (e: unknown) {
+                      message.error(e instanceof Error ? e.message : '重新确认失败');
+                    } finally {
+                      setModalProbing(false);
+                    }
+                  }}
+                >
+                  重新确认
+                </Button>,
+              ]
+            : []),
           <Button key="close" type="primary" onClick={() => setDetailEnv(null)}>
             关闭
           </Button>,

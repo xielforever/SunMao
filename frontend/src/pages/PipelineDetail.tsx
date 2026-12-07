@@ -2,6 +2,7 @@ import React from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  Alert,
   App,
   AutoComplete,
   Button,
@@ -26,7 +27,12 @@ import {
 import type { MenuProps } from 'antd';
 import { EditOutlined, MoreOutlined, PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import { getProject } from '../api/projects';
-import { getPipelines, triggerBuild, deletePipeline } from '../api/pipelines';
+import {
+  getPipelines,
+  triggerBuild,
+  deletePipeline,
+  validatePipelineDefinition,
+} from '../api/pipelines';
 import { getBranches } from '../api/gitee';
 import { getProjectPermissions } from '../api/users';
 import { useAuth } from '../hooks/useAuth';
@@ -35,7 +41,7 @@ import ProjectPermissionsPanel from '../components/ProjectPermissionsPanel';
 import ProjectSchedulesPanel from '../components/ProjectSchedulesPanel';
 import LastBuildCell from '../components/LastBuildCell';
 import { tintStyle, tokens } from '../theme';
-import type { Pipeline, ParamDef } from '../types';
+import type { Pipeline, ParamDef, PipelineValidateResult } from '../types';
 import dayjs from 'dayjs';
 
 const RUNNING_STATUSES = new Set(['running', 'pending', 'waiting']);
@@ -58,7 +64,31 @@ const PipelineDetail: React.FC = () => {
   const screens = Grid.useBreakpoint();
   const [triggerForm] = Form.useForm();
   const [triggerTarget, setTriggerTarget] = React.useState<Pipeline | null>(null);
+  const [triggerPreflight, setTriggerPreflight] = React.useState<PipelineValidateResult | null>(null);
+  const [triggerPreflightLoading, setTriggerPreflightLoading] = React.useState(false);
   const [editProjectOpen, setEditProjectOpen] = React.useState(false);
+
+  React.useEffect(() => {
+    if (!triggerTarget?.definition) {
+      setTriggerPreflight(null);
+      return;
+    }
+    let cancelled = false;
+    setTriggerPreflightLoading(true);
+    validatePipelineDefinition(triggerTarget.definition, projectId)
+      .then((res) => {
+        if (!cancelled) setTriggerPreflight(res);
+      })
+      .catch(() => {
+        if (!cancelled) setTriggerPreflight(null);
+      })
+      .finally(() => {
+        if (!cancelled) setTriggerPreflightLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [triggerTarget, projectId]);
   const [keyword, setKeyword] = React.useState('');
   const [page, setPage] = React.useState(1);
 
@@ -524,6 +554,26 @@ const PipelineDetail: React.FC = () => {
         destroyOnClose
       >
         <Form form={triggerForm} layout="vertical" onFinish={submitTrigger}>
+          {triggerPreflightLoading && (
+            <div style={{ marginBottom: 12 }}>
+              <Spin size="small" /> <Typography.Text type="secondary" style={{ fontSize: 12 }}>正在检查目标环境与镜像就绪状态…</Typography.Text>
+            </div>
+          )}
+          {!triggerPreflightLoading && triggerPreflight?.warnings && triggerPreflight.warnings.length > 0 && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message={`触发前风险提示（环境：${triggerPreflight.environment?.name || '默认'}）`}
+              description={
+                <ul style={{ margin: '4px 0 0 18px', padding: 0, fontSize: 12 }}>
+                  {triggerPreflight.warnings.map((w) => (
+                    <li key={w}>{w}</li>
+                  ))}
+                </ul>
+              }
+            />
+          )}
           <Form.Item
             name="branch"
             label="分支"

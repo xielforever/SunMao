@@ -183,44 +183,12 @@ impl ExecutorConfig {
         helm_image: Option<&str>,
         helm_version: Option<&str>,
     ) -> String {
-        if let Some(img) = helm_image.map(str::trim).filter(|s| !s.is_empty()) {
-            return img.to_string();
-        }
-        if let Some(ver) = helm_version.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(mapped) = self.helm_images.get(ver) {
-                if !mapped.trim().is_empty() {
-                    return mapped.trim().to_string();
-                }
-            }
-            // 前缀匹配（例如请求 "3.14"，映射表有 "3.14.4"；或请求 "v3.14" 去掉 v 后匹配）
-            let normalized = ver.strip_prefix('v').unwrap_or(ver);
-            if let Some(mapped) = self.helm_images.get(normalized) {
-                if !mapped.trim().is_empty() {
-                    return mapped.trim().to_string();
-                }
-            }
-            let mut prefix_matches: Vec<(&String, &String)> = self
-                .helm_images
-                .iter()
-                .filter(|(k, v)| {
-                    !v.trim().is_empty()
-                        && (k.strip_prefix('v').unwrap_or(k.as_str()).starts_with(&format!("{normalized}."))
-                            || normalized.starts_with(&format!("{}.", k.strip_prefix('v').unwrap_or(k.as_str()))))
-                })
-                .collect();
-            prefix_matches.sort_by(|a, b| b.0.cmp(a.0));
-            if let Some((_, mapped)) = prefix_matches.first() {
-                return mapped.trim().to_string();
-            }
-            // 沿用默认 helm_image 的仓库前缀，替换 tag
-            let base = self.helm_image.trim();
-            let repo = match base.rsplit_once(':') {
-                Some((left, right)) if !right.contains('/') => left,
-                _ => base,
-            };
-            return format!("{repo}:{normalized}");
-        }
-        self.helm_image.clone()
+        crate::pipeline::resolve_helm_image_with_map(
+            &self.helm_image,
+            &self.helm_images,
+            helm_image,
+            helm_version,
+        )
     }
 }
 

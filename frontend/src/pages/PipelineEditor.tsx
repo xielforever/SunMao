@@ -1,10 +1,11 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch, AutoComplete, Tag } from 'antd';
+import { Button, Input, Space, message, Card, Drawer, Tabs, Alert, Form, Select, Modal, Typography, Switch, AutoComplete, Tag, Table } from 'antd';
 import {
   SaveOutlined, ArrowLeftOutlined, BookOutlined, FileTextOutlined,
   CloudUploadOutlined, EyeOutlined, CodeOutlined, PlusOutlined, DeleteOutlined,
+  SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import * as yaml from 'js-yaml';
 import { getPipeline, createPipeline, updatePipeline, validatePipelineYaml } from '../api/pipelines';
@@ -18,8 +19,8 @@ import StepConfigPanel from '../components/StepConfigPanel';
 import AddStepModal from '../components/AddStepModal';
 import PipelineHelpContent from '../components/PipelineHelpContent';
 import { STEP_TYPE_CONFIG, createDefaultStep } from '../utils/stepConfig';
-import type { StepDef } from '../types';
-import { palette, tokens } from '../theme';
+import type { PipelineImageAnalysisItem, PipelineValidateResult, StepDef } from '../types';
+import { palette, tintStyle, tokens, type ToneName } from '../theme';
 
 const { Text } = Typography;
 
@@ -52,6 +53,10 @@ const PipelineEditor: React.FC = () => {
   // Tab: 'builder' | 'yaml'
   const [tab, setTab] = useState<string>('builder');
   const [helpOpen, setHelpOpen] = useState(false);
+  const [preflightOpen, setPreflightOpen] = useState(false);
+  const [preflightLoading, setPreflightLoading] = useState(false);
+  const [preflightResult, setPreflightResult] = useState<PipelineValidateResult | null>(null);
+  const [preflightError, setPreflightError] = useState<string | null>(null);
   const [templateModalOpen, setTemplateModalOpen] = useState(false);
   const [saveTemplateModalOpen, setSaveTemplateModalOpen] = useState(false);
   const [templateForm] = Form.useForm();
@@ -319,6 +324,40 @@ const PipelineEditor: React.FC = () => {
 
   const canSave = editor.pipelineDef && editor.pipelineDef.name && editor.pipelineDef.steps.length > 0;
 
+  const handleImagePreflight = async () => {
+    const content = tab === 'yaml' ? yamlContent : editor.toYaml();
+    try {
+      yaml.load(content);
+    } catch (e: unknown) {
+      message.error(`YAML 解析错误: ${(e as Error).message}`);
+      return;
+    }
+    setPreflightOpen(true);
+    setPreflightLoading(true);
+    setPreflightError(null);
+    try {
+      const res = await validatePipelineYaml(content, projectId);
+      setPreflightResult(res);
+    } catch (e: unknown) {
+      const msg = (e as Error & { response?: { data?: { message?: string } } })?.response?.data?.message
+        ?? (e as Error).message;
+      setPreflightResult(null);
+      setPreflightError(msg);
+    } finally {
+      setPreflightLoading(false);
+    }
+  };
+
+  const preflightStatusMeta: Record<string, { label: string; tone: ToneName }> = {
+    READY: { label: '已就绪 (本地)', tone: 'green' },
+    OK: { label: '校验通过', tone: 'green' },
+    PULLABLE: { label: '可拉取', tone: 'blue' },
+    WARN: { label: '风险提示', tone: 'orange' },
+    ACTION_REQUIRED: { label: '待处理', tone: 'red' },
+    BLOCKED: { label: '策略拦截', tone: 'red' },
+    SKIPPED: { label: '已跳过', tone: 'gray' },
+  };
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', height: EDITOR_HEIGHT }}>
       {/* Header */}
@@ -334,6 +373,14 @@ const PipelineEditor: React.FC = () => {
             从模板创建
           </Button>
           <Button icon={<BookOutlined />} onClick={() => setHelpOpen(true)}>语法帮助</Button>
+          <Button
+            icon={<SafetyCertificateOutlined />}
+            onClick={handleImagePreflight}
+            loading={preflightLoading}
+            disabled={!canSave}
+          >
+            镜像预检
+          </Button>
           <Button icon={<CloudUploadOutlined />} onClick={() => { templateForm.resetFields(); setSaveTemplateModalOpen(true); }}>
             存为模板
           </Button>
@@ -476,6 +523,144 @@ const PipelineEditor: React.FC = () => {
       {/* Help Drawer */}
       <Drawer title="Pipeline 语法帮助" placement="right" width={720} open={helpOpen} onClose={() => setHelpOpen(false)}>
         <PipelineHelpContent />
+      </Drawer>
+
+      {/* Image Preflight Drawer */}
+      <Drawer
+        title="镜像与环境预检（动静分离分析）"
+        placement="right"
+        width={820}
+        open={preflightOpen}
+        onClose={() => setPreflightOpen(false)}
+        extra={
+          <Button size="small" onClick={handleImagePreflight} loading={preflightLoading}>
+            重新预检
+          </Button>
+        }
+      >
+        {preflightError && (
+          <Alert type="error" message={preflightError} showIcon style={{ marginBottom: 12 }} />
+        )}
+        {preflightResult && (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Space wrap size={8}>
+              <Tag bordered={false} style={tintStyle('green')}>
+                YAML 合法 · 展开步骤 {preflightResult.expanded_step_count} 个
+              </Tag>
+              {preflightResult.environment ? (
+                <>
+                  <Tag bordered={false} style={tintStyle('blue')}>
+                    目标环境：{preflightResult.environment.name} ({preflightResult.environment.kind})
+                  </Tag>
+                  <Tag bordered={false} style={tintStyle('purple')}>
+                    鉴权：{preflightResult.environment.image_auth_policy} · 拉取：{preflightResult.environment.pull_policy}
+                  </Tag>
+                  {preflightResult.environment.target_platform && (
+                    <Tag bordered={false} style={tintStyle('teal')}>
+                      架构：{preflightResult.environment.target_platform}
+                    </Tag>
+                  )}
+                </>
+              ) : (
+                <Tag bordered={false} style={tintStyle('gray')}>
+                  目标环境：跟随平台默认档位
+                </Tag>
+              )}
+            </Space>
+
+            {preflightResult.warnings && preflightResult.warnings.length > 0 && (
+              <Alert
+                type="warning"
+                showIcon
+                message={`发现 ${preflightResult.warnings.length} 项环境或镜像风险提示`}
+                description={
+                  <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>
+                    {preflightResult.warnings.map((w) => (
+                      <li key={w}>{w}</li>
+                    ))}
+                  </ul>
+                }
+              />
+            )}
+
+            <Table<PipelineImageAnalysisItem>
+              size="small"
+              rowKey={(r, idx) => `${r.step_name}-${r.role}-${r.original_image}-${idx}`}
+              pagination={false}
+              scroll={{ x: 740 }}
+              dataSource={preflightResult.image_analysis ?? []}
+              locale={{ emptyText: '当前流水线未提取到容器镜像依赖' }}
+              columns={[
+                {
+                  title: '步骤',
+                  key: 'step',
+                  width: 135,
+                  render: (_, r) => (
+                    <Space direction="vertical" size={0}>
+                      <Text strong style={{ fontSize: 12 }}>{r.step_name}</Text>
+                      <Text type="secondary" style={{ fontSize: 11 }}>{r.step_type} · {r.role}</Text>
+                    </Space>
+                  ),
+                },
+                {
+                  title: '类别',
+                  dataIndex: 'dependency_kind',
+                  key: 'dependency_kind',
+                  width: 96,
+                  render: (k: string) =>
+                    k === 'dynamic_artifact' ? (
+                      <Tag bordered={false} style={tintStyle('purple')}>动态产物</Tag>
+                    ) : (
+                      <Tag bordered={false} style={tintStyle('blue')}>静态依赖</Tag>
+                    ),
+                },
+                {
+                  title: '镜像映射（原始 → 解析）',
+                  key: 'image',
+                  width: 245,
+                  render: (_, r) => (
+                    <Space direction="vertical" size={0}>
+                      <Text className="sm-mono" style={{ fontSize: 12 }}>{r.resolved_image}</Text>
+                      {r.resolved_image !== r.original_image && (
+                        <Text type="secondary" className="sm-mono" style={{ fontSize: 11 }}>
+                          原引用：{r.original_image}
+                        </Text>
+                      )}
+                      <Text type="secondary" style={{ fontSize: 11 }}>{r.detail}</Text>
+                    </Space>
+                  ),
+                },
+                {
+                  title: '命中凭证',
+                  key: 'cred',
+                  width: 115,
+                  render: (_, r) =>
+                    r.credential_name ? (
+                      <Tag bordered={false} style={tintStyle('teal')}>{r.credential_name}</Tag>
+                    ) : (
+                      <Text type="secondary" style={{ fontSize: 12 }}>
+                        {r.auth_source || 'none'}
+                      </Text>
+                    ),
+                },
+                {
+                  title: '就绪态',
+                  dataIndex: 'status',
+                  key: 'status',
+                  width: 110,
+                  render: (st: string) => {
+                    const meta = preflightStatusMeta[st] || { label: st, tone: 'gray' as ToneName };
+                    return (
+                      <Tag bordered={false} style={tintStyle(meta.tone)}>
+                        {meta.label}
+                      </Tag>
+                    );
+                  },
+                },
+              ]}
+            />
+          </Space>
+        )}
       </Drawer>
 
       {/* From Template Modal */}

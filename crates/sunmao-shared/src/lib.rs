@@ -16,4 +16,4 @@ pub mod pipeline;
 
 pub use config::AppConfig;
 pub use error::{AppError, AppResult};
-pub use pipeline::PipelineDef;
+pub use pipeline::{PipelineDef, PipelineImageDefaults, PipelineImageSpec};

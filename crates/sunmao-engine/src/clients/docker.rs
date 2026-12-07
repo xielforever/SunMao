@@ -11,14 +11,16 @@ use sunmao_shared::dto::{EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand};
 use tokio::process::Command;
 
 pub use sunmao_plan::{
-    hosts_match, normalize_image_ref, normalize_registry_host_token, normalize_target_platform,
-    parse_auth_mode, parse_image_auth_policy, parse_image_pull_policy, parse_kind,
-    parse_runtime_adapter, plan_container_deploy, plan_container_run, plan_docker_login,
-    plan_image_build, plan_shell_run, redact_docker_host, registry_of_image, resolve_image,
-    select_runtime, validate_image_profile_plan, validate_image_ref, validate_mirror_prefix,
+    analyze_pipeline_images, build_offline_migration_script, hosts_match, normalize_image_ref,
+    normalize_registry_host_token, normalize_target_platform, parse_auth_mode,
+    parse_image_auth_policy, parse_image_pull_policy, parse_kind, parse_runtime_adapter,
+    plan_container_deploy, plan_container_run, plan_docker_login, plan_image_build,
+    plan_shell_run, redact_docker_host, registry_of_image, resolve_image, select_runtime,
+    validate_image_profile_plan, validate_image_ref, validate_mirror_prefix,
     validate_registry_host, ContainerDeployPlans, ContainerDeploySpec, DeploymentCapabilities,
     DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment, ImageAuthPolicy,
-    ImageProfilePlan, ImagePullPolicy, NormalizedImageRef, RegistryBindingPlan, ResolvedAuth,
+    ImageDependencyKind, ImageProfilePlan, ImagePullPolicy, NormalizedImageRef,
+    PipelineImageAnalysisItem, PipelineImageInput, RegistryBindingPlan, ResolvedAuth,
     ResolvedImage, RuntimeAdapter, RuntimeChoice,
 };
 

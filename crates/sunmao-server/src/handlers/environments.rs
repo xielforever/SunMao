@@ -4,34 +4,37 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use sunmao_engine::clients::docker::{
-    local_docker_available, normalize_target_platform, parse_auth_mode, parse_runtime_adapter,
-    parse_ssh_docker_host, probe_docker_version, probe_remote_ssh_runtime, pull_image_on_target,
-    redact_docker_host, resolve_image, DockerAuthContext, DockerAuthMaterial, ImageAuthPolicy,
-    ImageProfilePlan, ImagePullPolicy, ResolvedAuth, RuntimeAdapter,
+    analyze_pipeline_images, build_offline_migration_script, local_docker_available,
+    normalize_target_platform, parse_auth_mode, parse_runtime_adapter, parse_ssh_docker_host,
+    probe_docker_version, probe_remote_ssh_runtime, pull_image_on_target, redact_docker_host,
+    resolve_image, DockerAuthContext, DockerAuthMaterial, ImageAuthPolicy, ImageDependencyKind,
+    ImageProfilePlan, ImagePullPolicy, PipelineImageAnalysisItem, ResolvedAuth, RuntimeAdapter,
 };
 use sunmao_engine::clients::kubernetes::KubeClient;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
 use crate::handlers::registry_probe::{
-    append_image_preflight_checks, append_registry_login_checks, collect_preflight_images,
-    fetch_env_registries_map, load_env_registry_plans_and_creds, parse_and_validate_image_profile,
+    append_image_preflight_checks, append_registry_login_checks, cached_image_status_map,
+    collect_preflight_images, fetch_env_registries_map, load_env_registry_plans_and_creds,
+    load_explicit_cred_hosts, parse_and_validate_image_profile, specs_to_pipeline_inputs,
     sync_env_registries, validate_registry_bindings,
 };
 use crate::middleware::audit::log_audit;
 use crate::middleware::auth::AuthUser;
 use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{
-    CreateExecutionEnvironmentRequest, EnvDiagnosticCheck, EnvDiagnostics,
-    EnvRegistryBindingInput, EnvRegistryBindingResponse, ExecutionCapabilitiesResponse,
-    ExecutionEnvironmentResponse, PrepullImageItemResult, PrepullImagesRequest,
-    PrepullImagesResponse, TestExecutionEnvironmentRequest, TestExecutionEnvironmentResponse,
-    UpdateExecutionEnvironmentRequest,
+    CreateExecutionEnvironmentRequest, EnvDiagnosticCheck, EnvDiagnostics, EnvPipelineImageRef,
+    EnvPipelineImagesResponse, EnvRegistryBindingInput, EnvRegistryBindingResponse,
+    ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse, PrepullImageItemResult,
+    PrepullImagesRequest, PrepullImagesResponse, TestExecutionEnvironmentRequest,
+    TestExecutionEnvironmentResponse, UpdateExecutionEnvironmentRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::ExecutionEnvironment;
+use sunmao_shared::pipeline::{PipelineDef, PipelineImageDefaults};
 
 #[derive(Debug, Deserialize)]
 pub struct DeleteEnvQuery {
@@ -1308,6 +1311,174 @@ pub async fn prepull_images(
     }))
 }
 
+fn aggregate_env_pipeline_images(
+    per_pipeline_items: Vec<(String, Vec<PipelineImageAnalysisItem>)>,
+    profile: &ImageProfilePlan,
+    cached_status_map: &std::collections::HashMap<String, String>,
+    target_platform: Option<&str>,
+    effective_adapter: &str,
+) -> (
+    Vec<EnvPipelineImageRef>,
+    Vec<EnvPipelineImageRef>,
+    String,
+    String,
+) {
+    let is_offline = profile.pull_policy == ImagePullPolicy::Never
+        || profile.image_auth_policy == ImageAuthPolicy::LocalOnly;
+    let mut static_map: BTreeMap<String, EnvPipelineImageRef> = BTreeMap::new();
+    let mut dynamic_map: BTreeMap<String, EnvPipelineImageRef> = BTreeMap::new();
+
+    for (pipeline_name, items) in per_pipeline_items {
+        for item in items {
+            let preferred_image = if is_offline {
+                item.original_image.clone()
+            } else {
+                item.resolved_image.clone()
+            };
+            let key = format!("{preferred_image}|{}", item.resolved_image);
+            let target_map = match item.dependency_kind {
+                ImageDependencyKind::StaticDependency => &mut static_map,
+                ImageDependencyKind::DynamicArtifact => &mut dynamic_map,
+            };
+            let entry = target_map.entry(key).or_insert_with(|| EnvPipelineImageRef {
+                image: preferred_image,
+                resolved_image: item.resolved_image.clone(),
+                dependency_kind: item.dependency_kind.as_str().to_string(),
+                credential_name: item.credential_name.clone(),
+                pipelines: vec![],
+                steps: vec![],
+                cached_status: cached_status_map
+                    .get(&item.resolved_image)
+                    .or_else(|| cached_status_map.get(&item.original_image))
+                    .cloned(),
+            });
+            if !entry.pipelines.iter().any(|p| p == &pipeline_name) {
+                entry.pipelines.push(pipeline_name.clone());
+            }
+            let step_ref = format!("{pipeline_name}/{}", item.step_name);
+            if !entry.steps.iter().any(|s| s == &step_ref) {
+                entry.steps.push(step_ref);
+            }
+            if entry.credential_name.is_none() {
+                entry.credential_name = item.credential_name;
+            }
+        }
+    }
+
+    let static_images: Vec<EnvPipelineImageRef> = static_map.into_values().collect();
+    let dynamic_artifacts: Vec<EnvPipelineImageRef> = dynamic_map.into_values().collect();
+
+    let mut script_targets: Vec<String> = static_images
+        .iter()
+        .map(|s| s.image.clone())
+        .collect();
+    for raw in &profile.required_images {
+        let t = raw.trim();
+        if !t.is_empty() && !t.contains("${") {
+            let resolved_str = resolve_image(t, None, None, profile, &[])
+                .map(|r| if is_offline { r.original_image } else { r.effective_image })
+                .unwrap_or_else(|_| t.to_string());
+            if !script_targets.iter().any(|x| x == &resolved_str) {
+                script_targets.push(resolved_str);
+            }
+        }
+    }
+
+    let (export_script, import_script) = build_offline_migration_script(
+        &script_targets,
+        target_platform,
+        Some(effective_adapter),
+    );
+    (static_images, dynamic_artifacts, export_script, import_script)
+}
+
+/// GET /api/execution-environments/{id}/pipeline-images
+/// 汇总所有引用该执行环境的项目流水线静态依赖镜像，并按目标机架构生成批量离线迁移脚本
+pub async fn pipeline_images(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<EnvPipelineImagesResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "environment.read")?;
+
+    let select_sql = format!(
+        "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
+    );
+    let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
+
+    let (_, profile_plan) = parse_and_validate_image_profile(Some(&existing.image_profile))?;
+    let registries = load_existing_reg_inputs(&state.db, id).await?;
+    let (binding_plans, _) = load_env_registry_plans_and_creds(
+        &state.db,
+        existing.default_registry_credential_id,
+        &registries,
+    )
+    .await?;
+
+    let (target_platform, cached_adapter, cached_status_map) =
+        cached_image_status_map(existing.last_test_details.as_ref());
+    let platform = target_platform.or_else(|| {
+        if existing.kind == "local_docker" {
+            Some(normalize_target_platform(std::env::consts::ARCH))
+        } else {
+            None
+        }
+    });
+    let effective_adapter = cached_adapter.unwrap_or_else(|| existing.runtime_adapter.clone());
+
+    let include_default = existing.is_default && existing.enabled;
+    let pipeline_rows: Vec<(String, Uuid, serde_json::Value)> = sqlx::query_as(
+        "SELECT name, project_id, definition FROM pipelines \
+         WHERE definition->>'environment' = $1 \
+            OR ($2 AND (definition->>'environment' IS NULL OR btrim(definition->>'environment') = '')) \
+         ORDER BY name ASC",
+    )
+    .bind(&existing.name)
+    .bind(include_default)
+    .fetch_all(&state.db)
+    .await?;
+
+    let defaults = PipelineImageDefaults::from(&state.config_manager.current().executor);
+    let mut per_pipeline_items = Vec::new();
+    for (p_name, p_project_id, def_val) in &pipeline_rows {
+        let Ok(def) = PipelineDef::from_json(def_val) else {
+            continue;
+        };
+        let specs = def.referenced_image_specs(&defaults);
+        let (explicit_hosts, _) =
+            load_explicit_cred_hosts(&state.db, Some(*p_project_id), &specs).await?;
+        let inputs = specs_to_pipeline_inputs(specs, &explicit_hosts);
+        let analyzed = analyze_pipeline_images(&inputs, &profile_plan, &binding_plans, false);
+        per_pipeline_items.push((p_name.clone(), analyzed));
+    }
+
+    let (static_images, dynamic_artifacts, offline_export_script, offline_import_script) =
+        aggregate_env_pipeline_images(
+            per_pipeline_items,
+            &profile_plan,
+            &cached_status_map,
+            platform.as_deref(),
+            &effective_adapter,
+        );
+
+    Ok(Json(EnvPipelineImagesResponse {
+        environment_id: existing.id,
+        environment_name: existing.name,
+        kind: existing.kind,
+        target_platform: platform,
+        runtime_adapter: effective_adapter,
+        pipeline_count: pipeline_rows.len(),
+        static_images,
+        dynamic_artifacts,
+        offline_export_script,
+        offline_import_script,
+    }))
+}
+
 /// DELETE /api/execution-environments/{id}
 pub async fn remove(
     State(state): State<AppState>,
@@ -1579,5 +1750,82 @@ mod tests {
 
         let eleven: Vec<String> = (0..11).map(|i| format!("alpine:3.{i}")).collect();
         assert!(resolve_prepull_targets(&eleven, None, &profile).is_err());
+    }
+
+    #[test]
+    fn test_aggregate_env_pipeline_images_merges_pipelines_and_builds_offline_scripts() {
+        let mut profile = ImageProfilePlan::default();
+        profile.required_images = vec!["harbor.corp/base/extra:1.0".to_string()];
+        let mut cached = std::collections::HashMap::new();
+        cached.insert("nginx:alpine".to_string(), "READY".to_string());
+
+        let items = vec![
+            (
+                "pipe-a".to_string(),
+                vec![
+                    PipelineImageAnalysisItem {
+                        step_name: "run-a".to_string(),
+                        step_type: "container_deploy".to_string(),
+                        role: "deploy".to_string(),
+                        dependency_kind: ImageDependencyKind::StaticDependency,
+                        original_image: "nginx:alpine".to_string(),
+                        resolved_image: "nginx:alpine".to_string(),
+                        registry_host: Some("docker.io".to_string()),
+                        credential_name: None,
+                        auth_source: Some("anonymous".to_string()),
+                        pull_policy: "if_not_present".to_string(),
+                        status: "OK".to_string(),
+                        detail: "ok".to_string(),
+                    },
+                    PipelineImageAnalysisItem {
+                        step_name: "build-a".to_string(),
+                        step_type: "kaniko_build".to_string(),
+                        role: "build_destination".to_string(),
+                        dependency_kind: ImageDependencyKind::DynamicArtifact,
+                        original_image: "harbor.corp/app:${TAG}".to_string(),
+                        resolved_image: "harbor.corp/app:${TAG}".to_string(),
+                        registry_host: Some("harbor.corp".to_string()),
+                        credential_name: Some("harbor-cred".to_string()),
+                        auth_source: Some("env_binding".to_string()),
+                        pull_policy: "if_not_present".to_string(),
+                        status: "OK".to_string(),
+                        detail: "dynamic".to_string(),
+                    },
+                ],
+            ),
+            (
+                "pipe-b".to_string(),
+                vec![PipelineImageAnalysisItem {
+                    step_name: "run-b".to_string(),
+                    step_type: "container_deploy".to_string(),
+                    role: "deploy".to_string(),
+                    dependency_kind: ImageDependencyKind::StaticDependency,
+                    original_image: "nginx:alpine".to_string(),
+                    resolved_image: "nginx:alpine".to_string(),
+                    registry_host: Some("docker.io".to_string()),
+                    credential_name: None,
+                    auth_source: Some("anonymous".to_string()),
+                    pull_policy: "if_not_present".to_string(),
+                    status: "OK".to_string(),
+                    detail: "ok".to_string(),
+                }],
+            ),
+        ];
+
+        let (statics, dynamics, exp, imp) = aggregate_env_pipeline_images(
+            items,
+            &profile,
+            &cached,
+            Some("linux/arm64"),
+            "ssh_cli_podman",
+        );
+        assert_eq!(statics.len(), 1);
+        assert_eq!(statics[0].pipelines, vec!["pipe-a", "pipe-b"]);
+        assert_eq!(statics[0].cached_status.as_deref(), Some("READY"));
+        assert_eq!(dynamics.len(), 1);
+        assert!(exp.contains("PLATFORM='linux/arm64'"));
+        assert!(exp.contains("'nginx:alpine'"));
+        assert!(exp.contains("'harbor.corp/base/extra:1.0'"));
+        assert!(imp.contains("podman load -i"));
     }
 }

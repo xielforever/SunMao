@@ -62,6 +62,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/execution-environments/{id}", put(handlers::environments::update).delete(handlers::environments::remove))
         .route("/execution-environments/{id}/test", post(handlers::environments::test_existing))
         .route("/execution-environments/{id}/prepull", post(handlers::environments::prepull_images))
+        .route("/execution-environments/{id}/pipeline-images", get(handlers::environments::pipeline_images))
         // 模板管理
         .route("/templates", get(handlers::templates::list).post(handlers::templates::create))
         .route("/templates/{id}", delete(handlers::templates::remove))

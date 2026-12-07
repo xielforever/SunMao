@@ -1,5 +1,5 @@
 import client from './client';
-import type { Pipeline, PaginatedResponse } from '../types';
+import type { Pipeline, PaginatedResponse, PipelineValidateResult } from '../types';
 
 export async function getPipelines(projectId: string, page = 1, pageSize = 20): Promise<PaginatedResponse<Pipeline>> {
   const { data } = await client.get(`/projects/${projectId}/pipelines`, {
@@ -42,16 +42,28 @@ export async function triggerBuild(
 }
 
 /**
- * 静态校验 Pipeline YAML（不写库）。
- * 成功返回 { ok: true, expanded_step_count }；
- * 失败抛 AppError（validation 错误）。
+ * 静态校验 Pipeline YAML（不写库），并返回目标环境与动静分离镜像预检摘要。
  */
 export async function validatePipelineYaml(
   definitionYaml: string,
   projectId?: string
-): Promise<{ ok: true; expanded_step_count: number }> {
+): Promise<PipelineValidateResult> {
   const { data } = await client.post(`/pipelines/validate`, {
     definition_yaml: definitionYaml,
+    ...(projectId ? { project_id: projectId } : {}),
+  });
+  return data;
+}
+
+/**
+ * 基于已存储的 Pipeline definition JSON 做静态镜像与环境风险预检（不写库）。
+ */
+export async function validatePipelineDefinition(
+  definition: unknown,
+  projectId?: string
+): Promise<PipelineValidateResult> {
+  const { data } = await client.post(`/pipelines/validate`, {
+    definition,
     ...(projectId ? { project_id: projectId } : {}),
   });
   return data;

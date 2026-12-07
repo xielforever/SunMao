@@ -7,16 +7,25 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::handlers::registry_probe::{
+    cached_image_status_map, fetch_env_registries_map, load_env_registry_plans_and_creds,
+    load_explicit_cred_hosts, parse_and_validate_image_profile, specs_to_pipeline_inputs,
+};
 use crate::middleware::audit::log_audit;
 use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::{require_pipeline, require_project};
+use sunmao_engine::clients::docker::{
+    analyze_pipeline_images, normalize_target_platform, ImageDependencyKind, ImageProfilePlan,
+    RegistryBindingPlan,
+};
 use sunmao_shared::dto::{
-    CreatePipelineRequest, LastBuildSummary, ListResponse, PaginationParams, PipelineResponse,
-    UpdatePipelineRequest,
+    CreatePipelineRequest, EnvRegistryBindingInput, LastBuildSummary, ListResponse,
+    PaginationParams, PipelineImageAnalysisItemResponse, PipelineResponse,
+    PipelineValidateEnvSummary, PipelineValidateResponse, UpdatePipelineRequest,
 };
 use sunmao_shared::error::AppResult;
-use sunmao_shared::models::Pipeline;
-use sunmao_shared::pipeline::PipelineDef;
+use sunmao_shared::models::{ExecutionEnvironment, Pipeline};
+use sunmao_shared::pipeline::{PipelineDef, PipelineImageDefaults};
 
 /// GET /api/projects/:project_id/pipelines
 pub async fn list(
@@ -256,43 +265,333 @@ async fn validate_pipeline_credentials(
 
 /// POST /api/pipelines/validate
 ///
-/// 静态校验 YAML：解析 + PipelineDef::validate() + for_each 展开 dry-run。
-/// 若请求体携带 `project_id`，同时校验所引用的凭证是否属于本项目或全局。
+/// 静态校验 YAML（支持 `definition_yaml` 字符串或 `definition` 对象）：
+/// 解析 + `PipelineDef::validate()` + `for_each` 展开 dry-run + 动静分离镜像预检分析。
+/// 若请求体携带 `project_id`，同时校验所引用的凭证是否属于本项目或全局（仅返回脱敏凭证摘要）。
 pub async fn validate(
     State(state): State<AppState>,
     Json(req): Json<serde_json::Value>,
-) -> AppResult<Json<serde_json::Value>> {
-    let yaml = req
+) -> AppResult<Json<PipelineValidateResponse>> {
+    let parsed = if let Some(yaml) = req
         .get("definition_yaml")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            sunmao_shared::AppError::Validation("definition_yaml is required".into())
-        })?;
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        PipelineDef::from_yaml(yaml).map_err(|e| {
+            sunmao_shared::AppError::Validation(format!("YAML parse error: {}", e))
+        })?
+    } else if let Some(def_val) = req.get("definition").filter(|v| v.is_object()) {
+        PipelineDef::from_json(def_val).map_err(|e| {
+            sunmao_shared::AppError::Validation(format!("invalid pipeline definition: {}", e))
+        })?
+    } else {
+        return Err(sunmao_shared::AppError::Validation(
+            "definition_yaml is required".into(),
+        ));
+    };
 
-    let parsed = PipelineDef::from_yaml(yaml).map_err(|e| {
-        sunmao_shared::AppError::Validation(format!("YAML parse error: {}", e))
-    })?;
     parsed.validate().map_err(|e| {
         sunmao_shared::AppError::Validation(format!("validation error: {}", e))
     })?;
 
-    if let Some(pid_str) = req.get("project_id").and_then(|v| v.as_str()) {
-        if let Ok(pid) = Uuid::parse_str(pid_str.trim()) {
-            validate_pipeline_credentials(&state.db, pid, &parsed).await?;
+    let project_id_opt = req
+        .get("project_id")
+        .and_then(|v| v.as_str())
+        .and_then(|s| Uuid::parse_str(s.trim()).ok());
+    if let Some(pid) = project_id_opt {
+        validate_pipeline_credentials(&state.db, pid, &parsed).await?;
+    }
+
+    let empty_env = std::collections::HashMap::new();
+    let expanded = sunmao_engine::dsl::expand::expand_for_each(parsed.steps.clone(), &empty_env)
+        .map_err(|e| {
+            sunmao_shared::AppError::Validation(format!("for_each expansion error: {}", e))
+        })?;
+
+    let (environment, image_analysis, warnings) =
+        analyze_pipeline_for_validate(&state, &parsed, project_id_opt).await?;
+
+    Ok(Json(PipelineValidateResponse {
+        ok: true,
+        expanded_step_count: expanded.len(),
+        environment,
+        image_analysis,
+        warnings,
+    }))
+}
+
+async fn analyze_pipeline_for_validate(
+    state: &AppState,
+    parsed: &PipelineDef,
+    project_id_opt: Option<Uuid>,
+) -> AppResult<(
+    Option<PipelineValidateEnvSummary>,
+    Vec<PipelineImageAnalysisItemResponse>,
+    Vec<String>,
+)> {
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warn = |msg: String| {
+        if !msg.is_empty() && !warnings.iter().any(|w| w == &msg) {
+            warnings.push(msg);
+        }
+    };
+
+    let requested_env = parsed
+        .environment
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let env_cols = "id, name, kind, description, docker_host, auth_mode, runtime_adapter, detected_runtime, \
+        credential_id, default_registry_credential_id, image_profile, k8s_namespace, enabled, is_default, \
+        last_tested_at, last_test_ok, last_test_message, last_test_details, created_at, updated_at";
+
+    let env_row: Option<ExecutionEnvironment> = if let Some(name) = requested_env {
+        sqlx::query_as(&format!(
+            "SELECT {env_cols} FROM execution_environments WHERE name = $1 LIMIT 1"
+        ))
+        .bind(name)
+        .fetch_optional(&state.db)
+        .await?
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT {env_cols} FROM execution_environments WHERE is_default = true AND enabled = true ORDER BY updated_at DESC LIMIT 1"
+        ))
+        .fetch_optional(&state.db)
+        .await?
+    };
+
+    let mut is_host_env = false;
+    let mut profile_plan = ImageProfilePlan::default();
+    let mut binding_plans: Vec<RegistryBindingPlan> = Vec::new();
+    let mut cached_status_map: HashMap<String, String> = HashMap::new();
+    let mut env_summary: Option<PipelineValidateEnvSummary> = None;
+
+    if let Some(env_rec) = env_row {
+        if !env_rec.enabled {
+            push_warn(format!("目标执行环境「{}」当前已停用", env_rec.name));
+        }
+        if env_rec.last_test_ok == Some(false) {
+            push_warn(format!(
+                "目标执行环境「{}」最近连通性探测失败：{}",
+                env_rec.name,
+                env_rec
+                    .last_test_message
+                    .as_deref()
+                    .unwrap_or("请前往执行环境页面重新探测")
+            ));
+        } else if env_rec.last_test_ok.is_none() {
+            push_warn(format!(
+                "目标执行环境「{}」尚未完成连通性与镜像预检",
+                env_rec.name
+            ));
+        }
+
+        let (_, parsed_profile) = parse_and_validate_image_profile(Some(&env_rec.image_profile))?;
+        profile_plan = parsed_profile;
+
+        let reg_map = fetch_env_registries_map(&state.db, &[env_rec.id]).await?;
+        let reg_inputs: Vec<EnvRegistryBindingInput> = reg_map
+            .get(&env_rec.id)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|i| EnvRegistryBindingInput {
+                        credential_id: i.credential_id,
+                        repo_prefix: i.repo_prefix.clone(),
+                        priority: i.priority,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (plans, _) = load_env_registry_plans_and_creds(
+            &state.db,
+            env_rec.default_registry_credential_id,
+            &reg_inputs,
+        )
+        .await?;
+        binding_plans = plans;
+
+        let (platform, _adapter, status_map) =
+            cached_image_status_map(env_rec.last_test_details.as_ref());
+        cached_status_map = status_map;
+
+        env_summary = Some(PipelineValidateEnvSummary {
+            id: Some(env_rec.id),
+            name: env_rec.name,
+            kind: env_rec.kind,
+            is_default: env_rec.is_default,
+            enabled: env_rec.enabled,
+            last_test_ok: env_rec.last_test_ok,
+            target_platform: platform,
+            image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
+            pull_policy: profile_plan.pull_policy.as_str().to_string(),
+        });
+    } else if let Some(req_name) = requested_env {
+        match req_name {
+            "host" => {
+                is_host_env = true;
+                env_summary = Some(PipelineValidateEnvSummary {
+                    id: None,
+                    name: "host".to_string(),
+                    kind: "host".to_string(),
+                    is_default: false,
+                    enabled: true,
+                    last_test_ok: Some(true),
+                    target_platform: None,
+                    image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
+                    pull_policy: profile_plan.pull_policy.as_str().to_string(),
+                });
+            }
+            "local_docker" => {
+                env_summary = Some(PipelineValidateEnvSummary {
+                    id: None,
+                    name: "local_docker".to_string(),
+                    kind: "local_docker".to_string(),
+                    is_default: false,
+                    enabled: true,
+                    last_test_ok: None,
+                    target_platform: Some(normalize_target_platform(std::env::consts::ARCH)),
+                    image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
+                    pull_policy: profile_plan.pull_policy.as_str().to_string(),
+                });
+            }
+            "kubernetes" => {
+                env_summary = Some(PipelineValidateEnvSummary {
+                    id: None,
+                    name: "kubernetes".to_string(),
+                    kind: "kubernetes".to_string(),
+                    is_default: false,
+                    enabled: true,
+                    last_test_ok: None,
+                    target_platform: None,
+                    image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
+                    pull_policy: profile_plan.pull_policy.as_str().to_string(),
+                });
+            }
+            other => {
+                push_warn(format!("流水线指定的执行环境「{other}」未在平台登记"));
+            }
         }
     }
 
-    // for_each 展开 dry-run（以最小 env 验证表达式可求值）
-    let empty_env = std::collections::HashMap::new();
-    let expanded = sunmao_engine::dsl::expand::expand_for_each(parsed.steps.clone(), &empty_env);
-    match expanded {
-        Ok(steps) => Ok(Json(serde_json::json!({
-            "ok": true,
-            "expanded_step_count": steps.len(),
-        }))),
-        Err(e) => Err(sunmao_shared::AppError::Validation(format!(
-            "for_each expansion error: {}",
-            e
-        ))),
+    let defaults = PipelineImageDefaults::from(&state.config_manager.current().executor);
+    let specs = parsed.referenced_image_specs(&defaults);
+    let (explicit_hosts, missing_creds) =
+        load_explicit_cred_hosts(&state.db, project_id_opt, &specs).await?;
+    for missing in &missing_creds {
+        push_warn(format!(
+            "步骤显式引用的镜像仓库凭证「{missing}」不存在或对当前项目不可见"
+        ));
+    }
+
+    let inputs = specs_to_pipeline_inputs(specs, &explicit_hosts);
+    let analyzed = analyze_pipeline_images(&inputs, &profile_plan, &binding_plans, is_host_env);
+
+    let mut response_items = Vec::with_capacity(analyzed.len());
+    for mut item in analyzed {
+        if let Some(ref exp_cred) = item.credential_name {
+            if item.auth_source.as_deref() == Some("step_explicit")
+                && missing_creds.contains(exp_cred)
+            {
+                item.status = "WARN".to_string();
+                item.detail = format!(
+                    "步骤显式凭证「{}」不存在或无权限访问，构建拉取可能失败",
+                    exp_cred
+                );
+            }
+        }
+        if item.dependency_kind == ImageDependencyKind::StaticDependency
+            && item.status != "BLOCKED"
+            && item.status != "SKIPPED"
+        {
+            if let Some(cached) = cached_status_map
+                .get(&item.resolved_image)
+                .or_else(|| cached_status_map.get(&item.original_image))
+            {
+                item.status = cached.clone();
+                if cached == "ACTION_REQUIRED" {
+                    item.detail = format!(
+                        "{}（最近环境预检标记为待处理，请在执行环境页查看修复命令）",
+                        item.detail
+                    );
+                } else if cached == "READY" {
+                    item.detail = "目标环境最近预检已确认本地缓存就绪".to_string();
+                } else if cached == "PULLABLE" {
+                    item.detail = "目标环境最近预检已确认仓库 Manifest 与鉴权可达（未缓存）".to_string();
+                }
+            }
+        }
+
+        if matches!(item.status.as_str(), "BLOCKED" | "ACTION_REQUIRED" | "WARN") {
+            push_warn(format!(
+                "步骤「{}」镜像 {} [{}]：{}",
+                item.step_name, item.resolved_image, item.status, item.detail
+            ));
+        }
+
+        response_items.push(PipelineImageAnalysisItemResponse {
+            step_name: item.step_name,
+            step_type: item.step_type,
+            role: item.role,
+            dependency_kind: item.dependency_kind.as_str().to_string(),
+            original_image: item.original_image,
+            resolved_image: item.resolved_image,
+            registry_host: item.registry_host,
+            credential_name: item.credential_name,
+            auth_source: item.auth_source,
+            pull_policy: item.pull_policy,
+            status: item.status,
+            detail: item.detail,
+        });
+    }
+
+    Ok((env_summary, response_items, warnings))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pipeline_validate_response_preserves_legacy_ok_and_adds_image_analysis() {
+        let resp = PipelineValidateResponse {
+            ok: true,
+            expanded_step_count: 3,
+            environment: Some(PipelineValidateEnvSummary {
+                id: None,
+                name: "edge-podman".to_string(),
+                kind: "remote_docker".to_string(),
+                is_default: false,
+                enabled: true,
+                last_test_ok: Some(true),
+                target_platform: Some("linux/amd64".to_string()),
+                image_auth_policy: "auto_by_domain".to_string(),
+                pull_policy: "if_not_present".to_string(),
+            }),
+            image_analysis: vec![PipelineImageAnalysisItemResponse {
+                step_name: "build".to_string(),
+                step_type: "kaniko_build".to_string(),
+                role: "build_destination".to_string(),
+                dependency_kind: "dynamic_artifact".to_string(),
+                original_image: "harbor.corp/app:${TAG}".to_string(),
+                resolved_image: "harbor.corp/app:${TAG}".to_string(),
+                registry_host: Some("harbor.corp".to_string()),
+                credential_name: Some("harbor-cred".to_string()),
+                auth_source: Some("env_binding".to_string()),
+                pull_policy: "if_not_present".to_string(),
+                status: "OK".to_string(),
+                detail: "动态构建产物".to_string(),
+            }],
+            warnings: vec![],
+        };
+        let json_val = serde_json::to_value(&resp).unwrap();
+        assert_eq!(json_val["ok"], serde_json::json!(true));
+        assert_eq!(json_val["expanded_step_count"], serde_json::json!(3));
+        assert_eq!(
+            json_val["image_analysis"][0]["dependency_kind"],
+            serde_json::json!("dynamic_artifact")
+        );
     }
 }

@@ -293,11 +293,49 @@ def verify_ca2(base_url: str, token: str, env_name: Optional[str]) -> str:
         http_req(base_url, f"/api/credentials/{cred_id}", method="DELETE", token=token)
 
 
-def verify_ca3(base_url: str, token: str, env_name: str, image: str) -> str:
+def fetch_build_logs(base_url: str, build_id: str, token: str) -> str:
+    st, raw = http_req(base_url, f"/api/builds/{build_id}/logs", token=token)
+    if st != 200:
+        return f"(failed to fetch logs status={st}: {raw[:300]})"
+    chunks: List[str] = []
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            payload_str = line[5:].strip()
+            try:
+                obj = json.loads(payload_str)
+            except Exception:
+                continue
+            content = obj.get("content")
+            if isinstance(content, str) and content:
+                chunks.append(content)
+    return "\n".join(chunks) if chunks else raw
+
+
+def resolve_swr_credential_name(base_url: str, token: str) -> Optional[str]:
+    st, raw = http_req(base_url, "/api/credentials?page=1&page_size=100", token=token)
+    if st != 200:
+        return None
+    items = json.loads(raw).get("items", [])
+    for c in items:
+        if c.get("scope") == "global" and c.get("cred_type") in ("swr_auth", "docker_registry"):
+            return c.get("name")
+    return None
+
+
+def verify_ca3(
+    base_url: str,
+    token: str,
+    env_name: str,
+    image: str,
+    registry_credential: Optional[str] = None,
+) -> str:
     tag = str(int(time.time()))
     project_id = None
     pipeline_id = None
     container_name = f"sunmao-verify-ca3-{tag}"
+    eff_reg_cred = registry_credential.strip() if registry_credential else None
+    if not eff_reg_cred and image.startswith("swr."):
+        eff_reg_cred = resolve_swr_credential_name(base_url, token)
     try:
         st_proj, proj_raw = http_req(
             base_url,
@@ -315,13 +353,14 @@ def verify_ca3(base_url: str, token: str, env_name: str, image: str) -> str:
             raise CheckFailure(f"创建临时项目失败 {st_proj}: {proj_raw}")
         project_id = json.loads(proj_raw)["id"]
 
+        reg_line = f"    registry_credential: {eff_reg_cred}\n" if eff_reg_cred else ""
         pipe_yaml = f"""name: verify-ca3-pipe-{tag}
 environment: {env_name}
 steps:
   - type: container_deploy
     name: deploy-demo
     image: {image}
-    container_name: {container_name}
+{reg_line}    container_name: {container_name}
     restart_policy: unless-stopped
     pull_policy: if_not_present
     health_check_secs: 2
@@ -360,7 +399,7 @@ steps:
                 b_obj = json.loads(b_raw)
                 status = b_obj.get("status", "")
                 if status in ("success", "failed", "cancelled"):
-                    logs_joined = "\n".join((s.get("log_output") or "") for s in b_obj.get("steps", []))
+                    logs_joined = fetch_build_logs(base_url, build_id, token)
                     break
                 time.sleep(2)
 
@@ -438,6 +477,11 @@ def main() -> int:
         default="swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine",
         help="ca3 测试部署镜像",
     )
+    parser.add_argument(
+        "--registry-credential",
+        default=None,
+        help="ca3 镜像仓库凭证名（留空且为 swr.* 镜像时自动匹配全局 swr_auth/docker_registry 凭证）",
+    )
     args = parser.parse_args()
 
     stages = parse_stages(args.stage)
@@ -500,7 +544,7 @@ def main() -> int:
                     if not args.env_name:
                         results.append(("CA3", "SKIP", "未指定 --env-name，跳过真实容器主机双次部署"))
                     else:
-                        msg = verify_ca3(args.base_url, token, args.env_name, args.image)
+                        msg = verify_ca3(args.base_url, token, args.env_name, args.image, args.registry_credential)
                         results.append(("CA3", "PASS", msg))
                 elif stage == "ca4":
                     msg = verify_ca4(args.frontend_url)

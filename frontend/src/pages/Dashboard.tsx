@@ -12,21 +12,25 @@ import { getStats } from '../api/stats';
 import { approveBuild, rejectBuild } from '../api/builds';
 import { getApprovals } from '../api/approvals';
 import StatusBadge from '../components/StatusBadge';
+import { useAuth } from '../hooks/useAuth';
 import dayjs from 'dayjs';
 import { palette, tokens } from '../theme';
 
 const Dashboard: React.FC = () => {
   const navigate = useNavigate();
+  const { isAuthenticated } = useAuth();
 
   const { data: stats, isLoading } = useQuery({
     queryKey: ['dashboard-stats'],
     queryFn: getStats,
+    enabled: isAuthenticated,
     refetchInterval: 15_000,
   });
 
   const { data: approvals, refetch: refetchApprovals } = useQuery({
     queryKey: ['approvals'],
     queryFn: getApprovals,
+    enabled: isAuthenticated,
     refetchInterval: 10_000,
   });
 

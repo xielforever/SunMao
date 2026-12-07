@@ -56,8 +56,8 @@
 
 | 对应验收 | 工作项 / Issue | PR／提交与验证环境 | 实际验证与结果 | 证据与待补项 |
 | --- | --- | --- | --- | --- |
-| C1 | CA1 | 待实施 | 待执行 | 待创建 Issue 后按实施补齐 |
-| C2 | CA2 | 待实施 | 待执行 | 待创建 Issue 后按实施补齐 |
-| C3 | CA3 | 待实施 | 待执行 | 待创建 Issue 后按实施补齐 |
-| C4 | CA4 | 待实施 | 待执行 | 待创建 Issue 后按实施补齐 |
-| C5 | CA5 | 待实施 | 待执行 | 待创建 Issue 后按实施补齐 |
+| C1 | CA1 / `#58` | `main@2de8339` + 本次修复；CCE Helm Rev `21`（`sunmao-server:20261207-2de8339-fix`） | `migrations/0017_env_runtime_adapter.sql` 0 CRLF；`cargo test --workspace -j 1`（131 passed / 0 failed，含 `runtime_adapter_whitelist_and_fallback_work` 与 `test_connection_config_changed_detects_only_connection_edits`）；`scripts/run_regression.ps1` `CA1` PASS（默认 `'auto'`、非法枚举 `400`、`ssh_cli_*` 创建/更新/列表读回与清理） | 完整覆盖（`#58` 已闭环） |
+| C2 | CA2 / `#59` | `main@2de8339` + 本次修复；CCE Helm Rev `21`（`113-docker` 主机） | `cargo test --workspace -j 1` 通过 11 组 `test_parse_ssh_probe_output_and_matrix_diagnostics`；`scripts/run_regression.ps1` `CA2` PASS（草稿及落库 `diagnostics`、零私钥泄露、`113-docker` 实机探测选用 `ssh_cli_podman`）；浏览器在 `113-docker` 点击「测试」连通并弹出结构化诊断卡片（识别 `podman 5.8.2 (rootful)`） | 完整覆盖（`#59` 已闭环） |
+| C3 | CA3 / `#60` | `main@2de8339` + 本次修复；CCE Helm Rev `21`（`113-docker` Podman 5.8.2） | `cargo test --workspace -j 1` 通过 `test_build_ssh_cli_argv_whitelist_and_strict_quoting` 与 `image_build_rejects_ssh_cli_adapters_with_clear_message`；`scripts/run_regression.ps1` `CA3` PASS（`113-docker` 连续 2 次 `container_deploy` 均 `success`，日志含 `[runtime] adapter=ssh_cli_podman`、零私钥/密码泄露，临时项目/流水线已清理） | 完整覆盖（`#60` 已闭环，联动 `#48` 完成） |
+| C4 | CA4 / `#61` | `main@2de8339` + 本次修复；CCE Helm Rev `21`（`sunmao-frontend:20261207-2de8339-fix`） | `npm --prefix frontend run build` 退出码 `0`；`scripts/run_regression.ps1` `CA4` PASS（线上 `/assets/index-DC1bTSyZ.js` 含 `ssh_cli_podman`/`recommended_adapter`/`fix_commands`）；浏览器 `1440x900` 实测 `/environments` 无横向溢出遮挡、6 个 `执行通道` 选项及 `诊断详情` 卡片完整可用（0 JS 报错 / 0 4xx/5xx） | 完整覆盖（`#61` 已闭环） |
+| C5 | CA5 / `#62` | `main@2de8339` + 本次修复；CCE Helm Rev `21` + `113-docker` | 落地 [verify_runtime_adaptive.py](../scripts/verify_runtime_adaptive.py)、[verify_regression.py](../scripts/verify_regression.py) 与 [run_regression.ps1](../scripts/run_regression.ps1)；`scripts/run_regression.ps1 -BaseUrl http://127.0.0.1:8888 -EnvName 113-docker -KubeconfigFile sunmao-kubeconfig.yaml -RequireAuth` 全量 **10/10 PASS**（0 SKIP / 0 FAIL） | 完整覆盖（`#62` 与阶段父项 `#57` 已闭环） |

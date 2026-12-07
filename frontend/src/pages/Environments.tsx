@@ -350,8 +350,20 @@ const Environments: React.FC = () => {
     setTestingRowId(env.id);
     try {
       const res = await testExecutionEnvironment(env.id);
-      if (res.ok) message.success(res.message);
-      else message.error(res.message);
+      if (res.ok) {
+        message.success(res.message);
+      } else {
+        message.error(res.message);
+        if (res.diagnostics) {
+          setDetailEnv({
+            ...env,
+            last_test_ok: res.ok,
+            last_test_message: res.message,
+            last_test_details: res.diagnostics,
+            detected_runtime: res.diagnostics.detected_runtime ?? env.detected_runtime,
+          });
+        }
+      }
       queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
     } catch (e: unknown) {
       message.error(e instanceof Error ? e.message : '探测失败');
@@ -397,10 +409,13 @@ const Environments: React.FC = () => {
     {
       title: '名称',
       key: 'name',
+      width: 145,
       render: (_: unknown, r: ExecutionEnvironment) => (
-        <Space direction="vertical" size={2}>
-          <Space size={6}>
-            <span style={{ fontWeight: 600 }}>{r.name}</span>
+        <Space direction="vertical" size={2} style={{ width: '100%' }}>
+          <Space size={6} style={{ maxWidth: '100%' }}>
+            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: r.is_default ? 84 : 125 }}>
+              {r.name}
+            </Typography.Text>
             {r.is_default && (
               <Tag bordered={false} style={tintStyle('orange')}>
                 默认
@@ -408,7 +423,7 @@ const Environments: React.FC = () => {
             )}
           </Space>
           {r.description && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, maxWidth: '100%' }}>
               {r.description}
             </Typography.Text>
           )}
@@ -419,7 +434,7 @@ const Environments: React.FC = () => {
       title: '种类',
       dataIndex: 'kind',
       key: 'kind',
-      width: 130,
+      width: 100,
       render: (k: ExecutionEnvKind) => {
         const meta = kindLabel[k] || { label: k, tone: 'gray' as ToneName };
         return (
@@ -433,16 +448,23 @@ const Environments: React.FC = () => {
       title: '目标地址 / 命名空间',
       key: 'target',
       render: (_: unknown, r: ExecutionEnvironment) => {
-        if (r.kind === 'kubernetes') {
-          return <span className="sm-mono">{r.k8s_namespace ? `ns: ${r.k8s_namespace}` : '默认命名空间'}</span>;
-        }
-        return <span className="sm-mono">{r.docker_host || '本机 Docker'}</span>;
+        const targetText =
+          r.kind === 'kubernetes'
+            ? r.k8s_namespace
+              ? `ns: ${r.k8s_namespace}`
+              : '默认命名空间'
+            : r.docker_host || '本机 Docker';
+        return (
+          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {targetText}
+          </Typography.Text>
+        );
       },
     },
     {
       title: '认证与执行通道',
       key: 'auth',
-      width: 240,
+      width: 215,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const mode = r.auth_mode || 'none';
         const effectiveAdapter =
@@ -479,7 +501,7 @@ const Environments: React.FC = () => {
     {
       title: '状态',
       key: 'enabled',
-      width: 84,
+      width: 68,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const enabled = r.enabled !== false;
         return (
@@ -492,7 +514,7 @@ const Environments: React.FC = () => {
     {
       title: '最近探测',
       key: 'last_test',
-      width: 215,
+      width: 150,
       render: (_: unknown, r: ExecutionEnvironment) => {
         if (r.last_test_ok === undefined || r.last_test_ok === null) {
           return <Typography.Text type="secondary">未探测</Typography.Text>;
@@ -531,10 +553,9 @@ const Environments: React.FC = () => {
           {
             title: '操作',
             key: 'actions',
-            fixed: 'right' as const,
-            width: 255,
+            width: 224,
             render: (_: unknown, r: ExecutionEnvironment) => (
-              <Space size="small">
+              <Space size={4} wrap>
                 <Button
                   size="small"
                   icon={<ApiOutlined />}
@@ -612,7 +633,8 @@ const Environments: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 960 }}
           loading={isLoading}
           dataSource={environments}
           columns={columns}
@@ -642,7 +664,11 @@ const Environments: React.FC = () => {
                   } else if (val === 'local_docker') {
                     form.setFieldsValue({ auth_mode: 'none', credential_id: undefined, docker_host: '' });
                   } else {
-                    form.setFieldsValue({ auth_mode: 'tls', credential_id: undefined });
+                    form.setFieldsValue({
+                      auth_mode: 'ssh',
+                      runtime_adapter: 'auto',
+                      credential_id: undefined,
+                    });
                   }
                 }}
                 options={[

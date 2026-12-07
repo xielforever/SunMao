@@ -344,6 +344,23 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(fetch_one_response(&state.db, inserted.id).await?)))
 }
 
+fn connection_config_changed(
+    existing: &ExecutionEnvironment,
+    new_kind: &str,
+    docker_host: &Option<String>,
+    auth_mode: &str,
+    runtime_adapter: &str,
+    credential_id: Option<Uuid>,
+    k8s_namespace: &Option<String>,
+) -> bool {
+    existing.kind != new_kind
+        || existing.docker_host != *docker_host
+        || existing.auth_mode != auth_mode
+        || existing.runtime_adapter != runtime_adapter
+        || existing.credential_id != credential_id
+        || existing.k8s_namespace != *k8s_namespace
+}
+
 /// PUT /api/execution-environments/{id}
 pub async fn update(
     State(state): State<AppState>,
@@ -369,16 +386,18 @@ pub async fn update(
         .filter(|s| !s.is_empty())
         .unwrap_or(&existing.name)
         .to_string();
-    let new_kind = req.kind.unwrap_or(existing.kind);
+    let new_kind = req.kind.unwrap_or_else(|| existing.kind.clone());
     let new_desc = req
         .description
         .map(|s| s.trim().to_string())
-        .unwrap_or(existing.description);
-    let new_host_in = req.docker_host.or(existing.docker_host);
-    let new_auth_mode_in = req.auth_mode.unwrap_or(existing.auth_mode);
-    let new_adapter_in = req.runtime_adapter.unwrap_or(existing.runtime_adapter);
+        .unwrap_or_else(|| existing.description.clone());
+    let new_host_in = req.docker_host.or_else(|| existing.docker_host.clone());
+    let new_auth_mode_in = req.auth_mode.unwrap_or_else(|| existing.auth_mode.clone());
+    let new_adapter_in = req
+        .runtime_adapter
+        .unwrap_or_else(|| existing.runtime_adapter.clone());
     let new_cred_in = req.credential_id.or(existing.credential_id);
-    let new_ns_in = req.k8s_namespace.or(existing.k8s_namespace);
+    let new_ns_in = req.k8s_namespace.or_else(|| existing.k8s_namespace.clone());
     let new_enabled = req.enabled.unwrap_or(existing.enabled);
     let new_is_default = req.is_default.unwrap_or(existing.is_default);
 
@@ -394,16 +413,34 @@ pub async fn update(
         )
         .await?;
 
+    let reset_probe = connection_config_changed(
+        &existing,
+        &new_kind,
+        &docker_host,
+        &auth_mode,
+        &runtime_adapter,
+        credential_id,
+        &k8s_namespace,
+    );
+
     let mut tx = state.db.begin().await?;
     if new_is_default {
         clear_tier_default(&mut tx, &new_kind).await?;
     }
-    sqlx::query(
+    let update_sql = if reset_probe {
+        "UPDATE execution_environments \
+         SET name = $2, kind = $3, description = $4, docker_host = $5, auth_mode = $6, \
+             runtime_adapter = $7, credential_id = $8, k8s_namespace = $9, enabled = $10, is_default = $11, \
+             detected_runtime = NULL, last_tested_at = NULL, last_test_ok = NULL, \
+             last_test_message = NULL, last_test_details = NULL, updated_at = now() \
+         WHERE id = $1"
+    } else {
         "UPDATE execution_environments \
          SET name = $2, kind = $3, description = $4, docker_host = $5, auth_mode = $6, \
              runtime_adapter = $7, credential_id = $8, k8s_namespace = $9, enabled = $10, is_default = $11, updated_at = now() \
-         WHERE id = $1",
-    )
+         WHERE id = $1"
+    };
+    sqlx::query(update_sql)
     .bind(id)
     .bind(&new_name)
     .bind(&new_kind)
@@ -892,5 +929,99 @@ mod tests {
         assert!(parse_runtime_adapter("bash -c id").is_err());
         assert!(parse_ssh_docker_host("ssh://root@10.240.125.113").is_ok());
         assert!(parse_ssh_docker_host("ssh://-oProxyCommand=id@10.0.0.1").is_err());
+    }
+
+    #[test]
+    fn test_connection_config_changed_detects_only_connection_edits() {
+        let now = chrono::Utc::now();
+        let cred_a = Uuid::new_v4();
+        let cred_b = Uuid::new_v4();
+        let existing = ExecutionEnvironment {
+            id: Uuid::new_v4(),
+            name: "edge-docker".to_string(),
+            kind: "remote_docker".to_string(),
+            description: "desc".to_string(),
+            docker_host: Some("ssh://root@10.0.0.2".to_string()),
+            auth_mode: "ssh".to_string(),
+            runtime_adapter: "auto".to_string(),
+            detected_runtime: Some("podman 4.9.3".to_string()),
+            credential_id: Some(cred_a),
+            k8s_namespace: None,
+            enabled: true,
+            is_default: false,
+            last_tested_at: Some(now),
+            last_test_ok: Some(true),
+            last_test_message: Some("ok".to_string()),
+            last_test_details: None,
+            created_at: now,
+            updated_at: now,
+        };
+
+        // Metadata-only changes must keep cached probe diagnostics
+        assert!(!connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            &None,
+        ));
+
+        // Any connection field change must invalidate cached probe diagnostics
+        assert!(connection_config_changed(
+            &existing,
+            "kubernetes",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://ops@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "tls",
+            "auto",
+            Some(cred_a),
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "ssh_cli_podman",
+            Some(cred_a),
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_b),
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            &Some("prod".to_string()),
+        ));
     }
 }

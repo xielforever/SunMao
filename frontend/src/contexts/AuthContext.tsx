@@ -26,6 +26,7 @@ export interface AuthContextValue {
   username: string | null;
   displayName: string;
   isAuthenticated: boolean;
+  isAuthLoading: boolean;
   isAdmin: boolean;
   globalPermissions: string[];
   currentUser: CurrentUser | null;
@@ -42,7 +43,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [token, setToken] = useState<string | null>(() => localStorage.getItem(TOKEN_KEY));
   const [storedUsername, setStoredUsername] = useState<string | null>(() => localStorage.getItem(USER_KEY));
 
-  const { data: me, isError } = useQuery({
+  const { data: me, isError, isLoading } = useQuery({
     queryKey: ['auth-me', token],
     queryFn: getMe,
     enabled: !!token,
@@ -109,6 +110,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       username: effectiveUser?.username ?? storedUsername,
       displayName: effectiveUser?.display_name || effectiveUser?.username || storedUsername || '',
       isAuthenticated: !!token,
+      isAuthLoading: !!token && isLoading,
       isAdmin,
       globalPermissions,
       currentUser: effectiveUser,

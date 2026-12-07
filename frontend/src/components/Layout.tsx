@@ -69,7 +69,7 @@ const segmentLabels: Record<string, string> = {
 const AppLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { username, displayName, isAdmin, hasGlobalPerm, setSession, logout } = useAuth();
+  const { username, displayName, isAuthenticated, isAdmin, hasGlobalPerm, setSession, logout } = useAuth();
   const screens = Grid.useBreakpoint();
   const isMobile = screens.lg === false;
   const [navOpen, setNavOpen] = React.useState(false);
@@ -80,6 +80,7 @@ const AppLayout: React.FC = () => {
   const { data: approvalsData } = useQuery({
     queryKey: ['approvals-count'],
     queryFn: getApprovals,
+    enabled: isAuthenticated,
     refetchInterval: 30_000,
   });
   const waitingCount = approvalsData?.length ?? 0;

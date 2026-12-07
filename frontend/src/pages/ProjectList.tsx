@@ -39,13 +39,15 @@ const ProjectList: React.FC = () => {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
+      width: 150,
+      ellipsis: true,
       render: (name: string, record: Project) => (
         <Link to={`/projects/${record.id}`}>{name}</Link>
       ),
     },
-    { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true },
-    { title: '仓库', dataIndex: 'repo_url', key: 'repo_url', ellipsis: true },
-    { title: '分支', dataIndex: 'default_branch', key: 'default_branch', width: 90 },
+    { title: '描述', dataIndex: 'description', key: 'description', ellipsis: { showTitle: true } },
+    { title: '仓库', dataIndex: 'repo_url', key: 'repo_url', ellipsis: { showTitle: true } },
+    { title: '分支', dataIndex: 'default_branch', key: 'default_branch', width: 90, ellipsis: true },
     {
       title: '创建时间',
       dataIndex: 'created_at',
@@ -56,9 +58,9 @@ const ProjectList: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 180,
+      width: 195,
       render: (_: unknown, record: Project) => (
-        <Space>
+        <Space size="small">
           <Button size="small" onClick={() => navigate(`/projects/${record.id}`)}>
             管道
           </Button>
@@ -99,7 +101,8 @@ const ProjectList: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 860 }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

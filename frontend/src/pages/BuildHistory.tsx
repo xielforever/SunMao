@@ -70,8 +70,9 @@ const BuildHistory: React.FC = () => {
       title: 'Commit',
       dataIndex: 'commit_sha',
       key: 'commit_sha',
-      width: 96,
-      render: (v: string | null) => (v ? <span className="sm-mono">{v.slice(0, 8)}</span> : '-'),
+      width: 112,
+      render: (v: string | null) =>
+        v ? <span className="sm-mono" style={{ whiteSpace: 'nowrap' }}>{v.slice(0, 8)}</span> : '-',
     },
     {
       title: '提交信息',

@@ -1375,7 +1375,7 @@ impl PipelineRunner {
                 let requested = pipeline_environment.map(str::trim).filter(|value| !value.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
                     kubernetes: false,
-                    local_docker: true,
+                    local_docker: crate::clients::docker::local_docker_available().await,
                 };
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
@@ -2522,6 +2522,21 @@ impl PipelineRunner {
                     auth_ctx.as_ref(),
                     crate::clients::docker::RuntimeAdapter::Auto,
                 )
+                .await;
+                let detected_runtime = probe.diagnostics.detected_runtime.clone();
+                let details_json = serde_json::to_value(&probe.diagnostics).ok();
+                let _ = sqlx::query(
+                    "UPDATE execution_environments \
+                     SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
+                         detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
+                     WHERE name = $1",
+                )
+                .bind(name.as_str())
+                .bind(probe.ok)
+                .bind(&probe.message)
+                .bind(&detected_runtime)
+                .bind(&details_json)
+                .execute(&self.db)
                 .await;
                 if let Some(rec) = probe
                     .diagnostics

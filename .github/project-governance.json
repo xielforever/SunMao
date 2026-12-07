@@ -10,7 +10,7 @@
     "ledger_path": null
   },
   "references": {
-    "scope": ["docs/current-plan.md", "docs/cce-nacos-pg17-plan.md", "docs/helm-native-plan.md", "docs/dbhub-onboarding-plan-a.md", "docs/sunmao-hardening-fix-plan.md", "docs/oss-hardening-plan.md", "docs/container-runtime-adaptive-plan.md"],
+    "scope": ["docs/current-plan.md", "docs/cce-nacos-pg17-plan.md", "docs/helm-native-plan.md", "docs/dbhub-onboarding-plan-a.md", "docs/sunmao-hardening-fix-plan.md", "docs/oss-hardening-plan.md", "docs/container-runtime-adaptive-plan.md", "docs/environment-image-architecture.md", "docs/pipeline-image-workspace-decoupling-plan.md"],
     "dependencies": [],
     "summaries": []
   },

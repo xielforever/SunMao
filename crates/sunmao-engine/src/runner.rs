@@ -30,6 +30,64 @@ struct MainLoopOutcome {
     suspended_next: Option<usize>,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PipelineRunSettings {
+    environment: Option<String>,
+    strict_image_runtime: bool,
+    default_image: Option<String>,
+}
+
+fn resolve_shell_raw_image(
+    step_image: Option<&str>,
+    pipeline_default_image: Option<&str>,
+    env_default_runtime_image: Option<&str>,
+    env_default_build_image: Option<&str>,
+    executor_default_shell_image: &str,
+) -> (String, &'static str) {
+    let pick = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(img) = pick(step_image) {
+        return (img, "step.image");
+    }
+    if let Some(img) = pick(pipeline_default_image) {
+        return (img, "pipeline.default_image");
+    }
+    if let Some(img) = pick(env_default_runtime_image) {
+        return (img, "env.default_runtime_image");
+    }
+    if let Some(img) = pick(env_default_build_image) {
+        return (img, "env.default_build_image");
+    }
+    let exec_trimmed = executor_default_shell_image.trim();
+    let final_img = if exec_trimmed.is_empty() {
+        "alpine:3.19".to_string()
+    } else {
+        exec_trimmed.to_string()
+    };
+    (final_img, "executor.default_shell_image")
+}
+
+fn evaluate_host_shell_image(
+    explicit_image: Option<&str>,
+    strict_image_runtime: bool,
+) -> Result<Option<String>, String> {
+    let Some(img) = explicit_image.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if strict_image_runtime {
+        Err(format!(
+            "[shell] Host runtime cannot honor explicit image '{img}' because strict_image_runtime is enabled"
+        ))
+    } else {
+        Ok(Some(format!(
+            "[shell] WARNING: Host runtime ignores explicit image '{img}'\n"
+        )))
+    }
+}
+
 // when 条件求值已迁移到 crate::dsl::expr::eval_condition（兼容并增强）
 pub(crate) use dsl::expr::eval_condition;
 
@@ -255,6 +313,12 @@ impl PipelineRunner {
             }));
         }
 
+        let run_settings = PipelineRunSettings {
+            environment: pipeline_def.environment.clone(),
+            strict_image_runtime: pipeline_def.strict_image_runtime,
+            default_image: pipeline_def.default_image.clone(),
+        };
+
         // 执行主步骤（带可选硬性超时保护，避免忽略 cancel_rx 的步骤永久阻塞）
         let main_future = self.run_main_steps(
             build_id,
@@ -265,7 +329,7 @@ impl PipelineRunner {
             &mut env,
             branch,
             Some(&eff_rx),
-            pipeline_def.environment.as_deref(),
+            &run_settings,
         );
         let main_res = if let Some(timeout_secs) = pipeline_def.timeout_secs {
             // 给响应 eff_rx 的步骤留 5 秒清理宽限期
@@ -319,7 +383,7 @@ impl PipelineRunner {
                         &mut post_env,
                         branch,
                         cancel_rx.as_ref(),
-                        pipeline_def.environment.as_deref(),
+                        &run_settings,
                     )
                     .await;
             } else if !main_success && !post.on_failure.is_empty() {
@@ -333,7 +397,7 @@ impl PipelineRunner {
                     &mut post_env,
                     branch,
                     if external_cancelled || timed_out { None } else { cancel_rx.as_ref() },
-                    pipeline_def.environment.as_deref(),
+                    &run_settings,
                 );
                 if external_cancelled || timed_out {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(60), fut).await;
@@ -352,7 +416,7 @@ impl PipelineRunner {
                     &mut post_env,
                     branch,
                     None,
-                    pipeline_def.environment.as_deref(),
+                    &run_settings,
                 );
                 if external_cancelled || timed_out {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(60), always_fut).await;
@@ -390,7 +454,7 @@ impl PipelineRunner {
         env: &mut HashMap<String, String>,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> anyhow::Result<MainLoopOutcome> {
         let mut success = true;
         let mut i = start_index;
@@ -480,7 +544,7 @@ impl PipelineRunner {
                     env,
                     branch,
                     cancel_rx,
-                    pipeline_environment,
+                    run_settings,
                 ).await;
                 match step_result {
                     Ok(commit_info) => {
@@ -553,7 +617,7 @@ impl PipelineRunner {
                     let branch_str = branch.to_string();
                     let step_clone = (*step).clone();
                     let cancel_clone = cancel_rx.cloned();
-                    let pipeline_env = pipeline_environment.map(|s| s.to_string());
+                    let settings_clone = run_settings.clone();
                     let masker_clone = masker.clone();
 
                     set.spawn(async move {
@@ -573,7 +637,7 @@ impl PipelineRunner {
                             &mut log_capture,
                             &branch_str,
                             cancel_clone.as_ref(),
-                            pipeline_env.as_deref(),
+                            &settings_clone,
                         ).await;
                         log_capture.flush();
                         // 持久化日志
@@ -646,7 +710,7 @@ impl PipelineRunner {
         env: &mut HashMap<String, String>,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> anyhow::Result<bool> {
         let mut expanded = dsl::expand::expand_for_each(steps.to_vec(), env)
             .map_err(|e| anyhow::anyhow!("post.{} for_each expansion failed: {}", phase, e))?;
@@ -696,7 +760,7 @@ impl PipelineRunner {
                     env,
                     branch,
                     cancel_rx,
-                    pipeline_environment,
+                    run_settings,
                 )
                 .await
             {
@@ -863,7 +927,7 @@ impl PipelineRunner {
         env: &HashMap<String, String>,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
         let step_name = step.name().to_string();
         info!(build_id = %build_id, step = %step_name, "Executing step");
@@ -895,7 +959,7 @@ impl PipelineRunner {
                 &mut log_capture,
                 branch,
                 cancel_rx,
-                pipeline_environment,
+                run_settings,
             )
             .await;
         log_capture.flush();
@@ -976,7 +1040,7 @@ impl PipelineRunner {
         log: &mut LogCapture,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> (anyhow::Result<Option<steps::kaniko_build::CommitInfo>>, u32) {
         let max_retries = step.retries().min(5) as u32;
         let total_attempts = max_retries + 1;
@@ -1009,7 +1073,7 @@ impl PipelineRunner {
                     log,
                     branch,
                     cancel_rx,
-                    pipeline_environment,
+                    run_settings,
                 )
                 .await
             {
@@ -1049,7 +1113,7 @@ impl PipelineRunner {
         log: &mut LogCapture,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
         match step {
             StepDef::GitClone { name: _, url, branch: step_branch, credential, .. } => {
@@ -1091,7 +1155,7 @@ impl PipelineRunner {
                     .map(|c| c.trim().to_string())
                     .filter(|c| !c.is_empty());
                 let registered = self.load_execution_environments().await?;
-                let requested = pipeline_environment.map(str::trim).filter(|value| !value.is_empty());
+                let requested = run_settings.environment.as_deref().map(str::trim).filter(|value| !value.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
                     kubernetes: self.kube.is_some(),
                     local_docker: crate::clients::docker::local_docker_available().await,
@@ -1400,7 +1464,7 @@ impl PipelineRunner {
                 if !skipped.is_empty() {
                     self.mark_steps_skipped(build_id, skipped).await;
                 }
-                self.run_control_steps(build_id, project_id, masker, chosen, env, branch, cancel_rx, pipeline_environment).await?;
+                self.run_control_steps(build_id, project_id, masker, chosen, env, branch, cancel_rx, run_settings).await?;
                 Ok(None)
             }
             StepDef::While { name, condition, steps, .. } => {
@@ -1419,7 +1483,7 @@ impl PipelineRunner {
                         return Err(anyhow::anyhow!("while '{name}' exceeded {MAX_WHILE} iterations"));
                     }
                     log.append(&format!("[while] {name} iteration {index}\n"));
-                    self.run_control_steps(build_id, project_id, masker, steps, &loop_env, branch, cancel_rx, pipeline_environment).await?;
+                    self.run_control_steps(build_id, project_id, masker, steps, &loop_env, branch, cancel_rx, run_settings).await?;
                     index += 1;
                 }
                 Ok(None)
@@ -1468,7 +1532,7 @@ impl PipelineRunner {
                 let sub_extra_args: Vec<String> = extra_args.iter().map(|a| substitute_env(a, env)).collect();
 
                 let registered = self.load_execution_environments().await?;
-                let requested = pipeline_environment.map(str::trim).filter(|value| !value.is_empty());
+                let requested = run_settings.environment.as_deref().map(str::trim).filter(|value| !value.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
                     kubernetes: false,
                     local_docker: crate::clients::docker::local_docker_available().await,
@@ -1692,9 +1756,25 @@ impl PipelineRunner {
                 steps::wait::execute(*duration_secs, cancel_rx, log).await?;
                 Ok(None)
             }
-            StepDef::Shell { name: _, script, image, kubeconfig_credential, resources, timeout_secs, workspace, .. } => {
+            StepDef::Shell {
+                name: _,
+                script,
+                image,
+                kubeconfig_credential,
+                registry_credential,
+                resources,
+                timeout_secs,
+                workspace,
+                ..
+            } => {
                 let script = substitute_env(script, env);
                 let step_image = image
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let pipeline_default_image = run_settings
+                    .default_image
                     .as_deref()
                     .map(|s| substitute_env(s, env))
                     .map(|s| s.trim().to_string())
@@ -1707,13 +1787,22 @@ impl PipelineRunner {
                     Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
                     None => None,
                 };
+                let explicit_reg_cred = registry_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let workspace_host_path = if *workspace {
                     Some(format!("{}/{}", self.executor_config.work_dir, build_id))
                 } else {
                     None
                 };
                 let registered = self.load_execution_environments().await?;
-                let requested = pipeline_environment.map(str::trim).filter(|name| !name.is_empty());
+                let requested = run_settings
+                    .environment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
                     kubernetes: self.kube.is_some(),
                     local_docker: crate::clients::docker::local_docker_available().await,
@@ -1721,6 +1810,16 @@ impl PipelineRunner {
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
+                    let effective_strict = run_settings.strict_image_runtime || self.executor_config.strict_image_runtime;
+                    let explicit_host_img = step_image.as_deref().or(pipeline_default_image.as_deref());
+                    match evaluate_host_shell_image(explicit_host_img, effective_strict) {
+                        Ok(Some(warn_line)) => log.append(&warn_line),
+                        Ok(None) => {}
+                        Err(msg) => {
+                            log.append(&format!("{msg}\n"));
+                            return Err(anyhow::anyhow!(msg));
+                        }
+                    }
                     let shell = host_shell_program();
                     log.append(&format!(
                         "[shell] execution environment: host ({})\n",
@@ -1752,14 +1851,29 @@ impl PipelineRunner {
                 let env_ctx = self
                     .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
                     .await?;
-                let raw_image = step_image
-                    .or_else(|| env_ctx.profile.default_runtime_image.clone())
-                    .or_else(|| env_ctx.profile.default_build_image.clone())
-                    .unwrap_or_else(|| "alpine:3.19".to_string());
+                let (raw_image, image_source) = resolve_shell_raw_image(
+                    step_image.as_deref(),
+                    pipeline_default_image.as_deref(),
+                    env_ctx.profile.default_runtime_image.as_deref(),
+                    env_ctx.profile.default_build_image.as_deref(),
+                    &self.executor_config.default_shell_image,
+                );
                 let img_res = self
-                    .resolve_step_image(build_id, project_id, masker, &env_ctx, &raw_image, None, None)
+                    .resolve_step_image(
+                        build_id,
+                        project_id,
+                        masker,
+                        &env_ctx,
+                        &raw_image,
+                        explicit_reg_cred.as_deref(),
+                        None,
+                    )
                     .await?;
-                log.append(&format!("[shell] {}\n", img_res.resolved.log_line()));
+                log.append(&format!(
+                    "[shell] image_source={} {}\n",
+                    image_source,
+                    img_res.resolved.log_line()
+                ));
 
                 let (ext_cred_id, ext_namespace, env_name) = match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
@@ -1835,30 +1949,31 @@ impl PipelineRunner {
                     let name = self.executor_config.image_pull_secret.trim();
                     if name.is_empty() { None } else { Some(name.to_string()) }
                 };
-                let image_pull_secret = if img_res.auth.is_some()
-                    && (ext_cred_id.is_some() || global_secret.is_none())
-                {
-                    self.create_merged_registry_secret(
+                let ephemeral_pull_secret = if img_res.auth.is_some() {
+                    self.create_ephemeral_registry_secret(
                         build_id,
                         project_id,
                         masker,
                         kube,
                         &shell_namespace,
-                        None,
+                        explicit_reg_cred.as_deref(),
                         env_name.as_deref().or(requested),
                         &img_res.resolved.effective_image,
-                        true,
+                        !matches!(
+                            env_ctx.profile.image_auth_policy,
+                            crate::clients::docker::ImageAuthPolicy::LocalOnly
+                        ),
                     )
                     .await?
-                    .or(global_secret)
                 } else {
-                    global_secret
+                    None
                 };
+                let image_pull_secret = ephemeral_pull_secret.clone().or(global_secret);
                 let params = steps::shell::ShellParams {
                     build_id,
                     script: script.clone(),
                     image: img_res.resolved.effective_image.clone(),
-                    namespace: shell_namespace,
+                    namespace: shell_namespace.clone(),
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "1".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "2Gi".to_string()),
                     requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
@@ -1870,6 +1985,16 @@ impl PipelineRunner {
                     node_name: if workspace_host_path.is_some() { pod_node_name() } else { None },
                 };
                 let kube_result = steps::shell::execute(kube, &params, log).await;
+                if let Some(sec_name) = ephemeral_pull_secret.as_deref() {
+                    if let Err(e) = kube.delete_secret(&shell_namespace, sec_name).await {
+                        tracing::warn!(
+                            namespace = %shell_namespace,
+                            secret = %sec_name,
+                            error = %e,
+                            "Failed to cleanup ephemeral shell registry secret"
+                        );
+                    }
+                }
                 let named_cluster = requested.is_some() || ext_cred_id.is_some();
                 if kube_result.is_err() && capabilities.local_docker && !named_cluster {
                     log.append("[shell] kubernetes failed, falling back to local docker\n");
@@ -2109,7 +2234,9 @@ impl PipelineRunner {
                 };
 
                 let registered = self.load_execution_environments().await?;
-                let requested = pipeline_environment
+                let requested = run_settings
+                    .environment
+                    .as_deref()
                     .map(str::trim)
                     .filter(|name| !name.is_empty());
                 let capabilities = crate::clients::docker::DeploymentCapabilities {
@@ -2753,19 +2880,16 @@ impl PipelineRunner {
         }
     }
 
-    /// 合并显式凭证与目标执行环境绑定的镜像仓库，在目标命名空间创建多仓库 `dockerconfigjson` Secret
-    async fn create_merged_registry_secret(
+    async fn collect_merged_registry_entries(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
-        kube: &KubeClient,
-        namespace: &str,
         explicit_cred: Option<&str>,
         env_name: Option<&str>,
         destination: &str,
         include_env_bindings: bool,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
         let mut entries: Vec<(String, String, String)> = Vec::new();
         let mut seen_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -2798,6 +2922,84 @@ impl PipelineRunner {
             }
         }
 
+        Ok(entries)
+    }
+
+    /// 创建单步隔离的临时多仓库 `dockerconfigjson` Secret（按 build_id + 随机后缀命名，步骤结束立即清理）
+    async fn create_ephemeral_registry_secret(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        kube: &KubeClient,
+        namespace: &str,
+        explicit_cred: Option<&str>,
+        env_name: Option<&str>,
+        destination: &str,
+        include_env_bindings: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let entries = self
+            .collect_merged_registry_entries(
+                build_id,
+                project_id,
+                masker,
+                explicit_cred,
+                env_name,
+                destination,
+                include_env_bindings,
+            )
+            .await?;
+        if entries.is_empty() {
+            return Ok(None);
+        }
+
+        let docker_config = steps::kaniko_build::generate_multi_registry_docker_config(&entries);
+        let build_short = &build_id.simple().to_string()[..8];
+        let rand_short = &Uuid::new_v4().simple().to_string()[..8];
+        let secret_name = format!("sunmao-shell-reg-{build_short}-{rand_short}");
+
+        kube.create_docker_registry_secret_for_build(
+            namespace,
+            &secret_name,
+            Some(build_id),
+            &docker_config,
+        )
+        .await?;
+
+        info!(
+            namespace,
+            secret_name,
+            registry_count = entries.len(),
+            "Ephemeral shell dockerconfigjson secret created"
+        );
+        Ok(Some(secret_name))
+    }
+
+    /// 合并显式凭证与目标执行环境绑定的镜像仓库，在目标命名空间创建多仓库 `dockerconfigjson` Secret
+    async fn create_merged_registry_secret(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        kube: &KubeClient,
+        namespace: &str,
+        explicit_cred: Option<&str>,
+        env_name: Option<&str>,
+        destination: &str,
+        include_env_bindings: bool,
+    ) -> anyhow::Result<Option<String>> {
+        let entries = self
+            .collect_merged_registry_entries(
+                build_id,
+                project_id,
+                masker,
+                explicit_cred,
+                env_name,
+                destination,
+                include_env_bindings,
+            )
+            .await?;
+
         if entries.is_empty() {
             return Ok(None);
         }
@@ -2817,8 +3019,13 @@ impl PipelineRunner {
             format!("sunmao-reg-{}", &trimmed_suffix[..trimmed_suffix.len().min(48)])
         };
 
-        kube.create_docker_registry_secret(namespace, &secret_name, &docker_config)
-            .await?;
+        kube.create_docker_registry_secret_for_build(
+            namespace,
+            &secret_name,
+            Some(build_id),
+            &docker_config,
+        )
+        .await?;
 
         info!(
             namespace,
@@ -2838,7 +3045,7 @@ impl PipelineRunner {
         env: &HashMap<String, String>,
         branch: &str,
         cancel_rx: Option<&watch::Receiver<bool>>,
-        pipeline_environment: Option<&str>,
+        run_settings: &PipelineRunSettings,
     ) -> anyhow::Result<()> {
         let expanded = dsl::expand::expand_for_each(steps.to_vec(), env)
             .map_err(|err| anyhow::anyhow!("control flow expansion failed: {err}"))?;
@@ -2866,7 +3073,7 @@ impl PipelineRunner {
                 env,
                 branch,
                 cancel_rx,
-                pipeline_environment,
+                run_settings,
             ))
             .await;
             if let Err(e) = res {
@@ -3615,8 +3822,9 @@ mod host_shell_tests {
         };
         let masker = crate::log_capture::SecretMasker::new();
         let mut log = crate::log_capture::LogCapture::with_masker(build_id, "start".into(), runner.event_bus.clone(), masker.clone());
+        let default_settings = super::PipelineRunSettings::default();
         runner
-            .execute_step(build_id, None, &masker, &print, &env, &mut log, "main", None, None)
+            .execute_step(build_id, None, &masker, &print, &env, &mut log, "main", None, &default_settings)
             .await
             .expect("print");
         assert!(log.full_log().contains("go sample registry.example/go:1"));
@@ -3630,7 +3838,7 @@ mod host_shell_tests {
         };
         let mut if_log = crate::log_capture::LogCapture::with_masker(build_id, "build-gate".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, None, &masker, &gate, &env, &mut if_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &gate, &env, &mut if_log, "main", None, &default_settings)
             .await
             .expect("if then");
         assert!(if_log.full_log().contains("-> then"), "{}", if_log.full_log());
@@ -3638,7 +3846,7 @@ mod host_shell_tests {
         env.insert("SKIP".into(), "true".into());
         let mut else_log = crate::log_capture::LogCapture::with_masker(build_id, "build-gate".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, None, &masker, &gate, &env, &mut else_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &gate, &env, &mut else_log, "main", None, &default_settings)
             .await
             .expect("if else");
         assert!(else_log.full_log().contains("-> else"), "{}", else_log.full_log());
@@ -3651,7 +3859,7 @@ mod host_shell_tests {
         };
         let mut while_log = crate::log_capture::LogCapture::with_masker(build_id, "wait-index".into(), runner.event_bus.clone(), masker.clone());
         runner
-            .execute_step(build_id, None, &masker, &cycle, &env, &mut while_log, "main", None, None)
+            .execute_step(build_id, None, &masker, &cycle, &env, &mut while_log, "main", None, &default_settings)
             .await
             .expect("while");
         let text = while_log.full_log();
@@ -3689,8 +3897,9 @@ mod host_shell_tests {
             runner.event_bus.clone(),
             masker.clone(),
         );
+        let default_settings = super::PipelineRunSettings::default();
         let (res, attempts) = runner
-            .execute_step_with_retries(build_id, None, &masker, &failing_if, &env, &mut log, "main", None, None)
+            .execute_step_with_retries(build_id, None, &masker, &failing_if, &env, &mut log, "main", None, &default_settings)
             .await;
         assert!(res.is_err());
         assert_eq!(attempts, 3);
@@ -3785,5 +3994,118 @@ mod host_shell_tests {
             docker_cfg
         };
         assert!(!dir_path.exists(), "temp DOCKER_CONFIG dir should be removed on Drop");
+    }
+
+    #[test]
+    fn test_evaluate_host_shell_image_warn_and_strict() {
+        assert_eq!(super::evaluate_host_shell_image(None, false), Ok(None));
+        assert_eq!(super::evaluate_host_shell_image(Some("   "), true), Ok(None));
+
+        let warn = super::evaluate_host_shell_image(Some("golang:1.22"), false)
+            .expect("non-strict should warn and allow")
+            .expect("warning line");
+        assert!(warn.contains("WARNING: Host runtime ignores explicit image 'golang:1.22'"));
+
+        let err = super::evaluate_host_shell_image(Some("golang:1.22"), true)
+            .expect_err("strict should reject");
+        assert!(err.contains("strict_image_runtime"));
+        assert!(err.contains("golang:1.22"));
+    }
+
+    #[test]
+    fn test_shell_image_and_registry_credential_env_substitution() {
+        let mut env = std::collections::HashMap::new();
+        env.insert("REG".to_string(), "harbor.corp".to_string());
+        env.insert("TAG".to_string(), "1.22-alpine".to_string());
+        env.insert("CRED_ENV".to_string(), "prod".to_string());
+        assert_eq!(
+            super::substitute_env("${REG}/base/golang:${TAG}", &env),
+            "harbor.corp/base/golang:1.22-alpine"
+        );
+        assert_eq!(
+            super::substitute_env("reg-${CRED_ENV}", &env),
+            "reg-prod"
+        );
+    }
+
+    #[test]
+    fn test_resolve_shell_raw_image_four_level_priority_and_profile_rewrite() {
+        // 1. step.image wins over all lower tiers
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                Some("  golang:1.22 "),
+                Some("node:22-alpine"),
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("golang:1.22".to_string(), "step.image")
+        );
+        // 2. pipeline.default_image wins over env defaults
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                Some("   "),
+                Some("node:22-alpine"),
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("node:22-alpine".to_string(), "pipeline.default_image")
+        );
+        // 3. env.default_runtime_image wins over env.default_build_image
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                None,
+                None,
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("python:3.12".to_string(), "env.default_runtime_image")
+        );
+        // 4. env.default_build_image wins over executor default
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                None,
+                None,
+                None,
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("busybox:1.36".to_string(), "env.default_build_image")
+        );
+        // 5. executor.default_shell_image wins over hardcoded fallback
+        assert_eq!(
+            super::resolve_shell_raw_image(None, None, None, None, "ubuntu:24.04"),
+            ("ubuntu:24.04".to_string(), "executor.default_shell_image")
+        );
+        // 6. blank executor default falls back to alpine:3.19
+        assert_eq!(
+            super::resolve_shell_raw_image(None, None, None, None, "  "),
+            ("alpine:3.19".to_string(), "executor.default_shell_image")
+        );
+
+        // Integration check with alias + mirror rewrite
+        let (raw, src) = super::resolve_shell_raw_image(
+            None,
+            Some("node-lts"),
+            Some("ignored-env-default:1.0"),
+            None,
+            "alpine:3.19",
+        );
+        assert_eq!(src, "pipeline.default_image");
+        let mut profile = crate::clients::docker::ImageProfilePlan::default();
+        profile
+            .image_aliases
+            .insert("node-lts".to_string(), "docker.io/library/node:22-alpine".to_string());
+        profile
+            .registry_mirrors
+            .insert("docker.io".to_string(), "harbor.corp/cache".to_string());
+        let resolved = crate::clients::docker::resolve_image(&raw, None, None, &profile, &[])
+            .expect("alias + mirror rewrite");
+        assert_eq!(
+            resolved.effective_image,
+            "harbor.corp/cache/library/node:22-alpine"
+        );
     }
 }

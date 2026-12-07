@@ -41,6 +41,8 @@ export const TOP_LEVEL_FIELDS: FieldDoc[] = [
   { name: 'params', type: 'ParamDef[]', required: false, desc: '构建参数声明，触发时校验并注入为环境变量' },
   { name: 'env', type: 'map<string,string>', required: false, desc: '全局环境变量，可在字段中用 ${KEY} 引用' },
   { name: 'environment', type: 'string', required: false, desc: '点名执行环境。留空则跟随 SunMao 部署环境：有集群用当前集群，只有 Docker 用本机 Docker，都没有用主机。本地/远程 Docker 只在没有集群或点名时使用' },
+  { name: 'default_image', type: 'string', required: false, desc: '流水线默认容器镜像（支持 ${VAR} 变量替换），未显式配置 image 的 shell 步骤优先继承该镜像' },
+  { name: 'strict_image_runtime', type: 'bool', required: false, desc: '为 true 时，Host 执行档遇显式 shell.image 或 default_image 直接报错拦截（默认 false：日志告警并继续）', default: 'false' },
   { name: 'timeout_secs', type: 'integer', required: false, desc: '流水线主流程总超时秒数（>= 1）；超时后中止主步骤并触发 post.on_failure / post.always' },
   { name: 'steps', type: 'StepDef[]', required: true, desc: '步骤列表，按顺序执行；同 parallel_group 的相邻步骤并行' },
   { name: 'post', type: 'PostHooksDef', required: false, desc: '后置钩子：支持 on_success / on_failure / always 三组收尾步骤（禁止包含 manual_approval）' },
@@ -115,19 +117,19 @@ export const STEP_DOCS: StepDoc[] = [
   },
   {
     type: 'kaniko_build',
-    title: 'Kaniko 镜像构建',
+    title: '镜像构建 (image_build / kaniko_build)',
     stage: '基础',
-    summary: '在隔离 Pod 内用 Kaniko 构建并推送镜像，与语言无关。',
+    summary: '在 K8s (Kaniko) 或 Docker/Podman 环境构建并推送镜像，YAML 支持 image_build（推荐语义名）与 kaniko_build（向后兼容）。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'dockerfile', type: 'string', required: true, desc: 'Dockerfile 路径' },
       { name: 'context', type: 'string', required: true, desc: '构建上下文' },
       { name: 'destination', type: 'string', required: true, desc: '镜像目标地址' },
-      { name: 'credential', type: 'string', required: true, desc: '镜像仓库凭证名' },
+      { name: 'credential', type: 'string', required: false, desc: '镜像仓库凭证名（留空自动继承执行环境关联镜像仓）' },
       { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
       { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
     ],
-    example: `- type: kaniko_build
+    example: `- type: image_build
   name: build
   dockerfile: docker/Dockerfile.server
   context: .
@@ -232,17 +234,20 @@ export const STEP_DOCS: StepDoc[] = [
     type: 'shell',
     title: 'Shell 脚本',
     stage: '阶段二',
-    summary: '在隔离的 K8s Pod 内执行 shell 脚本（不在宿主执行）。配合 workspace 可产出产物。',
+    summary: '在容器（K8s/Docker）或 Host 内执行 shell 脚本。Host 档遇到显式 image 时默认告警，设 strict_image_runtime: true 可严格拦截。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'script', type: 'string', required: true, desc: 'shell 脚本内容' },
-      { name: 'image', type: 'string', required: false, desc: '执行镜像', default: 'alpine:3.19' },
+      { name: 'image', type: 'string', required: false, desc: '执行镜像（支持 ${VAR} 变量替换；优先级：步骤 image > 流水线 default_image > 环境 image_profile > 全局默认 alpine:3.19）' },
+      { name: 'registry_credential', type: 'string', required: false, desc: '镜像仓库凭证名（支持 ${VAR}，留空按环境关联仓库自动匹配）' },
+      { name: 'kubeconfig_credential', type: 'string', required: false, desc: 'Kubeconfig 凭证名（只读挂载到 /var/run/sunmao-shell/kubeconfig）' },
       { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
       { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
     ],
     example: `- type: shell
   name: build
-  image: golang:1.22
+  image: \${BUILD_REGISTRY}/golang:1.22
+  registry_credential: harbor-cred
   workspace: true
   script: |
     CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -o app ./cmd/server

@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Drawer, Form, Input, InputNumber, Switch, Select, Button, Space, message, Typography, Collapse } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { getUserOptions } from '../api/users';
-import { STEP_TYPE_CONFIG, type FormFieldDef } from '../utils/stepConfig';
+import { getStepTypeMeta, type FormFieldDef } from '../utils/stepConfig';
 import { palette } from '../theme';
 import type { StepDef, UserOption } from '../types';
 
@@ -225,7 +225,7 @@ const FieldControl: React.FC<{
 
 /** Step 配置 Drawer */
 const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, onSave, onClose }) => {
-  const config = step ? STEP_TYPE_CONFIG[step.type] : null;
+  const config = step ? getStepTypeMeta(step.type) : null;
   const substructs = config?.substructs || [];
   const [form] = Form.useForm();
   const { data: userOptions } = useQuery({
@@ -312,7 +312,13 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
           }
         } else {
           const v = values[f.name];
-          if (v !== undefined && v !== null) {
+          const isBlankOptionalInput =
+            !f.required &&
+            f.control === 'input' &&
+            f.defaultValue === undefined &&
+            typeof v === 'string' &&
+            v.trim() === '';
+          if (v !== undefined && v !== null && !isBlankOptionalInput) {
             updated[f.name] = v;
           } else if (f.defaultValue !== undefined) {
             updated[f.name] = f.defaultValue;

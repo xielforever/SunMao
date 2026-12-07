@@ -79,9 +79,9 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
   },
   kaniko_build: {
     type: 'kaniko_build',
-    title: 'Kaniko 镜像构建',
+    title: '镜像构建 (image_build / kaniko_build)',
     stage: '基础',
-    summary: '隔离 Pod 内用 Kaniko 构建并推送镜像。',
+    summary: '在 K8s (Kaniko) 或 Docker/Podman 环境构建并推送镜像，YAML 支持 image_build 与 kaniko_build。',
     icon: <BuildOutlined />,
     color: STEP_COLORS.orange,
     default: { name: 'build', dockerfile: 'Dockerfile', context: '.', destination: '' },
@@ -187,7 +187,8 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
       { name: 'script', label: '脚本内容', control: 'textarea', required: true, placeholder: '#!/bin/sh\necho hello' },
-      { name: 'image', label: '执行镜像', control: 'input', placeholder: 'alpine:3.19', defaultValue: 'alpine:3.19' },
+      { name: 'image', label: '执行镜像', control: 'input', placeholder: '留空自动继承 default_image / 环境默认镜像（默认 alpine:3.19）' },
+      { name: 'registry_credential', label: '镜像仓库凭证（可选）', control: 'input', placeholder: '留空自动继承执行环境关联镜像仓' },
       { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '可选，只读挂载并注入 KUBECONFIG 环境变量' },
       { name: 'resources', label: '资源限制', control: 'resourceDef' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
@@ -463,6 +464,14 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
   },
 };
 
+/** 根据步骤类型（含语义别名，如 image_build -> kaniko_build）获取元数据 */
+export function getStepTypeMeta(type: string): StepTypeMeta | undefined {
+  if (type === 'image_build') {
+    return STEP_TYPE_CONFIG.kaniko_build;
+  }
+  return STEP_TYPE_CONFIG[type];
+}
+
 /** 获取步骤的概要摘要文本（用于卡片显示） */
 export function getStepSummary(step: StepDef): string {
   switch (step.type) {
@@ -472,6 +481,7 @@ export function getStepSummary(step: StepDef): string {
       return `${repo}${ref}`;
     }
     case 'kaniko_build':
+    case 'image_build':
       return step.destination || '?';
     case 'deploy':
       return `${step.namespace}/${step.deployment}`;
@@ -513,7 +523,7 @@ export function getStepSummary(step: StepDef): string {
 
 /** 创建空步骤默认值 */
 export function createDefaultStep(type: string): Record<string, any> {
-  const config = STEP_TYPE_CONFIG[type];
+  const config = getStepTypeMeta(type);
   if (!config) return { name: 'step', type };
   return { ...JSON.parse(JSON.stringify(config.default)), type };
 }

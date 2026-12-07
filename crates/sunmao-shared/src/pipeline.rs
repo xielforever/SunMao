@@ -72,6 +72,10 @@ pub struct PostHooksDef {
     pub on_failure: Vec<StepDef>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Pipeline 定义（YAML 顶层结构）
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineDef {
@@ -92,6 +96,12 @@ pub struct PipelineDef {
     /// 执行环境名称。为空时使用已登记的默认环境。
     #[serde(default)]
     pub environment: Option<String>,
+    /// 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_image: Option<String>,
+    /// Host 档遇到显式 shell.image 时是否严格拦截（默认 false：打印告警并继续）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict_image_runtime: bool,
     /// 流水线主流程总超时秒数（可选，至少 1 秒）
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -164,7 +174,8 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// Kaniko 镜像构建
+    /// 镜像构建（支持 `image_build` 语义别名与向后兼容的 `kaniko_build`）
+    #[serde(alias = "image_build")]
     KanikoBuild {
         name: String,
         dockerfile: String,
@@ -305,7 +316,7 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// Shell 脚本（在 K8s Pod 内执行，可选挂载 kubeconfig 凭证）
+    /// Shell 脚本（在容器或宿主内执行，可选挂载 kubeconfig 与镜像仓库凭证）
     Shell {
         name: String,
         script: String,
@@ -313,6 +324,8 @@ pub enum StepDef {
         image: Option<String>,
         #[serde(default)]
         kubeconfig_credential: Option<String>,
+        #[serde(default)]
+        registry_credential: Option<String>,
         #[serde(default)]
         resources: Option<ResourceDef>,
         #[serde(default)]
@@ -1072,6 +1085,21 @@ impl PipelineDef {
         if let Some(0) = self.timeout_secs {
             return Err("pipeline timeout_secs must be >= 1".into());
         }
+        if let Some(raw_default_img) = self.default_image.as_deref() {
+            let trimmed = raw_default_img.trim();
+            if trimmed.is_empty() {
+                return Err("pipeline default_image cannot be empty".into());
+            }
+            if trimmed.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | '`' | '<' | '>' | '\'' | '"')
+            }) {
+                return Err(format!(
+                    "pipeline default_image '{}' contains invalid whitespace or shell metacharacters",
+                    trimmed
+                ));
+            }
+        }
         if self.steps.is_empty() {
             return Err("pipeline must have at least one step".into());
         }
@@ -1357,7 +1385,18 @@ impl PipelineDef {
                 StepDef::GitClone { credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::KanikoBuild { credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::SshDeploy { credential, .. } => Self::push_cred_name(out, credential),
-                StepDef::Shell { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::Shell {
+                    kubeconfig_credential,
+                    registry_credential,
+                    ..
+                } => {
+                    if let Some(c) = kubeconfig_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                    if let Some(c) = registry_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                }
                 StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::ContainerDeploy { registry_credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::HelmDeploy {
@@ -1395,6 +1434,7 @@ impl PipelineDef {
     /// 递归提取流水线引用的全部容器镜像与 Helm OCI Chart（结合 `env` 与 `params.default` 做静态变量展开）
     pub fn referenced_image_specs(&self, defaults: &PipelineImageDefaults) -> Vec<PipelineImageSpec> {
         let vars = self.static_env_map();
+        let pipeline_default_image = Self::expand_opt_trimmed(self.default_image.as_deref(), &vars);
         let mut destinations = std::collections::HashSet::new();
         Self::collect_build_destinations(&self.steps, &vars, &mut destinations);
         if let Some(post) = &self.post {
@@ -1404,11 +1444,39 @@ impl PipelineDef {
         }
 
         let mut out = Vec::new();
-        Self::collect_step_images(&self.steps, &vars, &destinations, defaults, &mut out);
+        Self::collect_step_images(
+            &self.steps,
+            &vars,
+            pipeline_default_image.as_deref(),
+            &destinations,
+            defaults,
+            &mut out,
+        );
         if let Some(post) = &self.post {
-            Self::collect_step_images(&post.always, &vars, &destinations, defaults, &mut out);
-            Self::collect_step_images(&post.on_success, &vars, &destinations, defaults, &mut out);
-            Self::collect_step_images(&post.on_failure, &vars, &destinations, defaults, &mut out);
+            Self::collect_step_images(
+                &post.always,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
+            Self::collect_step_images(
+                &post.on_success,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
+            Self::collect_step_images(
+                &post.on_failure,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
         }
         out
     }
@@ -1497,6 +1565,7 @@ impl PipelineDef {
     fn collect_step_images(
         steps: &[StepDef],
         vars: &HashMap<String, String>,
+        pipeline_default_image: Option<&str>,
         destinations: &std::collections::HashSet<String>,
         defaults: &PipelineImageDefaults,
         out: &mut Vec<PipelineImageSpec>,
@@ -1551,11 +1620,19 @@ impl PipelineDef {
                         });
                     }
                 }
-                StepDef::Shell { name, image, .. } => {
+                StepDef::Shell {
+                    name,
+                    image,
+                    registry_credential,
+                    ..
+                } => {
                     let exp_img = Self::expand_opt_trimmed(image.as_deref(), vars);
                     let (raw_image, is_default_slot) = match exp_img {
                         Some(img) => (img, false),
-                        None => (defaults.default_shell_image.clone(), true),
+                        None => match pipeline_default_image {
+                            Some(def_img) => (def_img.to_string(), false),
+                            None => (defaults.default_shell_image.clone(), true),
+                        },
                     };
                     out.push(PipelineImageSpec {
                         step_name: name.clone(),
@@ -1563,7 +1640,7 @@ impl PipelineDef {
                         role: "runtime".to_string(),
                         raw_image,
                         is_default_slot,
-                        explicit_credential: None,
+                        explicit_credential: Self::expand_opt_trimmed(registry_credential.as_deref(), vars),
                         pull_policy: None,
                         is_build_artifact: false,
                     });
@@ -1668,11 +1745,32 @@ impl PipelineDef {
                     }
                 }
                 StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
-                    Self::collect_step_images(inner, vars, destinations, defaults, out);
+                    Self::collect_step_images(
+                        inner,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
                 }
                 StepDef::If { then_steps, else_steps, .. } => {
-                    Self::collect_step_images(then_steps, vars, destinations, defaults, out);
-                    Self::collect_step_images(else_steps, vars, destinations, defaults, out);
+                    Self::collect_step_images(
+                        then_steps,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
+                    Self::collect_step_images(
+                        else_steps,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
                 }
                 _ => {}
             }
@@ -1704,12 +1802,17 @@ impl Default for PipelineImageDefaults {
 
 impl From<&crate::config::ExecutorConfig> for PipelineImageDefaults {
     fn from(cfg: &crate::config::ExecutorConfig) -> Self {
+        let default_shell = if cfg.default_shell_image.trim().is_empty() {
+            "alpine:3.19".to_string()
+        } else {
+            cfg.default_shell_image.trim().to_string()
+        };
         Self {
             git_image: cfg.git_image.clone(),
             kaniko_image: cfg.kaniko_image.clone(),
             helm_image: cfg.helm_image.clone(),
             helm_images: cfg.helm_images.clone(),
-            default_shell_image: "alpine:3.19".to_string(),
+            default_shell_image: default_shell,
         }
     }
 }
@@ -2395,5 +2498,111 @@ post:
                 && s.raw_image == "busybox:${DYNAMIC_TAG}"
                 && !s.is_build_artifact
         }));
+    }
+
+    #[test]
+    fn test_image_build_alias_and_shell_registry_credential_and_strict_flag() {
+        let yaml_alias = r#"
+name: alias-test
+steps:
+  - type: image_build
+    name: build-img
+    dockerfile: Dockerfile
+    context: .
+    destination: harbor.corp/team/app:v1
+  - type: shell
+    name: custom-shell
+    image: ${BUILD_IMG}
+    registry_credential: private-reg
+    script: echo ok
+env:
+  BUILD_IMG: harbor.corp/base/golang:1.22
+"#;
+        let yaml_legacy = yaml_alias.replace("type: image_build", "type: kaniko_build");
+        let p_alias = PipelineDef::from_yaml(yaml_alias).unwrap();
+        let p_legacy = PipelineDef::from_yaml(&yaml_legacy).unwrap();
+        p_alias.validate().unwrap();
+        assert!(!p_alias.strict_image_runtime);
+        assert_eq!(p_alias.steps[0].step_type(), "kaniko_build");
+
+        let defaults = PipelineImageDefaults::default();
+        assert_eq!(
+            p_alias.referenced_image_specs(&defaults),
+            p_legacy.referenced_image_specs(&defaults)
+        );
+        assert_eq!(
+            p_alias.referenced_credential_names(),
+            vec!["private-reg".to_string()]
+        );
+
+        let shell_spec = p_alias
+            .referenced_image_specs(&defaults)
+            .into_iter()
+            .find(|s| s.step_name == "custom-shell")
+            .expect("custom-shell spec");
+        assert_eq!(shell_spec.raw_image, "harbor.corp/base/golang:1.22");
+        assert!(!shell_spec.is_default_slot);
+        assert_eq!(
+            shell_spec.explicit_credential.as_deref(),
+            Some("private-reg")
+        );
+
+        let dumped = p_alias.to_yaml().unwrap();
+        assert!(!dumped.contains("strict_image_runtime"));
+
+        let yaml_strict = format!("strict_image_runtime: true\n{}", yaml_alias);
+        let p_strict = PipelineDef::from_yaml(&yaml_strict).unwrap();
+        assert!(p_strict.strict_image_runtime);
+    }
+
+    #[test]
+    fn test_pipeline_default_image_inheritance_validation_and_executor_defaults() {
+        let yaml = r#"
+name: default-image-test
+default_image: ${BASE_REG}/node:22-alpine
+env:
+  BASE_REG: harbor.corp/base
+steps:
+  - type: shell
+    name: s1-inherit
+    script: node -v
+  - type: shell
+    name: s2-override
+    image: golang:1.22
+    script: go version
+post:
+  always:
+    - type: shell
+      name: s3-post-inherit
+      script: echo done
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.default_image.as_deref(), Some("${BASE_REG}/node:22-alpine"));
+
+        let mut cfg = crate::config::ExecutorConfig::default();
+        cfg.default_shell_image = "harbor.corp/base/alpine:3.20".to_string();
+        let defaults = PipelineImageDefaults::from(&cfg);
+        assert_eq!(defaults.default_shell_image, "harbor.corp/base/alpine:3.20");
+
+        let specs = p.referenced_image_specs(&defaults);
+        let s1 = specs.iter().find(|s| s.step_name == "s1-inherit").unwrap();
+        assert_eq!(s1.raw_image, "harbor.corp/base/node:22-alpine");
+        assert!(!s1.is_default_slot);
+
+        let s2 = specs.iter().find(|s| s.step_name == "s2-override").unwrap();
+        assert_eq!(s2.raw_image, "golang:1.22");
+        assert!(!s2.is_default_slot);
+
+        let s3 = specs.iter().find(|s| s.step_name == "s3-post-inherit").unwrap();
+        assert_eq!(s3.raw_image, "harbor.corp/base/node:22-alpine");
+        assert!(!s3.is_default_slot);
+
+        // Blank or injected default_image must fail validate()
+        let empty_default = "name: bad\ndefault_image: \"   \"\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
+        assert!(PipelineDef::from_yaml(empty_default).unwrap().validate().is_err());
+
+        let injected_default = "name: bad\ndefault_image: \"alpine:3.19;rm -rf /\"\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
+        assert!(PipelineDef::from_yaml(injected_default).unwrap().validate().is_err());
     }
 }

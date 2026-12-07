@@ -9,7 +9,7 @@ import {
   SortableContext, verticalListSortingStrategy, useSortable,
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { STEP_TYPE_CONFIG, getStepSummary } from '../utils/stepConfig';
+import { getStepTypeMeta, getStepSummary } from '../utils/stepConfig';
 import type { StepDef } from '../types';
 import { palette, tintStyle, tokens } from '../theme';
 
@@ -38,7 +38,7 @@ const StepNode: React.FC<{
 }> = ({ step, index, selected, onSelect, onEdit, onDelete, onDuplicate, onAddBetween }) => {
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: `canvas-step-${index}` });
 
-  const config = STEP_TYPE_CONFIG[step.type];
+  const config = getStepTypeMeta(step.type);
   const accentColor = config?.color || palette.textSecondary;
   const summary = getStepSummary(step);
 

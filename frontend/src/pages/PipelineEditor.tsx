@@ -18,7 +18,7 @@ import StepPalette from '../components/StepPalette';
 import StepConfigPanel from '../components/StepConfigPanel';
 import AddStepModal from '../components/AddStepModal';
 import PipelineHelpContent from '../components/PipelineHelpContent';
-import { STEP_TYPE_CONFIG, createDefaultStep } from '../utils/stepConfig';
+import { getStepTypeMeta, createDefaultStep } from '../utils/stepConfig';
 import type { PipelineImageAnalysisItem, PipelineValidateResult, StepDef } from '../types';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 
@@ -240,7 +240,7 @@ const PipelineEditor: React.FC = () => {
   /** 从 StepPalette 直接添加到末尾 */
   const handleAddFromPalette = (type: string) => {
     // 先添加一个默认步骤，再打开配置面板编辑
-    const defaults = STEP_TYPE_CONFIG[type]?.default;
+    const defaults = getStepTypeMeta(type)?.default;
     const newStep: StepDef = { type, ...defaults } as StepDef;
     if ('name' in newStep && defaults) {
       newStep.name = defaults.name || type;
@@ -415,6 +415,14 @@ const PipelineEditor: React.FC = () => {
               )
             }
             onChange={(val) => editor.updateMeta('environment', val?.trim() ? val : undefined)}
+          />
+          <Input
+            allowClear
+            size="small"
+            style={{ width: 340, maxWidth: '100%' }}
+            placeholder="默认镜像 default_image（可选，支持 ${VAR}，供 shell 继承）"
+            value={editor.pipelineDef.default_image || ''}
+            onChange={(e) => editor.updateMeta('default_image', e.target.value.trim() ? e.target.value : undefined)}
           />
         </div>
       )}

@@ -66,6 +66,10 @@ export interface PipelineDef {
   env?: Record<string, string>;
   /** 点名执行环境。留空则跟随 SunMao 自己的部署环境。 */
   environment?: string;
+  /** 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换） */
+  default_image?: string;
+  /** Host 档遇到显式 shell.image 时是否严格拦截（默认 false：仅打印告警并继续） */
+  strict_image_runtime?: boolean;
   /** 流水线总超时秒数（可选） */
   timeout_secs?: number;
   steps: StepDef[];
@@ -136,7 +140,7 @@ export interface RollbackDef {
 
 export type StepDef =
   | ({ type: 'git_clone'; name: string; url: string; branch?: string; credential?: string } & StepCommon)
-  | ({ type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({ type: 'kaniko_build' | 'image_build'; name: string; dockerfile: string; context: string; destination: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
   | ({ type: 'health_check'; name: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
   | ({
@@ -151,7 +155,7 @@ export type StepDef =
     } & StepCommon)
   | ({ type: 'http_request'; name: string; url: string; method?: string; headers?: Record<string, string>; body?: string; expect_status?: number } & StepCommon)
   | ({ type: 'wait'; name: string; duration_secs: number } & StepCommon)
-  | ({ type: 'shell'; name: string; script: string; image?: string; kubeconfig_credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({ type: 'shell'; name: string; script: string; image?: string; kubeconfig_credential?: string; registry_credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({
       type: 'manual_approval';
       name: string;

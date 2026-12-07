@@ -902,6 +902,20 @@ pub fn analyze_pipeline_images(
             .map(|c| (c, input.explicit_credential_host.as_deref()));
 
         if is_host_env {
+            let (status, detail) = if input.step_type == "shell" && !input.is_default_slot {
+                (
+                    "WARN".to_string(),
+                    format!(
+                        "Host 直接执行环境将忽略显式镜像 '{}'，运行期将在宿主机直接执行 sh（可开启 strict_image_runtime 拦截）",
+                        effective_raw
+                    ),
+                )
+            } else {
+                (
+                    "SKIPPED".to_string(),
+                    "Host 直接执行环境不使用容器镜像".to_string(),
+                )
+            };
             out.push(PipelineImageAnalysisItem {
                 step_name: input.step_name.clone(),
                 step_type: input.step_type.clone(),
@@ -917,8 +931,8 @@ pub fn analyze_pipeline_images(
                     .as_deref()
                     .unwrap_or(profile.pull_policy.as_str())
                     .to_string(),
-                status: "SKIPPED".to_string(),
-                detail: "Host 直接执行环境不使用容器镜像".to_string(),
+                status,
+                detail,
             });
             continue;
         }
@@ -1473,5 +1487,51 @@ mod tests {
         assert!(exp.contains("docker save -o \"${OUT_TAR}\""), "{exp}");
         assert!(!exp.contains("${TAG}"), "dynamic ref should be excluded: {exp}");
         assert!(imp.contains("sudo -n podman load -i"), "{imp}");
+    }
+
+    #[test]
+    fn analyze_pipeline_images_host_warns_only_explicit_shell_image() {
+        let inputs = vec![
+            PipelineImageInput {
+                step_name: "explicit-shell".into(),
+                step_type: "shell".into(),
+                role: "runtime".into(),
+                raw_image: "golang:1.22".into(),
+                is_default_slot: false,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+            PipelineImageInput {
+                step_name: "default-shell".into(),
+                step_type: "shell".into(),
+                role: "runtime".into(),
+                raw_image: "alpine:3.19".into(),
+                is_default_slot: true,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+            PipelineImageInput {
+                step_name: "build-img".into(),
+                step_type: "kaniko_build".into(),
+                role: "tool_kaniko".into(),
+                raw_image: "gcr.io/kaniko-project/executor:v1.23.2".into(),
+                is_default_slot: true,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+        ];
+
+        let items = analyze_pipeline_images(&inputs, &ImageProfilePlan::default(), &[], true);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].status, "WARN");
+        assert!(items[0].detail.contains("golang:1.22"));
+        assert_eq!(items[1].status, "SKIPPED");
+        assert_eq!(items[2].status, "SKIPPED");
     }
 }

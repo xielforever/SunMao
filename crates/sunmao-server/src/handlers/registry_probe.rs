@@ -1,9 +1,10 @@
-//! 镜像仓库连通与鉴权探测（Docker Registry v2 API）
+//! 镜像仓库连通与鉴权探测（Docker Registry v2 API）及执行环境-仓库关联辅助
 //!
-//! 供 `POST /api/credentials/{id}/test` 与执行环境 `registry_login` 预检共用。
+//! 供 `POST /api/credentials/{id}/test`、`environments.rs` CRUD/预检与 `credentials.rs` 引用校验共用。
 
 use axum::extract::{Path, State};
 use axum::{Extension, Json};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -11,8 +12,253 @@ use crate::app_state::AppState;
 use crate::middleware::audit::log_audit_full;
 use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::{has_global_perm, require_global, visible_project_ids};
-use sunmao_shared::dto::TestRegistryResponse;
+use sunmao_shared::dto::{
+    EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand, EnvRegistryBindingInput,
+    EnvRegistryBindingResponse, TestExecutionEnvironmentResponse, TestRegistryResponse,
+};
 use sunmao_shared::error::{AppError, AppResult};
+
+#[derive(sqlx::FromRow)]
+struct EnvRegistryJoinRow {
+    environment_id: Uuid,
+    credential_id: Uuid,
+    credential_name: String,
+    cred_type: String,
+    data: serde_json::Value,
+    repo_prefix: String,
+    priority: i32,
+}
+
+/// 校验执行环境绑定的默认镜像仓与关联镜像仓列表（必须存在、为 global 作用域且类型为 swr_auth/docker_registry）
+pub async fn validate_registry_bindings(
+    db: &sqlx::PgPool,
+    default_registry_credential_id: Option<Uuid>,
+    bindings: &[EnvRegistryBindingInput],
+) -> AppResult<Vec<EnvRegistryBindingInput>> {
+    let mut normalized: Vec<EnvRegistryBindingInput> = Vec::with_capacity(bindings.len());
+    let mut seen_pairs: HashSet<(Uuid, String)> = HashSet::new();
+    let mut all_ids: Vec<Uuid> = Vec::new();
+
+    if let Some(cid) = default_registry_credential_id {
+        all_ids.push(cid);
+    }
+    for b in bindings {
+        let prefix = b.repo_prefix.trim().trim_matches('/').to_string();
+        if prefix.contains("..") || prefix.contains(char::is_whitespace) {
+            return Err(AppError::Validation(format!(
+                "非法的 repo_prefix '{}'",
+                b.repo_prefix
+            )));
+        }
+        if seen_pairs.insert((b.credential_id, prefix.clone())) {
+            all_ids.push(b.credential_id);
+            normalized.push(EnvRegistryBindingInput {
+                credential_id: b.credential_id,
+                repo_prefix: prefix,
+                priority: b.priority,
+            });
+        }
+    }
+
+    let mut checked: HashSet<Uuid> = HashSet::new();
+    for cid in all_ids {
+        if !checked.insert(cid) {
+            continue;
+        }
+        let row: Option<(String, String)> =
+            sqlx::query_as("SELECT cred_type, scope FROM credentials WHERE id = $1")
+                .bind(cid)
+                .fetch_optional(db)
+                .await?;
+        let Some((cred_type, scope)) = row else {
+            return Err(AppError::Validation(format!(
+                "关联镜像仓库凭证 {cid} 不存在"
+            )));
+        };
+        if scope != "global" {
+            return Err(AppError::Forbidden(
+                "执行环境只能绑定全局作用域（global）镜像仓库凭证".into(),
+            ));
+        }
+        if cred_type != "swr_auth" && cred_type != "docker_registry" {
+            return Err(AppError::Validation(format!(
+                "镜像仓库凭证类型不匹配：期望 swr_auth 或 docker_registry，实际为 '{cred_type}'"
+            )));
+        }
+    }
+
+    Ok(normalized)
+}
+
+/// 在事务内同步 `execution_environment_registries` 关联表
+pub async fn sync_env_registries(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    env_id: Uuid,
+    bindings: &[EnvRegistryBindingInput],
+) -> AppResult<()> {
+    sqlx::query("DELETE FROM execution_environment_registries WHERE environment_id = $1")
+        .bind(env_id)
+        .execute(&mut **tx)
+        .await?;
+
+    for b in bindings {
+        sqlx::query(
+            "INSERT INTO execution_environment_registries (environment_id, credential_id, repo_prefix, priority) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(env_id)
+        .bind(b.credential_id)
+        .bind(&b.repo_prefix)
+        .bind(b.priority)
+        .execute(&mut **tx)
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// 批量查询执行环境的关联镜像仓库列表（脱敏摘要）
+pub async fn fetch_env_registries_map(
+    db: &sqlx::PgPool,
+    env_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, Vec<EnvRegistryBindingResponse>>> {
+    let mut map: HashMap<Uuid, Vec<EnvRegistryBindingResponse>> = HashMap::new();
+    if env_ids.is_empty() {
+        return Ok(map);
+    }
+
+    let rows: Vec<EnvRegistryJoinRow> = sqlx::query_as(
+        "SELECT r.environment_id, r.credential_id, c.name AS credential_name, c.cred_type, \
+                c.data, r.repo_prefix, r.priority \
+         FROM execution_environment_registries r \
+         JOIN credentials c ON c.id = r.credential_id \
+         WHERE r.environment_id = ANY($1) \
+         ORDER BY r.priority ASC, c.name ASC",
+    )
+    .bind(env_ids)
+    .fetch_all(db)
+    .await?;
+
+    for r in rows {
+        let registry_host = r
+            .data
+            .get("registry")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        map.entry(r.environment_id)
+            .or_default()
+            .push(EnvRegistryBindingResponse {
+                credential_id: r.credential_id,
+                credential_name: r.credential_name,
+                cred_type: r.cred_type,
+                registry_host,
+                repo_prefix: r.repo_prefix,
+                priority: r.priority,
+            });
+    }
+
+    Ok(map)
+}
+
+/// 检查凭证是否仍被任意执行环境（连接凭证、默认镜像仓或关联镜像仓）引用，若被引用返回引用环境名列表
+pub async fn find_referencing_environments(
+    db: &sqlx::PgPool,
+    cred_id: Uuid,
+) -> AppResult<Vec<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT DISTINCT e.name \
+         FROM execution_environments e \
+         LEFT JOIN execution_environment_registries r ON r.environment_id = e.id \
+         WHERE e.credential_id = $1 \
+            OR e.default_registry_credential_id = $1 \
+            OR r.credential_id = $1 \
+         ORDER BY e.name",
+    )
+    .bind(cred_id)
+    .fetch_all(db)
+    .await?;
+
+    Ok(rows.into_iter().map(|(name,)| name).collect())
+}
+
+/// 在宿主连通性探测通过后，追加关联镜像仓库的 `registry_login` 预检项
+pub async fn append_registry_login_checks(
+    db: &sqlx::PgPool,
+    result: &mut TestExecutionEnvironmentResponse,
+    default_registry_credential_id: Option<Uuid>,
+    registry_credential_ids: &[Uuid],
+) {
+    if !result.ok {
+        return;
+    }
+
+    let mut ordered_ids: Vec<Uuid> = Vec::new();
+    let mut seen: HashSet<Uuid> = HashSet::new();
+    if let Some(cid) = default_registry_credential_id {
+        if seen.insert(cid) {
+            ordered_ids.push(cid);
+        }
+    }
+    for &cid in registry_credential_ids {
+        if seen.insert(cid) {
+            ordered_ids.push(cid);
+        }
+    }
+    if ordered_ids.is_empty() {
+        return;
+    }
+
+    let diag = result.diagnostics.get_or_insert_with(|| EnvDiagnostics {
+        remote_user: None,
+        remote_groups: vec![],
+        detected_runtime: None,
+        recommended_adapter: None,
+        effective_adapter: None,
+        checks: vec![],
+        fix_commands: vec![],
+    });
+
+    let mut any_failed = false;
+    for cid in ordered_ids {
+        match probe_registry_credential(db, cid).await {
+            Ok(reg_res) => {
+                let reg_label = reg_res
+                    .registry
+                    .clone()
+                    .unwrap_or_else(|| cid.to_string());
+                diag.checks.push(EnvDiagnosticCheck {
+                    key: format!("registry_login:{cid}"),
+                    label: format!("镜像仓库登录 ({reg_label})"),
+                    status: if reg_res.ok { "ok" } else { "fail" }.to_string(),
+                    detail: reg_res.message.clone(),
+                });
+                if !reg_res.ok {
+                    any_failed = true;
+                    diag.fix_commands.push(EnvFixCommand {
+                        title: format!("检查镜像仓库 '{reg_label}' 账号、密码与 TLS 证书"),
+                        command: format!("curl -vk https://{}/v2/", reg_label.trim_start_matches("https://").trim_start_matches("http://")),
+                    });
+                }
+            }
+            Err(err) => {
+                any_failed = true;
+                diag.checks.push(EnvDiagnosticCheck {
+                    key: format!("registry_login:{cid}"),
+                    label: "镜像仓库登录".to_string(),
+                    status: "fail".to_string(),
+                    detail: format!("探测异常：{err}"),
+                });
+            }
+        }
+    }
+
+    if any_failed {
+        result.ok = false;
+        result.message = format!("{}；但部分关联镜像仓库登录校验未通过，请展开诊断详情", result.message);
+    }
+}
 
 /// 解析 Docker Registry v2 `WWW-Authenticate: Bearer realm="...",service="...",scope="..."` 响应头
 fn parse_bearer_challenge(header_val: &str) -> Option<(String, Option<String>, Option<String>)> {
@@ -178,7 +424,6 @@ pub async fn probe_registry_credential(
         .unwrap_or("")
         .to_string();
 
-    // 1) Bearer Token 交换（Docker Hub / GHCR / Harbor / SWR）
     if let Some((realm, service, scope)) = parse_bearer_challenge(&www_auth) {
         let mut token_req = client.get(&realm);
         let mut query_params: Vec<(&str, String)> = Vec::new();
@@ -211,7 +456,9 @@ pub async fn probe_registry_credential(
         if !token_resp.status().is_success() {
             return Ok(TestRegistryResponse {
                 ok: false,
-                message: format!("镜像仓库 '{registry}' 鉴权失败（Token 服务返回 HTTP {token_code}），请检查账号/密码"),
+                message: format!(
+                    "镜像仓库 '{registry}' 鉴权失败（Token 服务返回 HTTP {token_code}），请检查账号/密码"
+                ),
                 registry: Some(registry),
                 status_code: Some(token_code),
             });
@@ -261,7 +508,6 @@ pub async fn probe_registry_credential(
         });
     }
 
-    // 2) Basic Auth 直连
     if auth_mode != "anonymous" && !username.is_empty() {
         let retry = match client
             .get(&v2_url)

@@ -170,7 +170,8 @@ pub enum StepDef {
         dockerfile: String,
         context: String,
         destination: String,
-        credential: String,
+        #[serde(default)]
+        credential: Option<String>,
         #[serde(default)]
         resources: Option<ResourceDef>,
         #[serde(default)]
@@ -1354,7 +1355,7 @@ impl PipelineDef {
         for step in steps {
             match step {
                 StepDef::GitClone { credential: Some(c), .. } => Self::push_cred_name(out, c),
-                StepDef::KanikoBuild { credential, .. } => Self::push_cred_name(out, credential),
+                StepDef::KanikoBuild { credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::SshDeploy { credential, .. } => Self::push_cred_name(out, credential),
                 StepDef::Shell { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
@@ -1876,5 +1877,21 @@ steps:
     timeout_secs: 0
 "#;
         assert!(PipelineDef::from_yaml(zero_approval_timeout).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn test_kaniko_build_credential_optional_for_env_inheritance() {
+        let yaml = r#"
+name: kaniko-inherit
+steps:
+  - type: kaniko_build
+    name: build-app
+    dockerfile: Dockerfile
+    context: .
+    destination: registry.example.com/team/app:latest
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        assert!(p.validate().is_ok());
+        assert!(p.referenced_credential_names().is_empty());
     }
 }

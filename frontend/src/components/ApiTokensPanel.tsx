@@ -102,15 +102,19 @@ const ApiTokensPanel: React.FC = () => {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
-      width: 180,
-      ellipsis: true,
+      width: 170,
+      render: (v: string) => (
+        <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
     },
     {
       title: '前缀',
       dataIndex: 'token_prefix',
       key: 'token_prefix',
-      width: 165,
-      render: (v: string) => <span className="sm-mono">{v}…</span>,
+      width: 150,
+      render: (v: string) => <span className="sm-mono" style={{ whiteSpace: 'nowrap' }}>{v}…</span>,
     },
     {
       title: '权限范围 (Scopes)',
@@ -134,7 +138,7 @@ const ApiTokensPanel: React.FC = () => {
     {
       title: '状态',
       key: 'status',
-      width: 100,
+      width: 90,
       render: (_: unknown, record: ApiToken) => {
         if (record.revoked_at) {
           return (
@@ -161,22 +165,30 @@ const ApiTokensPanel: React.FC = () => {
       title: '最近使用',
       dataIndex: 'last_used_at',
       key: 'last_used_at',
-      width: 155,
+      width: 145,
       render: (v: string | null) =>
-        v ? dayjs(v).format('YYYY-MM-DD HH:mm') : <span style={{ color: palette.textTertiary }}>尚未使用</span>,
+        v ? (
+          <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
+        ) : (
+          <span style={{ color: palette.textTertiary }}>尚未使用</span>
+        ),
     },
     {
       title: '过期时间',
       dataIndex: 'expires_at',
       key: 'expires_at',
-      width: 155,
+      width: 145,
       render: (v: string | null) =>
-        v ? dayjs(v).format('YYYY-MM-DD HH:mm') : <span style={{ color: palette.textTertiary }}>永不过期</span>,
+        v ? (
+          <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
+        ) : (
+          <span style={{ color: palette.textTertiary }}>永不过期</span>
+        ),
     },
     {
       title: '操作',
       key: 'actions',
-      width: 100,
+      width: 88,
       render: (_: unknown, record: ApiToken) =>
         record.revoked_at ? (
           <span style={{ color: palette.textTertiary }}>-</span>
@@ -192,7 +204,16 @@ const ApiTokensPanel: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'center',
+          gap: 12,
+          flexWrap: 'wrap',
+          marginBottom: tokens.space.md,
+        }}
+      >
         <Typography.Text type="secondary">
           通过 <span className="sm-mono">Authorization: Bearer sm_pat_...</span> 供 CLI/外部系统调用 SunMao API；实际权限为「用户自身权限 ∩ 令牌 Scopes」。
         </Typography.Text>
@@ -211,11 +232,17 @@ const ApiTokensPanel: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 880 }}
           columns={columns}
           dataSource={items}
           loading={isLoading}
-          pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
+          pagination={{
+            pageSize: 20,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            showTotal: (t) => `共 ${t} 条`,
+          }}
         />
       </Card>
 

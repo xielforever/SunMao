@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Alert, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tabs } from 'antd';
-import { ApiOutlined, CopyOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
+import { Alert, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tooltip } from 'antd';
+import { ApiOutlined, CloudServerOutlined, CopyOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import {
   createCredential,
   deleteCredential,
@@ -13,7 +13,6 @@ import {
 import { getProjects } from '../api/projects';
 import { testGiteeConnection } from '../api/gitee';
 import { useAuth } from '../hooks/useAuth';
-import ApiTokensPanel from '../components/ApiTokensPanel';
 import type { Credential } from '../types';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 import dayjs from 'dayjs';
@@ -52,15 +51,14 @@ const credTypeTones: Record<string, ToneName> = {
 };
 
 const Settings: React.FC = () => {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const activeTab = searchParams.get('tab') === 'tokens' ? 'tokens' : 'credentials';
+  const [searchParams] = useSearchParams();
   const queryClient = useQueryClient();
   const { hasGlobalPerm } = useAuth();
   const canManageGlobal = hasGlobalPerm('credential.manage');
 
   const [modalOpen, setModalOpen] = useState(false);
   const [scopeModalCred, setScopeModalCred] = useState<Credential | null>(null);
-  const [credType, setCredType] = useState('swr_auth');
+  const [credType, setCredType] = useState('ssh_key');
   const [sshKeyMode, setSshKeyMode] = useState<'generate' | 'manual'>('generate');
   const [sshGuide, setSshGuide] = useState<{
     name: string;
@@ -71,6 +69,7 @@ const Settings: React.FC = () => {
   const [scopeFilter, setScopeFilter] = useState<'global' | 'project' | undefined>();
   const [projectFilter, setProjectFilter] = useState<string | undefined>();
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [form] = Form.useForm();
   const [scopeForm] = Form.useForm();
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
@@ -84,8 +83,8 @@ const Settings: React.FC = () => {
   const canCreateAny = canManageGlobal || projectOptions.length > 0;
 
   const { data, isLoading } = useQuery({
-    queryKey: ['credentials', page, scopeFilter, projectFilter],
-    queryFn: () => getCredentials(page, 20, { scope: scopeFilter, project_id: projectFilter }),
+    queryKey: ['credentials', page, pageSize, scopeFilter, projectFilter],
+    queryFn: () => getCredentials(page, pageSize, { scope: scopeFilter, project_id: projectFilter }),
   });
 
   const createMut = useMutation({
@@ -96,7 +95,7 @@ const Settings: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
       setModalOpen(false);
       form.resetFields();
-      setCredType('swr_auth');
+      setCredType('ssh_key');
       setSshKeyMode('generate');
       setCreateScope(canManageGlobal ? 'global' : 'project');
     },
@@ -111,7 +110,7 @@ const Settings: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
       setModalOpen(false);
       form.resetFields();
-      setCredType('swr_auth');
+      setCredType('ssh_key');
       setSshKeyMode('generate');
       setCreateScope(canManageGlobal ? 'global' : 'project');
       setSshGuide({
@@ -146,8 +145,23 @@ const Settings: React.FC = () => {
     onError: (e: Error) => message.error(e.message),
   });
 
+  // 兼容旧链接 /settings?tab=tokens，统一跳转到个人中心 PAT 页签
+  if (searchParams.get('tab') === 'tokens') {
+    return <Navigate to="/account?tab=tokens" replace />;
+  }
+
   const columns = [
-    { title: '名称', dataIndex: 'name', key: 'name', width: 170, ellipsis: true },
+    {
+      title: '名称',
+      dataIndex: 'name',
+      key: 'name',
+      width: 170,
+      render: (v: string) => (
+        <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
     {
       title: '作用域',
       dataIndex: 'scope',
@@ -165,22 +179,33 @@ const Settings: React.FC = () => {
         ),
     },
     {
-      title: '仓库地址',
+      title: '仓库 / 端点地址',
       dataIndex: 'account_url',
       key: 'account_url',
-      ellipsis: true,
       render: (url: string | null) => {
         if (!url) {
           return <span style={{ color: palette.textTertiary }}>-</span>;
         }
         if (/^https?:\/\//i.test(url)) {
           return (
-            <Typography.Link href={url} target="_blank" rel="noopener noreferrer" title={url}>
-              {url}
-            </Typography.Link>
+            <Tooltip title={url}>
+              <Typography.Link
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                ellipsis
+                style={{ maxWidth: '100%', display: 'inline-block' }}
+              >
+                {url}
+              </Typography.Link>
+            </Tooltip>
           );
         }
-        return <span title={url}>{url}</span>;
+        return (
+          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {url}
+          </Typography.Text>
+        );
       },
     },
     {
@@ -198,17 +223,17 @@ const Settings: React.FC = () => {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 165,
+      width: 155,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 260,
+      width: 245,
       render: (_: unknown, record: Credential) => {
         const canModifyThis = canManageGlobal || record.scope === 'project';
         return (
-          <Space>
+          <Space size={4}>
             {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
               <Button
                 size="small"
@@ -303,111 +328,118 @@ const Settings: React.FC = () => {
 
   return (
     <div>
-      <Tabs
-        activeKey={activeTab}
-        onChange={(key) => setSearchParams(key === 'tokens' ? { tab: 'tokens' } : {})}
-        items={[
-          {
-            key: 'credentials',
-            label: '凭证管理',
-            children: (
-              <>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
-                  <h2 className="sm-page-title" style={{ margin: 0 }}>凭证管理</h2>
-                  {canCreateAny && (
-                    <Space>
-                      <Button
-                        icon={<KeyOutlined />}
-                        onClick={() => {
-                          const defaultScope = canManageGlobal ? 'global' : 'project';
-                          setCreateScope(defaultScope);
-                          setCredType('ssh_key');
-                          setSshKeyMode('generate');
-                          form.resetFields();
-                          form.setFieldsValue({ scope: defaultScope, cred_type: 'ssh_key' });
-                          setModalOpen(true);
-                        }}
-                      >
-                        一键生成 SSH 密钥
-                      </Button>
-                      <Button
-                        type="primary"
-                        icon={<PlusOutlined />}
-                        onClick={() => {
-                          const defaultScope = canManageGlobal ? 'global' : 'project';
-                          setCreateScope(defaultScope);
-                          setCredType('swr_auth');
-                          setSshKeyMode('generate');
-                          form.resetFields();
-                          form.setFieldsValue({ scope: defaultScope, cred_type: 'swr_auth' });
-                          setModalOpen(true);
-                        }}
-                      >
-                        新建凭证
-                      </Button>
-                    </Space>
-                  )}
-                </div>
+      <div
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          alignItems: 'flex-start',
+          gap: tokens.space.sm,
+          marginBottom: tokens.space.md,
+          flexWrap: 'wrap',
+        }}
+      >
+        <div>
+          <h2 className="sm-page-title" style={{ margin: 0 }}>
+            凭据管理
+          </h2>
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
+            管理 SSH 密钥、Git Token、Kubeconfig 与 Docker TLS 证书；容器镜像仓库认证可在{' '}
+            <Link to="/registries">
+              <CloudServerOutlined style={{ marginRight: 4 }} />
+              镜像仓库
+            </Link>{' '}
+            专页集中查看
+          </Typography.Text>
+        </div>
+        {canCreateAny && (
+          <Space>
+            <Button
+              icon={<KeyOutlined />}
+              onClick={() => {
+                const defaultScope = canManageGlobal ? 'global' : 'project';
+                setCreateScope(defaultScope);
+                setCredType('ssh_key');
+                setSshKeyMode('generate');
+                form.resetFields();
+                form.setFieldsValue({ scope: defaultScope, cred_type: 'ssh_key' });
+                setModalOpen(true);
+              }}
+            >
+              一键生成 SSH 密钥
+            </Button>
+            <Button
+              type="primary"
+              icon={<PlusOutlined />}
+              onClick={() => {
+                const defaultScope = canManageGlobal ? 'global' : 'project';
+                setCreateScope(defaultScope);
+                setCredType('github_token');
+                setSshKeyMode('generate');
+                form.resetFields();
+                form.setFieldsValue({ scope: defaultScope, cred_type: 'github_token' });
+                setModalOpen(true);
+              }}
+            >
+              新建凭证
+            </Button>
+          </Space>
+        )}
+      </div>
 
-                <Space style={{ marginBottom: tokens.space.md }} wrap>
-                  <Select
-                    placeholder="按作用域筛选"
-                    allowClear
-                    style={{ width: 160 }}
-                    value={scopeFilter}
-                    onChange={(v) => {
-                      setScopeFilter(v);
-                      if (v === 'global') setProjectFilter(undefined);
-                      setPage(1);
-                    }}
-                    options={[
-                      { value: 'global', label: '全局 (Global)' },
-                      { value: 'project', label: '项目私有 (Project)' },
-                    ]}
-                  />
-                  <Select
-                    placeholder="按归属项目筛选"
-                    allowClear
-                    showSearch
-                    optionFilterProp="label"
-                    style={{ width: 220 }}
-                    value={projectFilter}
-                    onChange={(v) => {
-                      setProjectFilter(v);
-                      if (v) setScopeFilter('project');
-                      setPage(1);
-                    }}
-                    options={projectOptions}
-                  />
-                </Space>
+      <Space style={{ marginBottom: tokens.space.md }} wrap>
+        <Select
+          placeholder="按作用域筛选"
+          allowClear
+          style={{ width: 160 }}
+          value={scopeFilter}
+          onChange={(v) => {
+            setScopeFilter(v);
+            if (v === 'global') setProjectFilter(undefined);
+            setPage(1);
+          }}
+          options={[
+            { value: 'global', label: '全局 (Global)' },
+            { value: 'project', label: '项目私有 (Project)' },
+          ]}
+        />
+        <Select
+          placeholder="按归属项目筛选"
+          allowClear
+          showSearch
+          optionFilterProp="label"
+          style={{ width: 220 }}
+          value={projectFilter}
+          onChange={(v) => {
+            setProjectFilter(v);
+            if (v) setScopeFilter('project');
+            setPage(1);
+          }}
+          options={projectOptions}
+        />
+      </Space>
 
-                <Card className="sm-glass" size="small">
-                  <Table
-                    rowKey="id"
-                    tableLayout="fixed"
-                    scroll={{ x: 1080 }}
-                    columns={columns}
-                    dataSource={data?.items}
-                    loading={isLoading}
-                    pagination={{
-                      current: page,
-                      pageSize: 20,
-                      total: data?.total ?? 0,
-                      onChange: (p) => setPage(p),
-                      showTotal: (t) => `共 ${t} 条`,
-                    }}
-                  />
-                </Card>
-              </>
-            ),
-          },
-          {
-            key: 'tokens',
-            label: '个人访问令牌 (PAT)',
-            children: <ApiTokensPanel />,
-          },
-        ]}
-      />
+      <Card className="sm-glass" size="small">
+        <Table
+          rowKey="id"
+          tableLayout="fixed"
+          scroll={{ x: 1020 }}
+          columns={columns}
+          dataSource={data?.items}
+          loading={isLoading}
+          pagination={{
+            current: page,
+            pageSize,
+            total: data?.total ?? 0,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            onChange: (p, ps) => {
+              setPage(ps !== pageSize ? 1 : p);
+              setPageSize(ps);
+            },
+            showTotal: (t) => `共 ${t} 条`,
+          }}
+        />
+      </Card>
 
       <Modal
         title="新建凭证"
@@ -416,7 +448,7 @@ const Settings: React.FC = () => {
         onCancel={() => {
           setModalOpen(false);
           form.resetFields();
-          setCredType('swr_auth');
+          setCredType('ssh_key');
           setSshKeyMode('generate');
         }}
         onOk={() => form.submit()}
@@ -464,7 +496,7 @@ const Settings: React.FC = () => {
               />
             </Form.Item>
           )}
-          <Form.Item name="cred_type" label="类型" initialValue="swr_auth" rules={[{ required: true }]}>
+          <Form.Item name="cred_type" label="类型" initialValue="ssh_key" rules={[{ required: true }]}>
             <Select
               onChange={(v) => setCredType(v)}
               options={Object.entries(credTypeLabels).map(([k, v]) => ({ value: k, label: v }))}

@@ -19,14 +19,18 @@ import {
 const { Title, Paragraph, Text } = Typography;
 
 const fieldColumns = [
-  { title: '字段', dataIndex: 'name', key: 'name', width: 200, render: (v: string) => <Text code>{v}</Text> },
-  { title: '类型', dataIndex: 'type', key: 'type', width: 200, render: (v: string) => <Text type="secondary">{v}</Text> },
+  { title: '字段', dataIndex: 'name', key: 'name', width: 170, render: (v: string) => <Text code>{v}</Text> },
+  { title: '类型', dataIndex: 'type', key: 'type', width: 165, render: (v: string) => <Text type="secondary">{v}</Text> },
   {
     title: '必填',
     dataIndex: 'required',
     key: 'required',
-    width: 70,
-    render: (v: boolean) => (v ? <Tag bordered={false} style={tintStyle('red')}>是</Tag> : <Tag>否</Tag>),
+    width: 68,
+    render: (v: boolean) => (
+      <Tag bordered={false} style={tintStyle(v ? 'red' : 'gray')}>
+        {v ? '是' : '否'}
+      </Tag>
+    ),
   },
   {
     title: '默认',
@@ -42,6 +46,7 @@ const FieldTable: React.FC<{ data: FieldDoc[] }> = ({ data }) => (
   <Table
     size="small"
     rowKey="name"
+    scroll={{ x: 600 }}
     columns={fieldColumns}
     dataSource={data}
     pagination={false}
@@ -86,10 +91,11 @@ const PipelineHelpContent: React.FC = () => {
       <Table
         size="small"
         rowKey="name"
+        scroll={{ x: 520 }}
         pagination={false}
         style={{ marginBottom: 12 }}
         columns={[
-          { title: '变量', dataIndex: 'name', key: 'name', width: 220, render: (v: string) => <Text code>{v}</Text> },
+          { title: '变量', dataIndex: 'name', key: 'name', width: 200, render: (v: string) => <Text code>{v}</Text> },
           { title: '说明', dataIndex: 'desc', key: 'desc' },
         ]}
         dataSource={BUILTIN_VARS}
@@ -118,7 +124,10 @@ const PipelineHelpContent: React.FC = () => {
           key: step.type,
           label: (
             <span>
-              <Text code>{step.type}</Text> · {step.title} <Tag>{step.stage}</Tag>
+              <Text code>{step.type}</Text> · {step.title}{' '}
+              <Tag bordered={false} style={tintStyle('blue')}>
+                {step.stage}
+              </Tag>
             </span>
           ),
           children: (
@@ -163,10 +172,11 @@ const PipelineHelpContent: React.FC = () => {
       <Table
         size="small"
         pagination={false}
+        scroll={{ x: 560 }}
         rowKey="name"
         dataSource={DSL_FUNCTIONS}
         columns={[
-          { title: '名称', dataIndex: 'name', key: 'name', width: 200, render: (v: string) => <Text code>{v}</Text> },
+          { title: '名称', dataIndex: 'name', key: 'name', width: 180, render: (v: string) => <Text code>{v}</Text> },
           { title: '说明', dataIndex: 'desc', key: 'desc' },
           { title: '示例', dataIndex: 'example', key: 'example', render: (v: string) => <Text code>{v}</Text> },
         ]}

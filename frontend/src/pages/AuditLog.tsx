@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Tag, Space, Select, Input, Card, Button, message } from 'antd';
+import { Table, Tag, Space, Select, Input, Card, Button, Tooltip, Typography, message } from 'antd';
 import { DownloadOutlined } from '@ant-design/icons';
 import { getAuditLogs, exportAuditLogs } from '../api/audit';
 import type { AuditLogFilters } from '../api/audit';
@@ -39,6 +39,7 @@ const getActionTone = (action: string): ToneName => {
 
 const AuditLogPage: React.FC = () => {
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [usernameFilter, setUsernameFilter] = useState<string | undefined>();
   const [actionFilter, setActionFilter] = useState<string | undefined>();
   const [resourceFilter, setResourceFilter] = useState<string | undefined>();
@@ -46,7 +47,7 @@ const AuditLogPage: React.FC = () => {
 
   const filters: AuditLogFilters = {
     page,
-    page_size: 20,
+    page_size: pageSize,
     username: usernameFilter,
     action: actionFilter,
     resource: resourceFilter,
@@ -85,54 +86,83 @@ const AuditLogPage: React.FC = () => {
       title: '操作',
       dataIndex: 'action',
       key: 'action',
-      width: 170,
+      width: 175,
       render: (action: string) => (
         <Tag bordered={false} style={tintStyle(getActionTone(action))}>
           {action}
         </Tag>
       ),
     },
-    { title: '资源', dataIndex: 'resource', key: 'resource', width: 130 },
     {
-      title: '资源 ID',
-      dataIndex: 'resource_id',
-      key: 'resource_id',
-      width: 150,
-      ellipsis: true,
-      render: (v: string | null) => v ? <span className="sm-mono" title={v}>{v.slice(0, 8)}...</span> : '-',
+      title: '资源',
+      key: 'resource',
+      width: 165,
+      render: (_: unknown, record: { resource?: string; resource_id?: string | null }) => (
+        <Space direction="vertical" size={0} style={{ width: '100%' }}>
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {record.resource || '-'}
+          </Typography.Text>
+          {record.resource_id && (
+            <Tooltip title={record.resource_id}>
+              <Typography.Text type="secondary" className="sm-mono" style={{ fontSize: 12 }}>
+                #{record.resource_id.slice(0, 8)}
+              </Typography.Text>
+            </Tooltip>
+          )}
+        </Space>
+      ),
     },
-    { title: '操作人', dataIndex: 'username', key: 'username', width: 110 },
+    {
+      title: '操作人',
+      dataIndex: 'username',
+      key: 'username',
+      width: 110,
+      render: (v: string) => (
+        <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v || '-'}
+        </Typography.Text>
+      ),
+    },
     {
       title: '来源 IP',
       dataIndex: 'client_ip',
       key: 'client_ip',
-      width: 140,
-      render: (ip: string | undefined) => (ip ? <span className="sm-mono">{ip}</span> : '-'),
+      width: 132,
+      render: (ip: string | undefined) =>
+        ip ? (
+          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {ip}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
     },
     {
       title: '详情',
       dataIndex: 'detail',
       key: 'detail',
-      width: 260,
-      ellipsis: true,
       render: (detail: Record<string, unknown> | undefined) => {
         if (!detail || Object.keys(detail).length === 0) return '-';
         const text = JSON.stringify(detail);
-        return <span className="sm-mono" title={text}>{text}</span>;
+        return (
+          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {text}
+          </Typography.Text>
+        );
       },
     },
     {
       title: '时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 175,
-      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm:ss'),
+      width: 165,
+      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm:ss')}</span>,
     },
   ];
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>操作审计日志</h2>
         <Space>
           <Button icon={<DownloadOutlined />} loading={exporting === 'csv'} onClick={() => handleExport('csv')}>
@@ -175,15 +205,21 @@ const AuditLogPage: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 920 }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}
           pagination={{
             current: page,
-            pageSize: 20,
+            pageSize,
             total: data?.total ?? 0,
-            onChange: (p) => setPage(p),
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            onChange: (p, ps) => {
+              setPage(ps !== pageSize ? 1 : p);
+              setPageSize(ps);
+            },
             showTotal: (t) => `共 ${t} 条`,
           }}
         />

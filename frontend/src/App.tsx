@@ -15,6 +15,8 @@ import PipelineEditor from './pages/PipelineEditor';
 import BuildDetail from './pages/BuildDetail';
 import BuildHistory from './pages/BuildHistory';
 import Settings from './pages/Settings';
+import Registries from './pages/Registries';
+import Account from './pages/Account';
 import Environments from './pages/Environments';
 import Users from './pages/Users';
 import Login from './pages/Login';
@@ -59,7 +61,10 @@ const App: React.FC = () => {
                     <Route path="/builds/:buildId" element={<BuildDetail />} />
                     <Route path="/approvals" element={<Approvals />} />
                     <Route path="/templates" element={<Templates />} />
+                    <Route path="/registries" element={<Registries />} />
+                    <Route path="/credentials" element={<Settings />} />
                     <Route path="/settings" element={<Settings />} />
+                    <Route path="/account" element={<Account />} />
                     <Route path="/environments" element={<Environments />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/audit" element={<AuditLogPage />} />

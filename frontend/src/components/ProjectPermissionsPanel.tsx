@@ -150,19 +150,22 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
     {
       title: '用户',
       key: 'user',
-      fixed: 'left' as const,
-      width: 170,
-      render: (_: unknown, r: ProjectPermissionEntry) => (
-        <Space size={6}>
-          <span style={{ fontWeight: 600 }}>{r.username}</span>
-          {r.display_name && <Typography.Text type="secondary">({r.display_name})</Typography.Text>}
-          {r.is_admin && (
-            <Tag bordered={false} style={tintStyle('blue')}>
-              超管
-            </Tag>
-          )}
-        </Space>
-      ),
+      width: 185,
+      render: (_: unknown, r: ProjectPermissionEntry) => {
+        const display = r.display_name ? `${r.username} (${r.display_name})` : r.username;
+        return (
+          <Space size={6} style={{ maxWidth: '100%' }}>
+            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: r.is_admin ? 115 : 165 }}>
+              {display}
+            </Typography.Text>
+            {r.is_admin && (
+              <Tag bordered={false} style={tintStyle('blue')}>
+                超管
+              </Tag>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: '快捷预设',
@@ -270,11 +273,17 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
         rowKey="user_id"
         bordered
         size="small"
+        tableLayout="fixed"
         loading={isLoading}
         dataSource={entries}
         columns={columns}
         scroll={{ x: 960 }}
-        pagination={false}
+        pagination={{
+          pageSize: 20,
+          showSizeChanger: true,
+          hideOnSinglePage: true,
+          showTotal: (t) => `共 ${t} 位成员`,
+        }}
         locale={{ emptyText: '尚未添加项目成员显式权限；点击右上角选择用户添加。' }}
       />
     </Card>

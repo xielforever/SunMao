@@ -2,7 +2,7 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Table, Button, Space, Modal, Input, message, Typography, Card } from 'antd';
-import { CheckCircleOutlined, CloseCircleOutlined, ArrowLeftOutlined } from '@ant-design/icons';
+import { CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import { getApprovals } from '../api/approvals';
 import { tokens } from '../theme';
 import { approveBuild, rejectBuild } from '../api/builds';
@@ -45,57 +45,102 @@ const Approvals: React.FC = () => {
       title: '#',
       dataIndex: 'number',
       key: 'number',
-      width: 60,
+      width: 62,
       render: (n: number, record: any) => (
-        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>#{n}</Typography.Link>
+        <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>
+          #{n}
+        </Typography.Link>
       ),
     },
-    { title: '项目', dataIndex: 'project_name', key: 'project_name', width: 130 },
-    { title: '管道', dataIndex: 'pipeline_name', key: 'pipeline_name', ellipsis: true },
-    { title: '分支', dataIndex: 'branch', key: 'branch', width: 110 },
+    {
+      title: '项目',
+      dataIndex: 'project_name',
+      key: 'project_name',
+      width: 120,
+      render: (v: string) => (
+        <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: '管道',
+      dataIndex: 'pipeline_name',
+      key: 'pipeline_name',
+      render: (v: string) => (
+        <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: '分支',
+      dataIndex: 'branch',
+      key: 'branch',
+      width: 96,
+      render: (v: string) => (
+        <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
     {
       title: '触发者',
       dataIndex: 'triggered_by',
       key: 'triggered_by',
-      width: 80,
-      render: (v: string) => v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v,
+      width: 76,
+      render: (v: string) => (v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v),
     },
     {
       title: '等待步骤',
       dataIndex: 'step_name',
       key: 'step_name',
-      width: 130,
+      width: 118,
+      render: (v: string) => (
+        <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
     },
     {
       title: '提示',
       dataIndex: 'prompt',
       key: 'prompt',
-      ellipsis: true,
-      render: (v: string | null) => v || '-',
+      render: (v: string | null) =>
+        v ? (
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
     },
     {
-      title: '等待时长',
-      key: 'waiting',
-      width: 90,
-      render: (_: any, record: any) => {
-        if (!record.waiting_since) return '-';
-        const mins = dayjs().diff(dayjs(record.waiting_since), 'minute');
-        const text = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
-        return <span className="sm-mono">{text}</span>;
-      },
-    },
-    {
-      title: '超时倒计时',
+      title: '超时 / 已等待',
       key: 'countdown',
-      width: 170,
-      render: (_: any, record: any) => <ApprovalCountdown deadline={record.approval_deadline} />,
+      width: 168,
+      render: (_: any, record: any) => {
+        const mins = record.waiting_since ? dayjs().diff(dayjs(record.waiting_since), 'minute') : null;
+        const waitedText =
+          mins === null ? null : mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
+        return (
+          <Space direction="vertical" size={0}>
+            <ApprovalCountdown deadline={record.approval_deadline} />
+            {waitedText && (
+              <Typography.Text type="secondary" className="sm-mono" style={{ fontSize: 12 }}>
+                已等待 {waitedText}
+              </Typography.Text>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: '操作',
       key: 'actions',
-      width: 140,
+      width: 148,
       render: (_: any, record: any) => (
-        <Space size="small">
+        <Space size={4}>
           <Button
             size="small"
             type="primary"
@@ -120,22 +165,23 @@ const Approvals: React.FC = () => {
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
-        <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
-            返回
-          </Button>
-          <h2 className="sm-page-title" style={{ margin: 0 }}>审批中心</h2>
-        </Space>
+        <h2 className="sm-page-title" style={{ margin: 0 }}>审批中心</h2>
       </div>
 
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 960 }}
           columns={columns}
           dataSource={approvals}
           loading={isLoading}
-          pagination={{ pageSize: 20, showTotal: (t) => `共 ${t} 条` }}
+          pagination={{
+            pageSize: 20,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            showTotal: (t) => `共 ${t} 条`,
+          }}
         />
       </Card>
 

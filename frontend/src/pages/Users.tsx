@@ -200,26 +200,29 @@ const Users: React.FC = () => {
     {
       title: '用户',
       key: 'username',
-      render: (_: unknown, r: UserItem) => (
-        <Space direction="vertical" size={0}>
-          <Space size={6}>
-            <UserOutlined style={{ color: palette.primary }} />
-            <span style={{ fontWeight: 600 }}>{r.username}</span>
-            {r.display_name && (
-              <Typography.Text type="secondary">({r.display_name})</Typography.Text>
+      render: (_: unknown, r: UserItem) => {
+        const display = r.display_name ? `${r.username} (${r.display_name})` : r.username;
+        return (
+          <Space direction="vertical" size={0} style={{ width: '100%' }}>
+            <Space size={6} style={{ maxWidth: '100%' }}>
+              <UserOutlined style={{ color: palette.primary, flex: 'none' }} />
+              <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+                {display}
+              </Typography.Text>
+            </Space>
+            {r.email && (
+              <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, maxWidth: '100%' }}>
+                {r.email}
+              </Typography.Text>
             )}
           </Space>
-          {r.email && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              {r.email}
-            </Typography.Text>
-          )}
-        </Space>
-      ),
+        );
+      },
     },
     {
       title: '全局权限',
       key: 'permissions',
+      width: 170,
       render: (_: unknown, r: UserItem) => {
         if (r.is_admin) {
           return (
@@ -242,7 +245,7 @@ const Users: React.FC = () => {
       title: '状态',
       dataIndex: 'is_active',
       key: 'is_active',
-      width: 90,
+      width: 82,
       render: (active: boolean) => (
         <Tag bordered={false} style={tintStyle(active ? 'green' : 'red')}>
           {active ? '启用' : '禁用'}
@@ -253,7 +256,7 @@ const Users: React.FC = () => {
       title: '最近登录',
       dataIndex: 'last_login_at',
       key: 'last_login_at',
-      width: 160,
+      width: 155,
       render: (v: string | null) =>
         v ? (
           <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
@@ -330,11 +333,17 @@ const Users: React.FC = () => {
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 860 }}
           loading={isLoading}
           dataSource={users}
           columns={columns}
-          pagination={false}
+          pagination={{
+            pageSize: 20,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            showTotal: (t) => `共 ${t} 位用户`,
+          }}
         />
       </Card>
 

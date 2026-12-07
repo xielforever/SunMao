@@ -45,13 +45,16 @@ flowchart TD
     A["输入原始镜像引用 & 步骤显式 registry_credential"] --> B["1. 引用规范化: 拆解 (host, repo, tag/digest)"]
     B --> C{"是否启用离线检查<br/>(local_only 或 pull_policy=never)?"}
     C -- 是 --> D["先按原名 + 别名后镜像检查本地缓存<br/>不强制要求命中 Mirror 前缀"]
-    C -- 否 --> E["2. 匹配 image_aliases -> registry_mirrors 前缀重写"]
+    C -- 否 --> E["2. 匹配 image_aliases"]
     E --> F{"步骤是否显式指定<br/>registry_credential?"}
-    F -- 是 --> G["使用显式凭证<br/>(默认对目标/重写后仓鉴权)"]
-    F -- 否 --> H{"环境 image_auth_policy?"}
-    H -- explicit --> I["拦截报错: 生产强制鉴权模式缺失显式凭证"]
-    H -- public --> J["匿名拉取 (不注入凭据)"]
-    H -- auto_by_domain --> K["3. 按 (registry_host, repo_prefix) 最长前缀匹配<br/>-> 环境默认仓库 -> 匿名拉取"]
+    F -- 是 --> G{"显式凭证 host 等于<br/>原始镜像 host?"}
+    G -- 是 --> G1["跳过 Mirror 重写<br/>直连源仓并使用显式凭证鉴权"]
+    G -- 否 --> G2["允许 Mirror 重写<br/>使用显式凭证对目标仓鉴权"]
+    F -- 否 --> H["3. 应用 registry_mirrors 前缀重写"]
+    H --> I{"环境 image_auth_policy?"}
+    I -- explicit --> J["拦截报错: 生产强制鉴权模式缺失显式凭证"]
+    I -- public --> K["匿名拉取 (不注入凭据)"]
+    I -- auto_by_domain --> L["4. 按 (registry_host, repo_prefix) 最长前缀匹配<br/>-> 环境默认仓库 -> 匿名拉取"]
 ```
 
 核心规则如下：
@@ -59,8 +62,9 @@ flowchart TD
 1. **引用规范化**：
    - 拆解为 `(registry_host, repository, reference)`，同时保留 `:port`、多层路径及 `@sha256:<64hex>` 不可变摘要。
    - 无域名短镜像名默认归属 `docker.io`：单段名（如 `nginx:alpine`）规范化为 `docker.io/library/nginx:alpine`；双段名（如 `alpine/git:latest`）规范化为 `docker.io/alpine/git:latest`。
-2. **别名与 Mirror 重写**：
+2. **别名与 Mirror 重写（含显式凭证冲突保护）**：
    - 先匹配环境 `image_aliases`（如 `go` → `harbor.corp/ci/golang:1.23-corp`），再按 `registry_mirrors` 执行仓库前缀重写（如 `docker.io` → `harbor.corp/proxy-dockerhub`）。
+   - **显式凭证优先保护**：当步骤显式指定 `registry_credential` 且该凭证的 `registry_host` 等于原始镜像域名（例如显式传了 `ghcr.io` 私有 Token）时，**跳过对该镜像的 `registry_mirrors` 重写**，避免把源仓凭据错误发送到代理仓导致 `401` 或凭据泄露；仅当未指定凭证或显式凭证本身指向 Mirror 目标仓域名时才执行重写。
    - **离线模式兼容**：当 `image_auth_policy = local_only` 或有效 `pull_policy = never` 时，目标机预先 `load` 的通常是原始引用或已别名化引用，本地 `image inspect` 优先检查原始/别名引用及 Mirror 重写引用，避免 Mirror 重写掩盖本地已导入镜像。
 3. **来源与鉴权判定（`image_auth_policy`，4 种模式）**：
    - `local_only`（离线预装）：不登录、不拉取，只校验目标机 `image inspect` 本地存在。
@@ -106,7 +110,9 @@ flowchart TD
 
    - **`pull_policy` 合并规则**：`StepDef` 显式声明（如 `container_deploy.pull_policy` 非空）> `image_profile.pull_policy`（默认 `if_not_present`）；若环境开启 `never`（纯离线保护），除 `always` 被显式拦截或警告外默认禁止外网拉取。
    - **缓存失效**：扩展 `environments.rs` 中的 `connection_config_changed()`，当 `default_registry_credential_id`、关联仓库列表或 `image_profile` 变更时，同步重置上次镜像预检状态，避免列表保留过时的全绿诊断。
-   - **Kubernetes 命名空间与 Pull Secret 对齐**：修复 `runner.rs` 中 `lookup_and_create_swr_secret` 硬编码写入 `executor.build_namespace` 的限制，改为写入当前生效环境的目标命名空间（`ext_namespace.unwrap_or(build_namespace)`），并统一为 `kaniko_build`、`shell` 与 `helm_deploy` 临时 Pod 挂载解析出的 `imagePullSecrets`（构建结束/取消时连同临时 Secret 一并清理）。
+   - **Kubernetes 命名空间与多仓库合并 Pull Secret**：
+     - 修复 `runner.rs` 中 `lookup_and_create_swr_secret` 硬编码写入 `executor.build_namespace` 的限制，改为写入当前生效环境的目标命名空间（`ext_namespace.unwrap_or(build_namespace)`）。
+     - 为 `kaniko_build`（挂载 `/kaniko/.docker/config.json`）及 `kaniko_build`/`shell`/`helm_deploy` 临时 Pod 挂载 `imagePullSecrets` 时，将**当前环境所有已绑定关联仓库 + 步骤显式凭证**按 `registry_host` 键合并生成同一份多 `auths` 条目的临时 `dockerconfigjson`（同域名下步骤显式凭证覆盖环境凭证），一次覆盖工具镜像拉取、`Dockerfile FROM` 基础镜像拉取与 `destination` 推送三个场景；构建结束或取消时连同临时 Secret 一并清理。
 
 ### 3.3 无法自动完成时的「人工兜底闭环」与多运行时差异
 
@@ -120,7 +126,8 @@ flowchart TD
   - **K8s 拉取密钥**：生成 `kubectl -n <ns> create secret docker-registry ...` 命令，并提示在执行环境绑定对应仓库凭证或配置 `executor.image_pull_secret`。
 - `SKIPPED`（灰）：按策略跳过（如动态产物镜像或未启用镜像检查）。
 
-**性能与边界保护**：
+**多执行器 TLS 能力边界与性能保护**：
+- **`tls_verify` / `ca_cert` 运行时差异**：控制面 HTTP `/v2/` 连通测试（`POST /api/credentials/{id}/test`）、**Podman CLI**（支持 `--cert-dir` / `--tls-verify=false`）以及 **Kaniko**（支持 `--registry-certificate` / `--skip-tls-verify`）可直接消费仓库凭证中的 `ca_cert` / `tls_verify`；**Docker CLI** 本身不支持通过命令行临时传 CA 或关闭 TLS 校验，因此 Docker 宿主遇到 x509 证书错误时直接走上述手工兜底命令包引导写入 `/etc/docker/certs.d/<host>/ca.crt`。
 - 同步 `/test` 接口只执行只读 `image inspect` 与轻量 manifest/auth 探测（受严格超时保护），不直接在同步 HTTP 请求内执行大镜像 `docker pull`；「缺失时自动预拉取」通过独立异步操作或受限并发队列执行。
 - 运维手工处理完成后，点击 **「重新确认」** 触发只读复检，命中本地缓存或仓库登录即转绿落库。
 - 对外部托管 Kubernetes 集群，因无法直接扫描工作节点 `containerd` 本地缓存，预检聚焦于 **Registry 连通性、TLS 信任与 `imagePullSecrets` 可创建/可用性**，不将 K8s 节点层缓存误判为 `READY`。
@@ -161,7 +168,7 @@ flowchart TD
 
 1. **零宿主污染与双侧凭据隔离**：
    - **控制面侧**（`local_docker`、`docker_socket`、`tls`、`none`）：所有 `login` / `pull` / `push` 必须通过 `DockerAuthContext` 注入每次探测/构建独立的临时 `DOCKER_CONFIG` 目录（权限 `0700`），结束由 RAII `Drop` 立即销毁，绝不改写服务端宿主 `~/.docker/config.json`。
-   - **远端 `ssh_cli_*` 目标机侧**：因本地 `DOCKER_CONFIG` 无法透传 SSH 会话（且 `sudo -n` 默认启用 `env_reset`），远端执行需在目标机通过 `mktemp -d`（权限 `0700`）创建隔离认证目录/文件，分别以 `DOCKER_CONFIG=<tmp>`（Docker）或 `--authfile <tmp>/auth.json`（Podman）执行，并在远端命令内挂载 `trap 'rm -rf ...' EXIT` 保障无论成功、失败或超时均即时销毁，绝不污染远端 `~/.docker/config.json` 或 `containers/auth.json`。
+   - **远端 `ssh_cli_*` 目标机侧**：因本地 `DOCKER_CONFIG` 无法透传 SSH 会话（且 `sudo -n` 默认启用 `env_reset`），远端执行需在目标机通过 `mktemp -d`（权限 `0700`）创建隔离认证目录/文件，Docker 统一使用 CLI 参数 **`docker --config <tmp>`**（彻底绕过 `sudo env_reset`），Podman 使用 **`--authfile <tmp>/auth.json`**，并在远端命令内挂载 `trap` 清理（`sudo` 通道使用 `trap 'sudo -n rm -rf <tmp> 2>/dev/null || rm -rf <tmp>' EXIT`），保障无论成功、失败、超时或 root 属主文件均即时销毁，绝不污染远端 `~/.docker/config.json` 或 `containers/auth.json`。
    - **日志脱敏**：所有命令行参数禁用明文密码（仅走 `--password-stdin`），日志与诊断输出均经 `SecretMasker` 与正则脱敏。
 2. **严格白名单校验防注入**：镜像名、Registry 域名、Mirror 前缀均经后端白名单校验，命令一律通过 `argv` 参数数组与 POSIX 单引号安全转义传递；正则需明确兼容端口（`:5000`）、多层仓库路径（`org/sub/app`）、`@sha256:[0-9a-f]{64}` 不可变摘要以及静态校验阶段合法的 `${VAR}` 占位符。
 3. **全链路可观测与审计**：构建日志首行打印完整镜像解析链（如 `[image] resolved alpine/git:latest -> harbor.corp/proxy/alpine/git:latest (cred=harbor-corp, policy=if_not_present)`），环境绑定、仓库测试与运行时自动匹配到的全局凭证均写入 `audit_logs`。
@@ -178,6 +185,6 @@ flowchart TD
 | 阶段 | Issue | 范围 | 自动化验证与回滚要点 | 状态 |
 | --- | --- | --- | --- | --- |
 | Epic | [`#65`](https://github.com/xielforever/SunMao/issues/65) | 全链路架构总控 | `cargo test --workspace -j 1` + `npm --prefix frontend run build` + 端到端回归脚本 | Open |
-| Phase 1 | [`#66`](https://github.com/xielforever/SunMao/issues/66) | 登记 Drawer 重构、原地 SSH 密钥生成与保存落库、`/registries` TLS/连通测试、环境-仓库关联表与外键保护、`registry_login` 预检、引擎与 K8s Secret 凭证继承、`DOCKER_CONFIG`/`authfile` 隔离 | 校验 SQL 0 CRLF；单测覆盖凭证删除/降级 `409` 拦截、跨项目作用域隔离、远端临时认证目录清理与 `KanikoBuild` 可选凭证解析；无配置环境默认行为不变可无缝回滚 | 待实施（分支 `feat/env-onboarding-phase1` 已创建） |
-| Phase 2 | [`#67`](https://github.com/xielforever/SunMao/issues/67) | 环境级 `image_profile`（含 `kaniko_image`/`helm_image`/`git_clone_image`）、Mirror 重写、4 种鉴权与拉取策略、目标架构识别与异步预拉取/离线兜底包 | 单测覆盖规范化（`library/`、`:port`、`@sha256`）、`local_only` 不被 Mirror 遮蔽、`image_auth_policy` 与 `(host, prefix)` 匹配矩阵；`image_profile` 变更自动失效旧预检状态 | 待实施 |
+| Phase 1 | [`#66`](https://github.com/xielforever/SunMao/issues/66) | 登记 Drawer 重构、原地 SSH 密钥生成与保存落库、`/registries` TLS/连通测试、环境-仓库关联表与外键保护、`registry_login` 预检、引擎与 K8s 多仓合并 Secret 凭证继承、`docker --config`/`--authfile` 隔离 | 校验 SQL 0 CRLF；单测覆盖凭证删除/降级 `409` 拦截、跨项目作用域隔离、远端临时认证目录清理与 `KanikoBuild` 可选凭证解析；无配置环境默认行为不变可无缝回滚 | 待实施（分支 `feat/env-onboarding-phase1` 已创建） |
+| Phase 2 | [`#67`](https://github.com/xielforever/SunMao/issues/67) | 环境级 `image_profile`（含 `kaniko_image`/`helm_image`/`git_clone_image`）、Mirror 重写（含显式凭证冲突保护）、4 种鉴权与拉取策略、目标架构识别与异步预拉取/离线兜底包 | 单测覆盖规范化（`library/`、`:port`、`@sha256`）、`local_only` 不被 Mirror 遮蔽、显式凭证免重写、`image_auth_policy` 与 `(host, prefix)` 匹配矩阵；`image_profile` 变更自动失效旧预检状态 | 待实施 |
 | Phase 3 | [`#68`](https://github.com/xielforever/SunMao/issues/68) | `sunmao-shared` 镜像提取 + `sunmao-plan` 动静分离分析、`/pipelines/validate` 扩展、`PipelineEditor` 预检视图与触发告警、批量离线迁移脚本导出 | 单测覆盖控制流（`for_each`/`if`/`while`/`post`）递归提取、静态变量展开与动态产物免误报；前后端构建零错误并补齐脚本化验收阶段 | 待实施 |

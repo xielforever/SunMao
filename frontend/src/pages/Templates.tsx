@@ -34,11 +34,11 @@ appVersion: "1.0.0"
 `,
   'values.yaml': `replicaCount: 1
 image:
-  repository: swr.cn-east-2.myhuaweicloud.com/dx_x2era/sunmao-test-go
+  repository: ghcr.io/example/demo-service
   tag: latest
   pullPolicy: IfNotPresent
 imagePullSecrets:
-  - name: swr-pull-secret
+  - name: registry-pull-secret
 service:
   port: 8080
 `,
@@ -251,28 +251,50 @@ const Templates: React.FC = () => {
   const previewTemplate = templates?.find((t) => t.id === previewId);
 
   const columns = [
-    { title: '名称', dataIndex: 'name', key: 'name', width: 160 },
+    {
+      title: '名称',
+      dataIndex: 'name',
+      key: 'name',
+      width: 170,
+      render: (v: string) => (
+        <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
     {
       title: '分类',
       dataIndex: 'category',
       key: 'category',
-      width: 100,
+      width: 105,
       render: (v: string) => <Tag bordered={false} style={tintStyle(categoryTones[v] || 'gray')}>{v}</Tag>,
     },
-    { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true },
+    {
+      title: '描述',
+      dataIndex: 'description',
+      key: 'description',
+      render: (v: string) =>
+        v ? (
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
+    },
     {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 160,
-      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
+      width: 155,
+      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
     {
       title: '操作',
       key: 'actions',
       width: 120,
       render: (_: unknown, record: Template) => (
-        <Space>
+        <Space size={4}>
           <Button size="small" icon={<EyeOutlined />} onClick={() => setPreviewId(record.id)}>
             预览
           </Button>
@@ -289,36 +311,52 @@ const Templates: React.FC = () => {
       title: '模板名称',
       dataIndex: 'name',
       key: 'name',
-      width: 180,
-      render: (v: string) => <Typography.Text code>{v}</Typography.Text>,
+      width: 185,
+      render: (v: string) => (
+        <Typography.Text code ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
     },
     {
       title: '版本',
       dataIndex: 'version',
       key: 'version',
-      width: 100,
+      width: 96,
       render: (v: string) => <Tag bordered={false} style={tintStyle('teal')}>{v}</Tag>,
     },
     {
       title: '文件数',
       key: 'fileCount',
-      width: 90,
+      width: 82,
       render: (_: unknown, record: HelmChartTemplate) => `${Object.keys(record.files || {}).length} 个`,
     },
-    { title: '描述', dataIndex: 'description', key: 'description', ellipsis: true },
+    {
+      title: '描述',
+      dataIndex: 'description',
+      key: 'description',
+      render: (v: string) =>
+        v ? (
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
+    },
     {
       title: '更新时间',
       dataIndex: 'updated_at',
       key: 'updated_at',
-      width: 160,
-      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
+      width: 155,
+      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 200,
+      width: 190,
       render: (_: unknown, record: HelmChartTemplate) => (
-        <Space>
+        <Space size={4}>
           <Button size="small" icon={<EyeOutlined />} onClick={() => setPreviewChart(record)}>
             预览
           </Button>
@@ -343,7 +381,7 @@ const Templates: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: tokens.space.md }}>
         <h2 className="sm-page-title" style={{ margin: 0 }}>模板管理</h2>
         {activeTab === 'pipeline' ? (
           <Button type="primary" icon={<PlusOutlined />} onClick={() => { form.resetFields(); setYamlText(''); setModalOpen(true); }}>
@@ -367,11 +405,17 @@ const Templates: React.FC = () => {
               children: (
                 <Table
                   rowKey="id"
-                  scroll={{ x: 'max-content' }}
+                  tableLayout="fixed"
+                  scroll={{ x: 760 }}
                   columns={columns}
                   dataSource={templates}
                   loading={isLoading}
-                  pagination={false}
+                  pagination={{
+                    pageSize: 15,
+                    showSizeChanger: true,
+                    hideOnSinglePage: true,
+                    showTotal: (t) => `共 ${t} 个模板`,
+                  }}
                 />
               ),
             },
@@ -386,11 +430,17 @@ const Templates: React.FC = () => {
                   </Typography.Paragraph>
                   <Table
                     rowKey="id"
-                    scroll={{ x: 'max-content' }}
+                    tableLayout="fixed"
+                    scroll={{ x: 860 }}
                     columns={chartColumns}
                     dataSource={helmCharts}
                     loading={chartsLoading}
-                    pagination={false}
+                    pagination={{
+                      pageSize: 15,
+                      showSizeChanger: true,
+                      hideOnSinglePage: true,
+                      showTotal: (t) => `共 ${t} 个 Chart 模板`,
+                    }}
                   />
                 </div>
               ),

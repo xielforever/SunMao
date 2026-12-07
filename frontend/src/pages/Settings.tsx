@@ -69,6 +69,7 @@ const Settings: React.FC = () => {
   const [scopeFilter, setScopeFilter] = useState<'global' | 'project' | undefined>();
   const [projectFilter, setProjectFilter] = useState<string | undefined>();
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [form] = Form.useForm();
   const [scopeForm] = Form.useForm();
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
@@ -82,8 +83,8 @@ const Settings: React.FC = () => {
   const canCreateAny = canManageGlobal || projectOptions.length > 0;
 
   const { data, isLoading } = useQuery({
-    queryKey: ['credentials', page, scopeFilter, projectFilter],
-    queryFn: () => getCredentials(page, 20, { scope: scopeFilter, project_id: projectFilter }),
+    queryKey: ['credentials', page, pageSize, scopeFilter, projectFilter],
+    queryFn: () => getCredentials(page, pageSize, { scope: scopeFilter, project_id: projectFilter }),
   });
 
   const createMut = useMutation({
@@ -150,7 +151,17 @@ const Settings: React.FC = () => {
   }
 
   const columns = [
-    { title: '名称', dataIndex: 'name', key: 'name', width: 170, ellipsis: true },
+    {
+      title: '名称',
+      dataIndex: 'name',
+      key: 'name',
+      width: 170,
+      render: (v: string) => (
+        <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
+    },
     {
       title: '作用域',
       dataIndex: 'scope',
@@ -171,19 +182,28 @@ const Settings: React.FC = () => {
       title: '仓库 / 端点地址',
       dataIndex: 'account_url',
       key: 'account_url',
-      ellipsis: true,
       render: (url: string | null) => {
         if (!url) {
           return <span style={{ color: palette.textTertiary }}>-</span>;
         }
         if (/^https?:\/\//i.test(url)) {
           return (
-            <Typography.Link href={url} target="_blank" rel="noopener noreferrer" title={url}>
+            <Typography.Link
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              ellipsis={{ tooltip: true }}
+              style={{ maxWidth: '100%' }}
+            >
               {url}
             </Typography.Link>
           );
         }
-        return <span title={url}>{url}</span>;
+        return (
+          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {url}
+          </Typography.Text>
+        );
       },
     },
     {
@@ -201,17 +221,17 @@ const Settings: React.FC = () => {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 165,
+      width: 155,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
     },
     {
       title: '操作',
       key: 'actions',
-      width: 260,
+      width: 245,
       render: (_: unknown, record: Credential) => {
         const canModifyThis = canManageGlobal || record.scope === 'project';
         return (
-          <Space>
+          <Space size={4}>
             {(record.cred_type === 'gitee_token' || record.cred_type === 'github_token') && (
               <Button
                 size="small"
@@ -400,15 +420,20 @@ const Settings: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 1080 }}
+          scroll={{ x: 1020 }}
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}
           pagination={{
             current: page,
-            pageSize: 20,
+            pageSize,
             total: data?.total ?? 0,
-            onChange: (p) => setPage(p),
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            onChange: (p, ps) => {
+              setPage(ps !== pageSize ? 1 : p);
+              setPageSize(ps);
+            },
             showTotal: (t) => `共 ${t} 条`,
           }}
         />

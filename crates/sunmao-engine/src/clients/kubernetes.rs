@@ -237,15 +237,36 @@ impl KubeClient {
         name: &str,
         docker_config_json: &str,
     ) -> anyhow::Result<()> {
+        self.create_docker_registry_secret_for_build(namespace, name, None, docker_config_json)
+            .await
+    }
+
+    /// 创建关联指定 `build_id` 的 Docker 镜像仓库拉取 Secret（便于服务重启或孤儿 GC 时按标签清理）
+    pub async fn create_docker_registry_secret_for_build(
+        &self,
+        namespace: &str,
+        name: &str,
+        build_id: Option<uuid::Uuid>,
+        docker_config_json: &str,
+    ) -> anyhow::Result<()> {
         use k8s_openapi::api::core::v1::Secret;
         use k8s_openapi::ByteString;
 
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), namespace);
 
+        let mut labels = BTreeMap::from([
+            ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+            ("sunmao.dev/component".to_string(), "registry-auth".to_string()),
+        ]);
+        if let Some(bid) = build_id {
+            labels.insert("sunmao.dev/build-id".to_string(), bid.to_string());
+        }
+
         let secret = Secret {
             metadata: ObjectMeta {
                 name: Some(name.to_string()),
                 namespace: Some(namespace.to_string()),
+                labels: Some(labels),
                 ..Default::default()
             },
             type_: Some("kubernetes.io/dockerconfigjson".to_string()),

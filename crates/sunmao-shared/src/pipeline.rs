@@ -72,6 +72,10 @@ pub struct PostHooksDef {
     pub on_failure: Vec<StepDef>,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Pipeline 定义（YAML 顶层结构）
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PipelineDef {
@@ -92,6 +96,9 @@ pub struct PipelineDef {
     /// 执行环境名称。为空时使用已登记的默认环境。
     #[serde(default)]
     pub environment: Option<String>,
+    /// Host 档遇到显式 shell.image 时是否严格拦截（默认 false：打印告警并继续）
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub strict_image_runtime: bool,
     /// 流水线主流程总超时秒数（可选，至少 1 秒）
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -164,7 +171,8 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// Kaniko 镜像构建
+    /// 镜像构建（支持 `image_build` 语义别名与向后兼容的 `kaniko_build`）
+    #[serde(alias = "image_build")]
     KanikoBuild {
         name: String,
         dockerfile: String,
@@ -305,7 +313,7 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// Shell 脚本（在 K8s Pod 内执行，可选挂载 kubeconfig 凭证）
+    /// Shell 脚本（在容器或宿主内执行，可选挂载 kubeconfig 与镜像仓库凭证）
     Shell {
         name: String,
         script: String,
@@ -313,6 +321,8 @@ pub enum StepDef {
         image: Option<String>,
         #[serde(default)]
         kubeconfig_credential: Option<String>,
+        #[serde(default)]
+        registry_credential: Option<String>,
         #[serde(default)]
         resources: Option<ResourceDef>,
         #[serde(default)]
@@ -1357,7 +1367,18 @@ impl PipelineDef {
                 StepDef::GitClone { credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::KanikoBuild { credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::SshDeploy { credential, .. } => Self::push_cred_name(out, credential),
-                StepDef::Shell { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::Shell {
+                    kubeconfig_credential,
+                    registry_credential,
+                    ..
+                } => {
+                    if let Some(c) = kubeconfig_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                    if let Some(c) = registry_credential {
+                        Self::push_cred_name(out, c);
+                    }
+                }
                 StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::ContainerDeploy { registry_credential: Some(c), .. } => Self::push_cred_name(out, c),
                 StepDef::HelmDeploy {
@@ -1551,7 +1572,12 @@ impl PipelineDef {
                         });
                     }
                 }
-                StepDef::Shell { name, image, .. } => {
+                StepDef::Shell {
+                    name,
+                    image,
+                    registry_credential,
+                    ..
+                } => {
                     let exp_img = Self::expand_opt_trimmed(image.as_deref(), vars);
                     let (raw_image, is_default_slot) = match exp_img {
                         Some(img) => (img, false),
@@ -1563,7 +1589,7 @@ impl PipelineDef {
                         role: "runtime".to_string(),
                         raw_image,
                         is_default_slot,
-                        explicit_credential: None,
+                        explicit_credential: Self::expand_opt_trimmed(registry_credential.as_deref(), vars),
                         pull_policy: None,
                         is_build_artifact: false,
                     });
@@ -2395,5 +2421,60 @@ post:
                 && s.raw_image == "busybox:${DYNAMIC_TAG}"
                 && !s.is_build_artifact
         }));
+    }
+
+    #[test]
+    fn test_image_build_alias_and_shell_registry_credential_and_strict_flag() {
+        let yaml_alias = r#"
+name: alias-test
+steps:
+  - type: image_build
+    name: build-img
+    dockerfile: Dockerfile
+    context: .
+    destination: harbor.corp/team/app:v1
+  - type: shell
+    name: custom-shell
+    image: ${BUILD_IMG}
+    registry_credential: private-reg
+    script: echo ok
+env:
+  BUILD_IMG: harbor.corp/base/golang:1.22
+"#;
+        let yaml_legacy = yaml_alias.replace("type: image_build", "type: kaniko_build");
+        let p_alias = PipelineDef::from_yaml(yaml_alias).unwrap();
+        let p_legacy = PipelineDef::from_yaml(&yaml_legacy).unwrap();
+        p_alias.validate().unwrap();
+        assert!(!p_alias.strict_image_runtime);
+        assert_eq!(p_alias.steps[0].step_type(), "kaniko_build");
+
+        let defaults = PipelineImageDefaults::default();
+        assert_eq!(
+            p_alias.referenced_image_specs(&defaults),
+            p_legacy.referenced_image_specs(&defaults)
+        );
+        assert_eq!(
+            p_alias.referenced_credential_names(),
+            vec!["private-reg".to_string()]
+        );
+
+        let shell_spec = p_alias
+            .referenced_image_specs(&defaults)
+            .into_iter()
+            .find(|s| s.step_name == "custom-shell")
+            .expect("custom-shell spec");
+        assert_eq!(shell_spec.raw_image, "harbor.corp/base/golang:1.22");
+        assert!(!shell_spec.is_default_slot);
+        assert_eq!(
+            shell_spec.explicit_credential.as_deref(),
+            Some("private-reg")
+        );
+
+        let dumped = p_alias.to_yaml().unwrap();
+        assert!(!dumped.contains("strict_image_runtime"));
+
+        let yaml_strict = format!("strict_image_runtime: true\n{}", yaml_alias);
+        let p_strict = PipelineDef::from_yaml(&yaml_strict).unwrap();
+        assert!(p_strict.strict_image_runtime);
     }
 }

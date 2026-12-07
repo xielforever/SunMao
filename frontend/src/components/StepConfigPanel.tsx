@@ -3,7 +3,7 @@ import { useQuery } from '@tanstack/react-query';
 import { Drawer, Form, Input, InputNumber, Switch, Select, Button, Space, message, Typography, Collapse } from 'antd';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
 import { getUserOptions } from '../api/users';
-import { STEP_TYPE_CONFIG, type FormFieldDef } from '../utils/stepConfig';
+import { getStepTypeMeta, type FormFieldDef } from '../utils/stepConfig';
 import { palette } from '../theme';
 import type { StepDef, UserOption } from '../types';
 
@@ -225,7 +225,7 @@ const FieldControl: React.FC<{
 
 /** Step 配置 Drawer */
 const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, onSave, onClose }) => {
-  const config = step ? STEP_TYPE_CONFIG[step.type] : null;
+  const config = step ? getStepTypeMeta(step.type) : null;
   const substructs = config?.substructs || [];
   const [form] = Form.useForm();
   const { data: userOptions } = useQuery({

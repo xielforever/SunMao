@@ -477,6 +477,8 @@ async fn analyze_pipeline_for_validate(
     }
 
     let defaults = PipelineImageDefaults::from(&state.config_manager.current().executor);
+    let effective_strict_image_runtime = parsed.strict_image_runtime
+        || state.config_manager.current().executor.strict_image_runtime;
     let specs = parsed.referenced_image_specs(&defaults);
     let (explicit_hosts, missing_creds) =
         load_explicit_cred_hosts(&state.db, project_id_opt, &specs).await?;
@@ -491,6 +493,17 @@ async fn analyze_pipeline_for_validate(
 
     let mut response_items = Vec::with_capacity(analyzed.len());
     for mut item in analyzed {
+        if is_host_env
+            && effective_strict_image_runtime
+            && item.step_type == "shell"
+            && item.status == "WARN"
+        {
+            item.status = "BLOCKED".to_string();
+            item.detail = format!(
+                "Host 直接执行环境已开启 strict_image_runtime，已拦截显式镜像 '{}'",
+                item.original_image
+            );
+        }
         if let Some(ref exp_cred) = item.credential_name {
             if item.auth_source.as_deref() == Some("step_explicit")
                 && missing_creds.contains(exp_cred)
@@ -593,5 +606,46 @@ mod tests {
             json_val["image_analysis"][0]["dependency_kind"],
             serde_json::json!("dynamic_artifact")
         );
+    }
+
+    #[test]
+    fn test_image_build_alias_and_shell_registry_cred_host_strict_analysis() {
+        let yaml = r#"
+name: stage1-validate-test
+strict_image_runtime: true
+env:
+  BUILD_IMG: harbor.corp/base/golang:1.22
+steps:
+  - type: image_build
+    name: build-api
+    dockerfile: Dockerfile
+    context: .
+    destination: harbor.corp/team/api:v1
+  - type: shell
+    name: test-api
+    image: ${BUILD_IMG}
+    registry_credential: harbor-cred
+    script: go test ./...
+"#;
+        let parsed = PipelineDef::from_yaml(yaml).unwrap();
+        parsed.validate().unwrap();
+        assert!(parsed.strict_image_runtime);
+
+        let specs = parsed.referenced_image_specs(&PipelineImageDefaults::default());
+        let mut hosts = std::collections::HashMap::new();
+        hosts.insert("harbor-cred".to_string(), Some("harbor.corp".to_string()));
+        let inputs = specs_to_pipeline_inputs(specs, &hosts);
+
+        // Non-host checks pass with step_explicit credential on shell
+        let non_host = analyze_pipeline_images(&inputs, &ImageProfilePlan::default(), &[], false);
+        let shell_non_host = non_host.iter().find(|i| i.step_name == "test-api").unwrap();
+        assert_eq!(shell_non_host.credential_name.as_deref(), Some("harbor-cred"));
+        assert_eq!(shell_non_host.auth_source.as_deref(), Some("step_explicit"));
+        assert_eq!(shell_non_host.status, "OK");
+
+        // Host mode warns by default and upgrades to BLOCKED under strict_image_runtime
+        let host_items = analyze_pipeline_images(&inputs, &ImageProfilePlan::default(), &[], true);
+        let shell_host = host_items.iter().find(|i| i.step_name == "test-api").unwrap();
+        assert_eq!(shell_host.status, "WARN");
     }
 }

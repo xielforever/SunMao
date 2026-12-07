@@ -170,6 +170,10 @@ pub struct ExecutorConfig {
     /// 多版本 Helm 镜像映射表（如 "3.14" -> ".../alpine-helm:3.14.4"，支持 Nacos 热更新）
     #[serde(default)]
     pub helm_images: HashMap<String, String>,
+
+    /// Host 档遇到显式 shell.image 时是否严格拦截（默认 false：仅打印告警并继续）
+    #[serde(default)]
+    pub strict_image_runtime: bool,
 }
 
 impl ExecutorConfig {
@@ -205,6 +209,7 @@ impl Default for ExecutorConfig {
             image_pull_secret: String::new(),
             helm_image: default_helm_image(),
             helm_images: HashMap::new(),
+            strict_image_runtime: false,
         }
     }
 }

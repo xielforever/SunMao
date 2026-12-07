@@ -115,19 +115,19 @@ export const STEP_DOCS: StepDoc[] = [
   },
   {
     type: 'kaniko_build',
-    title: 'Kaniko 镜像构建',
+    title: '镜像构建 (image_build / kaniko_build)',
     stage: '基础',
-    summary: '在隔离 Pod 内用 Kaniko 构建并推送镜像，与语言无关。',
+    summary: '在 K8s (Kaniko) 或 Docker/Podman 环境构建并推送镜像，YAML 支持 image_build（推荐语义名）与 kaniko_build（向后兼容）。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'dockerfile', type: 'string', required: true, desc: 'Dockerfile 路径' },
       { name: 'context', type: 'string', required: true, desc: '构建上下文' },
       { name: 'destination', type: 'string', required: true, desc: '镜像目标地址' },
-      { name: 'credential', type: 'string', required: true, desc: '镜像仓库凭证名' },
+      { name: 'credential', type: 'string', required: false, desc: '镜像仓库凭证名（留空自动继承执行环境关联镜像仓）' },
       { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
       { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
     ],
-    example: `- type: kaniko_build
+    example: `- type: image_build
   name: build
   dockerfile: docker/Dockerfile.server
   context: .
@@ -232,17 +232,20 @@ export const STEP_DOCS: StepDoc[] = [
     type: 'shell',
     title: 'Shell 脚本',
     stage: '阶段二',
-    summary: '在隔离的 K8s Pod 内执行 shell 脚本（不在宿主执行）。配合 workspace 可产出产物。',
+    summary: '在容器（K8s/Docker）或 Host 内执行 shell 脚本。Host 档遇到显式 image 时默认告警，设 strict_image_runtime: true 可严格拦截。',
     fields: [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'script', type: 'string', required: true, desc: 'shell 脚本内容' },
-      { name: 'image', type: 'string', required: false, desc: '执行镜像', default: 'alpine:3.19' },
+      { name: 'image', type: 'string', required: false, desc: '执行镜像（支持 ${VAR} 变量替换）', default: 'alpine:3.19' },
+      { name: 'registry_credential', type: 'string', required: false, desc: '镜像仓库凭证名（支持 ${VAR}，留空按环境关联仓库自动匹配）' },
+      { name: 'kubeconfig_credential', type: 'string', required: false, desc: 'Kubeconfig 凭证名（只读挂载到 /var/run/sunmao-shell/kubeconfig）' },
       { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
       { name: 'timeout_secs', type: 'number', required: false, desc: '超时秒数' },
     ],
     example: `- type: shell
   name: build
-  image: golang:1.22
+  image: \${BUILD_REGISTRY}/golang:1.22
+  registry_credential: harbor-cred
   workspace: true
   script: |
     CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -o app ./cmd/server

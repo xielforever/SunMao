@@ -11,15 +11,22 @@ use sunmao_shared::dto::{EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand};
 use tokio::process::Command;
 
 pub use sunmao_plan::{
-    parse_auth_mode, parse_kind, parse_runtime_adapter, plan_container_deploy, plan_container_run,
-    plan_docker_login, plan_image_build, plan_shell_run, redact_docker_host, registry_of_image,
-    select_runtime, ContainerDeployPlans, ContainerDeploySpec, DeploymentCapabilities,
-    DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment, RuntimeAdapter, RuntimeChoice,
+    hosts_match, normalize_image_ref, normalize_registry_host_token, normalize_target_platform,
+    parse_auth_mode, parse_image_auth_policy, parse_image_pull_policy, parse_kind,
+    parse_runtime_adapter, plan_container_deploy, plan_container_run, plan_docker_login,
+    plan_image_build, plan_shell_run, redact_docker_host, registry_of_image, resolve_image,
+    select_runtime, validate_image_profile_plan, validate_image_ref, validate_mirror_prefix,
+    validate_registry_host, ContainerDeployPlans, ContainerDeploySpec, DeploymentCapabilities,
+    DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment, ImageAuthPolicy,
+    ImageProfilePlan, ImagePullPolicy, NormalizedImageRef, RegistryBindingPlan, ResolvedAuth,
+    ResolvedImage, RuntimeAdapter, RuntimeChoice,
 };
 
-/// 远程 Docker 认证材料
+/// 远程 Docker / 本地隔离认证材料
 #[derive(Debug, Clone)]
 pub enum DockerAuthMaterial {
+    /// 仅隔离控制面 DOCKER_CONFIG（用于 local_docker 或无 mTLS/SSH 的远程 docker_socket）
+    LocalConfig,
     Tls {
         ca_cert: String,
         client_cert: String,
@@ -61,7 +68,16 @@ impl DockerAuthContext {
 
         let mut env_vars = Vec::new();
         let mut ssh_config_path = None;
+        let docker_cfg_dir = temp_dir.join("docker-config");
+        std::fs::create_dir_all(&docker_cfg_dir)?;
+        set_private_dir_mode(&docker_cfg_dir);
+        env_vars.push((
+            "DOCKER_CONFIG".to_string(),
+            docker_cfg_dir.to_string_lossy().to_string(),
+        ));
+
         match material {
+            DockerAuthMaterial::LocalConfig => {}
             DockerAuthMaterial::Tls {
                 ca_cert,
                 client_cert,
@@ -667,6 +683,7 @@ pub async fn probe_docker_version(
 pub struct SshProbeSnapshot {
     pub remote_user: String,
     pub remote_groups: Vec<String>,
+    pub remote_arch: String,
     pub docker_bin: String,
     pub docker_cli_ver: String,
     pub docker_dial_stdio: bool,
@@ -700,6 +717,7 @@ pub struct SshProbeOutcome {
 const SSH_PREFLIGHT_SCRIPT: &str = r#"
 printf 'REMOTE_USER=%s\n' "$(whoami 2>/dev/null || id -un 2>/dev/null || true)"
 printf 'REMOTE_GROUPS=%s\n' "$(id -Gn 2>/dev/null || true)"
+printf 'REMOTE_ARCH=%s\n' "$(uname -m 2>/dev/null || true)"
 DOCKER_BIN=$(command -v docker 2>/dev/null || true)
 printf 'DOCKER_BIN=%s\n' "$DOCKER_BIN"
 if [ -S /var/run/docker.sock ]; then
@@ -779,6 +797,7 @@ pub fn parse_ssh_probe_output(stdout: &str) -> SshProbeSnapshot {
             "REMOTE_GROUPS" => {
                 snap.remote_groups = v.split_whitespace().map(str::to_string).collect();
             }
+            "REMOTE_ARCH" => snap.remote_arch = v.to_string(),
             "DOCKER_BIN" => snap.docker_bin = v.to_string(),
             "DOCKER_CLI_VER" => snap.docker_cli_ver = v.to_string(),
             "DOCKER_DIAL_STDIO" => snap.docker_dial_stdio = parse_bool_flag(v),
@@ -880,10 +899,12 @@ pub fn diagnose_ssh_probe(
                 diagnostics: EnvDiagnostics {
                     remote_user: user_specified.map(str::to_string),
                     remote_groups: vec![],
+                    target_platform: None,
                     detected_runtime: None,
                     recommended_adapter: None,
                     effective_adapter: None,
                     checks,
+                    image_checks: vec![],
                     fix_commands: fixes,
                 },
             };
@@ -1208,6 +1229,12 @@ pub fn diagnose_ssh_probe(
         }
     }
 
+    let target_platform = if snap.remote_arch.trim().is_empty() {
+        None
+    } else {
+        Some(normalize_target_platform(&snap.remote_arch))
+    };
+
     // Adapter match / outcome summary
     if let Some(eff) = effective {
         let ver_display = server_version
@@ -1232,10 +1259,12 @@ pub fn diagnose_ssh_probe(
             diagnostics: EnvDiagnostics {
                 remote_user,
                 remote_groups: snap.remote_groups,
+                target_platform,
                 detected_runtime,
                 recommended_adapter: recommended.map(|a| a.as_str().to_string()),
                 effective_adapter: Some(eff.as_str().to_string()),
                 checks,
+                image_checks: vec![],
                 fix_commands: fixes,
             },
         }
@@ -1268,10 +1297,12 @@ pub fn diagnose_ssh_probe(
             diagnostics: EnvDiagnostics {
                 remote_user,
                 remote_groups: snap.remote_groups,
+                target_platform,
                 detected_runtime,
                 recommended_adapter: recommended.map(|a| a.as_str().to_string()),
                 effective_adapter: None,
                 checks,
+                image_checks: vec![],
                 fix_commands: fixes,
             },
         }
@@ -1323,6 +1354,239 @@ pub async fn local_docker_available() -> bool {
         .await
         .map(|output| output.status.success())
         .unwrap_or(false)
+}
+
+/// 批量只读检测目标容器主机本地是否已存在给定候选镜像（支持 `docker_socket` / `local_docker` / `ssh_cli_*`）。
+/// 返回与 `candidate_groups` 等长的 `Option<String>`，命中时返回匹配到的本地镜像引用。
+pub async fn inspect_local_images(
+    docker_host: Option<&str>,
+    auth: Option<&DockerAuthContext>,
+    adapter: RuntimeAdapter,
+    candidate_groups: &[Vec<String>],
+) -> Result<Vec<Option<String>>, String> {
+    if candidate_groups.is_empty() {
+        return Ok(vec![]);
+    }
+
+    if adapter.is_ssh_cli() {
+        let host = docker_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "ssh_cli 模式缺少 docker_host".to_string())?;
+        let prefix = adapter
+            .ssh_cli_prefix()
+            .ok_or_else(|| format!("非法 ssh_cli 适配器: {}", adapter.as_str()))?
+            .join(" ");
+
+        let mut lines = Vec::new();
+        for (idx, group) in candidate_groups.iter().enumerate() {
+            let mut checks = Vec::new();
+            for cand in group {
+                let q = shell_single_quote(cand);
+                checks.push(format!(
+                    "if {prefix} image inspect {q} >/dev/null 2>&1; then printf 'HIT:{idx}=%s\\n' {q}; continue; fi"
+                ));
+            }
+            if !checks.is_empty() {
+                // Use a tiny shell loop with break on first hit for this group
+                let mut per_group = format!("for _c in");
+                for cand in group {
+                    per_group.push(' ');
+                    per_group.push_str(&shell_single_quote(cand));
+                }
+                per_group.push_str(&format!(
+                    "; do if {prefix} image inspect \"$_c\" >/dev/null 2>&1; then printf 'HIT:{idx}=%s\\n' \"$_c\"; break; fi; done"
+                ));
+                lines.push(per_group);
+            }
+        }
+        let script = lines.join("\n");
+        let mut cmd = build_ssh_base_command(host, auth, &script).map_err(|e| e.to_string())?;
+        cmd.stdin(std::process::Stdio::null());
+        let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+            .await
+            .map_err(|_| "远端镜像缓存探测超时（10s）".to_string())?
+            .map_err(|e| format!("执行 ssh 探测本地镜像失败: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(format!("远端镜像缓存探测失败: {stderr}"));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut results = vec![None; candidate_groups.len()];
+        for line in stdout.lines() {
+            if let Some(rest) = line.trim().strip_prefix("HIT:") {
+                if let Some((idx_str, matched)) = rest.split_once('=') {
+                    if let Ok(idx) = idx_str.parse::<usize>() {
+                        if idx < results.len() {
+                            results[idx] = Some(matched.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(results);
+    }
+
+    let mut results = vec![None; candidate_groups.len()];
+    for (idx, group) in candidate_groups.iter().enumerate() {
+        for cand in group {
+            let mut cmd = Command::new("docker");
+            if let Some(host) = docker_host {
+                cmd.env("DOCKER_HOST", host);
+            } else {
+                cmd.env_remove("DOCKER_HOST");
+            }
+            if let Some(ctx) = auth {
+                ctx.apply_to_command(&mut cmd);
+            }
+            cmd.args(["image", "inspect", cand]);
+            let ok = tokio::time::timeout(Duration::from_secs(8), cmd.output())
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .is_some_and(|o| o.status.success());
+            if ok {
+                results[idx] = Some(cand.clone());
+                break;
+            }
+        }
+    }
+    Ok(results)
+}
+
+/// 在目标执行环境上安全拉取单个镜像（使用隔离临时认证目录，绝不污染宿主机全局配置；180 秒超时）。
+pub async fn pull_image_on_target(
+    docker_host: Option<&str>,
+    auth: Option<&DockerAuthContext>,
+    adapter: RuntimeAdapter,
+    image: &str,
+    registry_auth: Option<(&str, &str, &str)>,
+) -> Result<String, String> {
+    let _local_guard: Option<DockerAuthContext>;
+    let effective_auth = match auth {
+        Some(ctx) => Some(ctx),
+        None => {
+            let ctx = DockerAuthContext::from_material(DockerAuthMaterial::LocalConfig)
+                .map_err(|e| format!("创建临时 DOCKER_CONFIG 失败: {e}"))?;
+            _local_guard = Some(ctx);
+            _local_guard.as_ref()
+        }
+    };
+
+    if adapter.is_ssh_cli() {
+        let host = docker_host
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "ssh_cli 模式缺少 docker_host".to_string())?;
+        let action_args = vec!["pull".to_string(), image.to_string()];
+        if let Some((reg, user, pass)) = registry_auth {
+            let remote_script =
+                build_ssh_cli_ephemeral_auth_script(adapter, reg, user, &action_args)?;
+            let mut cmd =
+                build_ssh_base_command(host, effective_auth, &remote_script).map_err(|e| e.to_string())?;
+            cmd.stdin(std::process::Stdio::piped());
+            let mut child = cmd
+                .spawn()
+                .map_err(|e| format!("启动远端镜像拉取失败: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                use tokio::io::AsyncWriteExt;
+                let _ = stdin.write_all(pass.as_bytes()).await;
+                let _ = stdin.write_all(b"\n").await;
+            }
+            let output = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+                .await
+                .map_err(|_| format!("拉取镜像 '{image}' 超时（180s）"))?
+                .map_err(|e| format!("等待远端拉取失败: {e}"))?;
+            if output.status.success() {
+                return Ok(format!("已拉取镜像 {image}"));
+            }
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("拉取失败 exit {}", output.status)
+            } else {
+                err
+            });
+        } else {
+            let (ssh_args, _) = build_ssh_cli_argv(host, adapter, &action_args)?;
+            let mut cmd = Command::new("ssh");
+            if let Some(cfg) = effective_auth.and_then(|a| a.ssh_config_path()) {
+                cmd.arg("-F").arg(cfg);
+            }
+            cmd.args(&ssh_args);
+            if let Some(ctx) = effective_auth {
+                ctx.apply_to_command(&mut cmd);
+            }
+            cmd.stdin(std::process::Stdio::null());
+            let output = tokio::time::timeout(Duration::from_secs(180), cmd.output())
+                .await
+                .map_err(|_| format!("拉取镜像 '{image}' 超时（180s）"))?
+                .map_err(|e| format!("执行 ssh 拉取失败: {e}"))?;
+            if output.status.success() {
+                return Ok(format!("已拉取镜像 {image}"));
+            }
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(if err.is_empty() {
+                format!("拉取失败 exit {}", output.status)
+            } else {
+                err
+            });
+        }
+    }
+
+    if let Some((reg, user, pass)) = registry_auth {
+        let mut login_cmd = Command::new("docker");
+        if let Some(host) = docker_host {
+            login_cmd.env("DOCKER_HOST", host);
+        } else {
+            login_cmd.env_remove("DOCKER_HOST");
+        }
+        if let Some(ctx) = effective_auth {
+            ctx.apply_to_command(&mut login_cmd);
+        }
+        login_cmd.args(["login", reg, "-u", user, "--password-stdin"]);
+        login_cmd.stdin(std::process::Stdio::piped());
+        let mut child = login_cmd
+            .spawn()
+            .map_err(|e| format!("启动 docker login 失败: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(pass.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+        }
+        let login_out = tokio::time::timeout(Duration::from_secs(20), child.wait_with_output())
+            .await
+            .map_err(|_| "docker login 超时（20s）".to_string())?
+            .map_err(|e| format!("docker login 失败: {e}"))?;
+        if !login_out.status.success() {
+            let err = String::from_utf8_lossy(&login_out.stderr).trim().to_string();
+            return Err(format!("仓库登录失败: {err}"));
+        }
+    }
+
+    let mut pull_cmd = Command::new("docker");
+    if let Some(host) = docker_host {
+        pull_cmd.env("DOCKER_HOST", host);
+    } else {
+        pull_cmd.env_remove("DOCKER_HOST");
+    }
+    if let Some(ctx) = effective_auth {
+        ctx.apply_to_command(&mut pull_cmd);
+    }
+    pull_cmd.args(["pull", image]);
+    let pull_out = tokio::time::timeout(Duration::from_secs(180), pull_cmd.output())
+        .await
+        .map_err(|_| format!("拉取镜像 '{image}' 超时（180s）"))?
+        .map_err(|e| format!("执行 docker pull 失败: {e}"))?;
+    if pull_out.status.success() {
+        Ok(format!("已拉取镜像 {image}"))
+    } else {
+        let err = String::from_utf8_lossy(&pull_out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("拉取失败 exit {}", pull_out.status)
+        } else {
+            friendly_docker_error(&err, docker_host.is_some())
+        })
+    }
 }
 
 #[cfg(test)]

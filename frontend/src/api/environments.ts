@@ -5,6 +5,8 @@ import type {
   ExecutionEnvAuthMode,
   ExecutionEnvKind,
   ExecutionEnvironment,
+  ImageProfile,
+  PrepullImagesResult,
   RuntimeAdapter,
   TestExecutionEnvResult,
 } from '../types';
@@ -20,7 +22,7 @@ export interface ExecutionEnvPayload {
   default_registry_credential_id?: string | null;
   clear_default_registry?: boolean;
   registries?: EnvRegistryBindingInput[];
-  image_profile?: Record<string, unknown>;
+  image_profile?: ImageProfile | Record<string, unknown>;
   k8s_namespace?: string | null;
   enabled?: boolean;
   is_default?: boolean;
@@ -64,9 +66,18 @@ export async function testDraftExecutionEnvironment(payload: {
   credential_id?: string | null;
   default_registry_credential_id?: string | null;
   registries?: EnvRegistryBindingInput[];
+  image_profile?: ImageProfile | Record<string, unknown>;
   k8s_namespace?: string | null;
 }): Promise<TestExecutionEnvResult> {
   const { data } = await client.post('/execution-environments/test', payload);
+  return data;
+}
+
+export async function prepullExecutionEnvironmentImages(
+  id: string,
+  images: string[] = []
+): Promise<PrepullImagesResult> {
+  const { data } = await client.post(`/execution-environments/${id}/prepull`, { images });
   return data;
 }
 

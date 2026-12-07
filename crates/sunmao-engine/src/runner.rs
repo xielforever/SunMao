@@ -1098,19 +1098,32 @@ impl PipelineRunner {
                 };
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
+                let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                let env_ctx = self
+                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .await?;
+                let dest_res = self
+                    .resolve_step_image(
+                        build_id,
+                        project_id,
+                        masker,
+                        &env_ctx,
+                        &destination,
+                        explicit_cred.as_deref(),
+                        None,
+                    )
+                    .await?;
+                let effective_dest = dest_res.resolved.effective_image.clone();
                 if matches!(
                     choice,
                     crate::clients::docker::RuntimeChoice::LocalDocker
                         | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
                 ) {
-                    log.append(&format!("[docker] build {destination}\n"));
+                    log.append(&format!("[docker] {}\n", dest_res.resolved.log_line()));
+                    log.append(&format!("[docker] build {effective_dest}\n"));
                     let auth_ctx = self
                         .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
                         .await?;
-                    let chosen_env_name = match &choice {
-                        crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => Some(name.as_str()),
-                        _ => requested,
-                    };
                     let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
@@ -1126,23 +1139,13 @@ impl PipelineRunner {
                         &choice,
                         &dockerfile_path,
                         &context_path,
-                        &destination,
+                        &effective_dest,
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
                     let built = crate::clients::docker::run_planned(&build, auth_ctx.as_ref(), log).await?;
                     finish_shell_output(built, "docker build", log)?;
 
-                    let resolved_auth = self
-                        .resolve_registry_auth_for_image(
-                            build_id,
-                            project_id,
-                            masker,
-                            explicit_cred.as_deref(),
-                            chosen_env_name,
-                            &destination,
-                        )
-                        .await?;
-                    if let Some((reg_host, username, password)) = resolved_auth {
+                    if let Some((reg_host, username, password)) = dest_res.auth.clone() {
                         if push.adapter.is_ssh_cli() {
                             let pushed = crate::clients::docker::run_ssh_cli_with_ephemeral_auth(
                                 &push,
@@ -1196,38 +1199,50 @@ impl PipelineRunner {
                     .clone()
                     .unwrap_or_else(|| self.executor_config.build_namespace.clone());
 
-                // 合并步骤显式凭证 + 执行环境关联的所有镜像仓库凭证，在目标命名空间创建多仓库 dockerconfigjson Secret
-                let swr_secret = match self
-                    .create_merged_registry_secret(
-                        build_id,
-                        project_id,
-                        masker,
-                        kube,
-                        &target_namespace,
-                        explicit_cred.as_deref(),
-                        env_name.as_deref().or(requested),
-                        &destination,
-                    )
-                    .await
+                // 按环境 image_auth_policy 决定是否在目标命名空间创建 dockerconfigjson Secret
+                let swr_secret = if env_ctx.profile.image_auth_policy
+                    == crate::clients::docker::ImageAuthPolicy::LocalOnly
                 {
-                    Ok(Some(secret_name)) => Some(secret_name),
-                    Ok(None) => {
-                        let fallback = self.executor_config.image_pull_secret.trim();
-                        if !fallback.is_empty() {
-                            log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
-                            Some(fallback.to_string())
-                        } else {
-                            None
+                    None
+                } else {
+                    let include_env_bindings = matches!(
+                        env_ctx.profile.image_auth_policy,
+                        crate::clients::docker::ImageAuthPolicy::AutoByDomain
+                            | crate::clients::docker::ImageAuthPolicy::Public
+                    );
+                    match self
+                        .create_merged_registry_secret(
+                            build_id,
+                            project_id,
+                            masker,
+                            kube,
+                            &target_namespace,
+                            explicit_cred.as_deref(),
+                            env_name.as_deref().or(requested),
+                            &effective_dest,
+                            include_env_bindings,
+                        )
+                        .await
+                    {
+                        Ok(Some(secret_name)) => Some(secret_name),
+                        Ok(None) => {
+                            let fallback = self.executor_config.image_pull_secret.trim();
+                            if !fallback.is_empty() && include_env_bindings {
+                                log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
+                                Some(fallback.to_string())
+                            } else {
+                                None
+                            }
                         }
-                    }
-                    Err(e) => {
-                        let fallback = self.executor_config.image_pull_secret.trim();
-                        if !fallback.is_empty() {
-                            log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
-                            Some(fallback.to_string())
-                        } else {
-                            tracing::warn!("Failed to create registry secret: {}, proceeding without auth", e);
-                            None
+                        Err(e) => {
+                            let fallback = self.executor_config.image_pull_secret.trim();
+                            if !fallback.is_empty() && include_env_bindings {
+                                log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
+                                Some(fallback.to_string())
+                            } else {
+                                tracing::warn!("Failed to create registry secret: {}, proceeding without auth", e);
+                                None
+                            }
                         }
                     }
                 };
@@ -1259,12 +1274,38 @@ impl PipelineRunner {
                     None
                 };
 
+                let raw_kaniko = env_ctx
+                    .profile
+                    .kaniko_image
+                    .as_deref()
+                    .unwrap_or(&self.executor_config.kaniko_image);
+                let kaniko_res = self
+                    .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_kaniko, None, None)
+                    .await?;
+                log.append(&format!("[kaniko] {}\n", kaniko_res.resolved.log_line()));
+
+                let resolved_git_image = if git_repo.is_some() {
+                    let raw_git = env_ctx
+                        .profile
+                        .git_clone_image
+                        .as_deref()
+                        .unwrap_or(&self.executor_config.git_image);
+                    let git_res = self
+                        .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_git, None, None)
+                        .await?;
+                    log.append(&format!("[kaniko-git] {}\n", git_res.resolved.log_line()));
+                    Some(git_res.resolved.effective_image)
+                } else {
+                    Some(self.executor_config.git_image.clone())
+                };
+                log.append(&format!("[kaniko-dest] {}\n", dest_res.resolved.log_line()));
+
                 let params = steps::kaniko_build::KanikoBuildParams {
                     build_id,
                     dockerfile: dockerfile.clone(),
                     context: context.clone(),
-                    destination: destination.clone(),
-                    kaniko_image: self.executor_config.kaniko_image.clone(),
+                    destination: effective_dest.clone(),
+                    kaniko_image: kaniko_res.resolved.effective_image,
                     namespace: target_namespace,
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "2".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "4Gi".to_string()),
@@ -1274,7 +1315,7 @@ impl PipelineRunner {
                     branch: branch.to_string(),
                     swr_secret_name: swr_secret,
                     git_repo,
-                    git_image: Some(self.executor_config.git_image.clone()),
+                    git_image: resolved_git_image,
                     workspace_host_path,
                     node_name,
                 };
@@ -1286,6 +1327,9 @@ impl PipelineRunner {
                 }
                 log.append("[docker] kubernetes build failed, falling back to local docker\n");
                     let fallback = crate::clients::docker::RuntimeChoice::LocalDocker;
+                    let fallback_auth = self
+                        .load_docker_auth_context(build_id, project_id, masker, &fallback)
+                        .await?;
                     let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
@@ -1301,28 +1345,18 @@ impl PipelineRunner {
                         &fallback,
                         &dockerfile_path,
                         &context_path,
-                        &destination,
+                        &effective_dest,
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
-                    let built = crate::clients::docker::run_planned(&build, None, log).await?;
+                    let built = crate::clients::docker::run_planned(&build, fallback_auth.as_ref(), log).await?;
                     finish_shell_output(built, "docker build", log)?;
-                    if let Some((reg_host, username, password)) = self
-                        .resolve_registry_auth_for_image(
-                            build_id,
-                            project_id,
-                            masker,
-                            explicit_cred.as_deref(),
-                            requested,
-                            &destination,
-                        )
-                        .await?
-                    {
+                    if let Some((reg_host, username, password)) = dest_res.auth {
                         let login = crate::clients::docker::plan_docker_login(&fallback, &reg_host, &username)
                             .map_err(|err| anyhow::anyhow!(err))?;
-                        let logged = crate::clients::docker::run_with_secret_stdin(&login, None, &password, log).await?;
+                        let logged = crate::clients::docker::run_with_secret_stdin(&login, fallback_auth.as_ref(), &password, log).await?;
                         finish_shell_output(logged, "docker login", log)?;
                     }
-                    let pushed = crate::clients::docker::run_planned(&push, None, log).await?;
+                    let pushed = crate::clients::docker::run_planned(&push, fallback_auth.as_ref(), log).await?;
                     return finish_shell_output(pushed, "docker push", log);
             }
             StepDef::RenderTemplate { name: _, template, output, vars, .. } => {
@@ -1426,11 +1460,11 @@ impl PipelineRunner {
                     .map(|r| substitute_env(r, env))
                     .filter(|r| !r.trim().is_empty())
                     .unwrap_or_else(|| "unless-stopped".to_string());
-                let effective_pull = pull_policy
+                let explicit_step_pull = pull_policy
                     .as_deref()
                     .map(|p| substitute_env(p, env))
-                    .filter(|p| !p.trim().is_empty())
-                    .unwrap_or_else(|| "always".to_string());
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty());
                 let sub_extra_args: Vec<String> = extra_args.iter().map(|a| substitute_env(a, env)).collect();
 
                 let registered = self.load_execution_environments().await?;
@@ -1444,82 +1478,56 @@ impl PipelineRunner {
                 let auth_ctx = self
                     .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
                     .await?;
-                let spec = crate::clients::docker::ContainerDeploySpec {
-                    image: image.clone(),
-                    container_name: container_name.clone(),
-                    ports: sub_ports,
-                    env: sub_env,
-                    volumes: sub_volumes,
-                    network: sub_network,
-                    restart_policy: effective_restart,
-                    pull_policy: effective_pull.clone(),
-                    extra_args: sub_extra_args,
-                };
-                let plans = crate::clients::docker::plan_container_deploy(&choice, &spec)
-                    .map_err(|err| anyhow::anyhow!(err))?;
 
                 let explicit_deploy_cred = registry_credential
                     .as_deref()
                     .map(|c| substitute_env(c, env))
                     .map(|c| c.trim().to_string())
                     .filter(|c| !c.is_empty());
-                let chosen_env_name = match &choice {
-                    crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => Some(name.as_str()),
-                    _ => requested,
-                };
-                let resolved_deploy_auth = self
-                    .resolve_registry_auth_for_image(
+                let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                let env_ctx = self
+                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .await?;
+                // Preserve historic ContainerDeploy default ("always") when neither step nor environment image_profile explicitly set pull_policy
+                let compat_pull = explicit_step_pull.as_deref().or_else(|| {
+                    if !env_ctx.has_explicit_pull_policy
+                        && env_ctx.profile.image_auth_policy != crate::clients::docker::ImageAuthPolicy::LocalOnly
+                    {
+                        Some("always")
+                    } else {
+                        None
+                    }
+                });
+                let img_res = self
+                    .resolve_step_image(
                         build_id,
                         project_id,
                         masker,
-                        explicit_deploy_cred.as_deref(),
-                        chosen_env_name,
+                        &env_ctx,
                         &image,
+                        explicit_deploy_cred.as_deref(),
+                        compat_pull,
                     )
                     .await?;
+                log.append(&format!("{}\n", img_res.resolved.log_line()));
 
-                let should_pull = match effective_pull.as_str() {
-                    "always" => true,
-                    "if_not_present" => {
-                        let inspect_img = crate::clients::docker::run_planned(&plans.image_inspect, auth_ctx.as_ref(), log).await?;
-                        !inspect_img.status.success()
-                    }
-                    "never" => false,
-                    _ => true,
+                let ready_image = self
+                    .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &img_res, log)
+                    .await?;
+                let effective_pull = img_res.resolved.effective_pull_policy.as_str().to_string();
+                let spec = crate::clients::docker::ContainerDeploySpec {
+                    image: ready_image.clone(),
+                    container_name: container_name.clone(),
+                    ports: sub_ports,
+                    env: sub_env,
+                    volumes: sub_volumes,
+                    network: sub_network,
+                    restart_policy: effective_restart,
+                    pull_policy: effective_pull,
+                    extra_args: sub_extra_args,
                 };
-                if should_pull {
-                    log.append(&format!("[container_deploy] pulling {image}\n"));
-                    if let Some((reg_host, username, password)) = resolved_deploy_auth {
-                        if plans.pull.adapter.is_ssh_cli() {
-                            let pulled = crate::clients::docker::run_ssh_cli_with_ephemeral_auth(
-                                &plans.pull,
-                                auth_ctx.as_ref(),
-                                &reg_host,
-                                &username,
-                                &password,
-                                log,
-                            )
-                            .await?;
-                            finish_shell_output(pulled, "docker pull", log)?;
-                        } else {
-                            let login = crate::clients::docker::plan_docker_login(&choice, &reg_host, &username)
-                                .map_err(|err| anyhow::anyhow!(err))?;
-                            let logged = crate::clients::docker::run_with_secret_stdin(
-                                &login,
-                                auth_ctx.as_ref(),
-                                &password,
-                                log,
-                            )
-                            .await?;
-                            finish_shell_output(logged, "docker login", log)?;
-                            let pulled = crate::clients::docker::run_planned(&plans.pull, auth_ctx.as_ref(), log).await?;
-                            finish_shell_output(pulled, "docker pull", log)?;
-                        }
-                    } else {
-                        let pulled = crate::clients::docker::run_planned(&plans.pull, auth_ctx.as_ref(), log).await?;
-                        finish_shell_output(pulled, "docker pull", log)?;
-                    }
-                }
+                let plans = crate::clients::docker::plan_container_deploy(&choice, &spec)
+                    .map_err(|err| anyhow::anyhow!(err))?;
 
                 log.append(&format!("[container_deploy] removing previous container {container_name} if present\n"));
                 let rm_out = crate::clients::docker::run_planned(&plans.remove_old, auth_ctx.as_ref(), log).await?;
@@ -1530,7 +1538,7 @@ impl PipelineRunner {
                     }
                 }
 
-                log.append(&format!("[container_deploy] starting {container_name} from {image}\n"));
+                log.append(&format!("[container_deploy] starting {container_name} from {ready_image}\n"));
                 let run_out = crate::clients::docker::run_planned(&plans.run, auth_ctx.as_ref(), log).await?;
                 finish_shell_output(run_out, "container run", log)?;
 
@@ -1686,7 +1694,11 @@ impl PipelineRunner {
             }
             StepDef::Shell { name: _, script, image, kubeconfig_credential, resources, timeout_secs, workspace, .. } => {
                 let script = substitute_env(script, env);
-                let image = image.clone().unwrap_or_else(|| "alpine:3.19".to_string());
+                let step_image = image
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let kubeconfig = match kubeconfig_credential
                     .as_deref()
                     .map(|s| substitute_env(s, env))
@@ -1708,6 +1720,23 @@ impl PipelineRunner {
                 };
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
+                if matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
+                    let shell = host_shell_program();
+                    log.append(&format!(
+                        "[shell] execution environment: host ({})\n",
+                        shell.display()
+                    ));
+                    let mut cmd = tokio::process::Command::new(&shell);
+                    cmd.args(["-c", &script]);
+                    if let Some(dir) = workspace_host_path.as_deref() {
+                        cmd.current_dir(dir);
+                    }
+                    let output = cmd.output().await.map_err(|err| {
+                        anyhow::anyhow!("Failed to execute host shell: {err}")
+                    })?;
+                    return finish_shell_output(output, "host", log);
+                }
+
                 let auth_ctx = if matches!(
                     choice,
                     crate::clients::docker::RuntimeChoice::LocalDocker
@@ -1718,6 +1747,20 @@ impl PipelineRunner {
                 } else {
                     None
                 };
+
+                let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                let env_ctx = self
+                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .await?;
+                let raw_image = step_image
+                    .or_else(|| env_ctx.profile.default_runtime_image.clone())
+                    .or_else(|| env_ctx.profile.default_build_image.clone())
+                    .unwrap_or_else(|| "alpine:3.19".to_string());
+                let img_res = self
+                    .resolve_step_image(build_id, project_id, masker, &env_ctx, &raw_image, None, None)
+                    .await?;
+                log.append(&format!("[shell] {}\n", img_res.resolved.log_line()));
+
                 let (ext_cred_id, ext_namespace, env_name) = match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
                         name,
@@ -1735,50 +1778,42 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker => {
                         log.append("[shell] execution environment: local docker\n");
+                        let ready_image = self
+                            .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &img_res, log)
+                            .await?;
                         let plan = crate::clients::docker::plan_shell_run(
                             &choice,
-                            &image,
-                            &script,
-                            workspace_host_path.as_deref(),
-                        )
-                        .map_err(|err| anyhow::anyhow!(err))?;
-                        return finish_shell_output(
-                            crate::clients::docker::run_planned(&plan, None, log).await?,
-                            "local docker",
-                            log,
-                        );
-                    }
-                    crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
-                        log.append(&format!("[shell] execution environment: remote docker {name}\n"));
-                        let plan = crate::clients::docker::plan_shell_run(
-                            &choice,
-                            &image,
+                            &ready_image,
                             &script,
                             workspace_host_path.as_deref(),
                         )
                         .map_err(|err| anyhow::anyhow!(err))?;
                         return finish_shell_output(
                             crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?,
-                            name,
+                            "local docker",
                             log,
                         );
                     }
-                    crate::clients::docker::RuntimeChoice::Host => {
-                        let shell = host_shell_program();
-                        log.append(&format!(
-                            "[shell] execution environment: host ({})\n",
-                            shell.display()
-                        ));
-                        let mut cmd = tokio::process::Command::new(&shell);
-                        cmd.args(["-c", &script]);
-                        if let Some(dir) = workspace_host_path.as_deref() {
-                            cmd.current_dir(dir);
-                        }
-                        let output = cmd.output().await.map_err(|err| {
-                            anyhow::anyhow!("Failed to execute host shell: {err}")
-                        })?;
-                        return finish_shell_output(output, "host", log);
+                    crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
+                        let env_label = name.clone();
+                        log.append(&format!("[shell] execution environment: remote docker {env_label}\n"));
+                        let ready_image = self
+                            .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &img_res, log)
+                            .await?;
+                        let plan = crate::clients::docker::plan_shell_run(
+                            &choice,
+                            &ready_image,
+                            &script,
+                            workspace_host_path.as_deref(),
+                        )
+                        .map_err(|err| anyhow::anyhow!(err))?;
+                        return finish_shell_output(
+                            crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?,
+                            &env_label,
+                            log,
+                        );
                     }
+                    crate::clients::docker::RuntimeChoice::Host => unreachable!(),
                 };
                 if ext_cred_id.is_some() && workspace_host_path.is_some() {
                     return Err(anyhow::anyhow!(
@@ -1795,11 +1830,35 @@ impl PipelineRunner {
                         anyhow::anyhow!("Kubernetes was selected, but the client is not available")
                     })?
                 };
+                let shell_namespace = ext_namespace.unwrap_or_else(|| self.executor_config.build_namespace.clone());
+                let global_secret = {
+                    let name = self.executor_config.image_pull_secret.trim();
+                    if name.is_empty() { None } else { Some(name.to_string()) }
+                };
+                let image_pull_secret = if img_res.auth.is_some()
+                    && (ext_cred_id.is_some() || global_secret.is_none())
+                {
+                    self.create_merged_registry_secret(
+                        build_id,
+                        project_id,
+                        masker,
+                        kube,
+                        &shell_namespace,
+                        None,
+                        env_name.as_deref().or(requested),
+                        &img_res.resolved.effective_image,
+                        true,
+                    )
+                    .await?
+                    .or(global_secret)
+                } else {
+                    global_secret
+                };
                 let params = steps::shell::ShellParams {
                     build_id,
                     script: script.clone(),
-                    image: image.clone(),
-                    namespace: ext_namespace.unwrap_or_else(|| self.executor_config.build_namespace.clone()),
+                    image: img_res.resolved.effective_image.clone(),
+                    namespace: shell_namespace,
                     cpu: resources.as_ref().map(|r| r.cpu.clone()).unwrap_or_else(|| "1".to_string()),
                     memory: resources.as_ref().map(|r| r.memory.clone()).unwrap_or_else(|| "2Gi".to_string()),
                     requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
@@ -1807,10 +1866,7 @@ impl PipelineRunner {
                     timeout_secs: timeout_secs.unwrap_or(600),
                     workspace_host_path: workspace_host_path.clone(),
                     kubeconfig,
-                    image_pull_secret: {
-                        let name = self.executor_config.image_pull_secret.trim();
-                        if name.is_empty() { None } else { Some(name.to_string()) }
-                    },
+                    image_pull_secret,
                     node_name: if workspace_host_path.is_some() { pod_node_name() } else { None },
                 };
                 let kube_result = steps::shell::execute(kube, &params, log).await;
@@ -1818,14 +1874,20 @@ impl PipelineRunner {
                 if kube_result.is_err() && capabilities.local_docker && !named_cluster {
                     log.append("[shell] kubernetes failed, falling back to local docker\n");
                     let fallback = crate::clients::docker::RuntimeChoice::LocalDocker;
+                    let fallback_auth = self
+                        .load_docker_auth_context(build_id, project_id, masker, &fallback)
+                        .await?;
+                    let ready_image = self
+                        .ensure_docker_image_ready(&fallback, fallback_auth.as_ref(), &img_res, log)
+                        .await?;
                     let plan = crate::clients::docker::plan_shell_run(
                         &fallback,
-                        &image,
+                        &ready_image,
                         &script,
                         workspace_host_path.as_deref(),
                     )
                     .map_err(|err| anyhow::anyhow!(err))?;
-                    let output = crate::clients::docker::run_planned(&plan, None, log).await?;
+                    let output = crate::clients::docker::run_planned(&plan, fallback_auth.as_ref(), log).await?;
                     return finish_shell_output(output, "local docker", log);
                 }
                 kube_result?;
@@ -2057,6 +2119,55 @@ impl PipelineRunner {
                 let mut choice =
                     crate::clients::docker::select_runtime(requested, &registered, capabilities)
                         .map_err(|err| anyhow::anyhow!(err))?;
+                let mut params = params;
+                if !matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
+                    let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                    let env_ctx = self
+                        .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                        .await?;
+                    let raw_helm_image = if helm_image_override
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || helm_version
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        params.helm_image.clone()
+                    } else if let Some(ref prof_helm) = env_ctx.profile.helm_image {
+                        prof_helm.clone()
+                    } else {
+                        params.helm_image.clone()
+                    };
+                    let helm_res = self
+                        .resolve_step_image(
+                            build_id,
+                            project_id,
+                            masker,
+                            &env_ctx,
+                            &raw_helm_image,
+                            None,
+                            None,
+                        )
+                        .await?;
+                    log.append(&format!("[helm_deploy] {}\n", helm_res.resolved.log_line()));
+                    params.helm_image = helm_res.resolved.effective_image.clone();
+
+                    if matches!(
+                        choice,
+                        crate::clients::docker::RuntimeChoice::LocalDocker
+                            | crate::clients::docker::RuntimeChoice::RemoteDocker { .. }
+                    ) {
+                        let auth_ctx = self
+                            .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
+                            .await?;
+                        params.helm_image = self
+                            .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &helm_res, log)
+                            .await?;
+                        log.append("[helm_deploy] execution environment: temporary docker container\n");
+                        steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
+                        return Ok(None);
+                    }
+                }
 
                 match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
@@ -2087,13 +2198,7 @@ impl PipelineRunner {
                         steps::helm_deploy::execute_in_kubernetes(kube, &params, log).await?;
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker
-                    | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => {
-                        let auth_ctx = self
-                            .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
-                            .await?;
-                        log.append("[helm_deploy] execution environment: temporary docker container\n");
-                        steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
-                    }
+                    | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => unreachable!(),
                     crate::clients::docker::RuntimeChoice::Host => {
                         log.append("[helm_deploy] execution environment: host helm cli\n");
                         steps::helm_deploy::execute_on_host(&params, log).await?;
@@ -2393,6 +2498,102 @@ impl PipelineRunner {
         Ok((name, cred_type, data))
     }
 
+    /// 加载执行环境的 `image_profile` 与关联镜像仓库（含默认仓库及多仓关联表），复用同一查询避免重复解密
+    async fn load_env_image_context(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        env_name: Option<&str>,
+    ) -> anyhow::Result<EnvImageContext> {
+        let env_row: Option<(Uuid, Option<Uuid>, serde_json::Value)> = if let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as(
+                "SELECT id, default_registry_credential_id, image_profile FROM execution_environments WHERE name = $1 LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(&self.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, default_registry_credential_id, image_profile FROM execution_environments WHERE is_default = true AND enabled = true LIMIT 1",
+            )
+            .fetch_optional(&self.db)
+            .await?
+        };
+        let Some((env_id, default_reg_id, raw_profile)) = env_row else {
+            return Ok(EnvImageContext::default());
+        };
+
+        let (profile, has_explicit_pull_policy) = image_profile_to_plan(&raw_profile);
+        let bound_rows: Vec<(Uuid, Option<String>, i32)> = sqlx::query_as(
+            "SELECT credential_id, NULLIF(repo_prefix, ''), priority FROM execution_environment_registries WHERE environment_id = $1 ORDER BY priority ASC, created_at ASC",
+        )
+        .bind(env_id)
+        .fetch_all(&self.db)
+        .await?;
+
+        let mut ordered_ids: Vec<(Uuid, Option<String>, i32, bool)> = Vec::new();
+        for (cid, row_prefix, prio) in bound_rows {
+            let is_def = default_reg_id == Some(cid);
+            if !ordered_ids.iter().any(|(id, _, _, _)| *id == cid) {
+                ordered_ids.push((cid, row_prefix, prio, is_def));
+            }
+        }
+        if let Some(def_id) = default_reg_id {
+            if !ordered_ids.iter().any(|(id, _, _, _)| *id == def_id) {
+                ordered_ids.push((def_id, None, 100, true));
+            }
+        }
+
+        let mut registries = Vec::new();
+        for (cid, row_prefix, priority, is_default) in ordered_ids {
+            let Ok((cred_name, _ctype, data)) = self
+                .resolve_credential_by_id(build_id, project_id, cid, masker)
+                .await
+            else {
+                continue;
+            };
+            let Some(registry) = data["registry"]
+                .as_str()
+                .map(crate::clients::docker::normalize_registry_host_token)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let repo_prefix = row_prefix
+                .map(|s| s.trim_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    data["repo_prefix"]
+                        .as_str()
+                        .map(|s| s.trim().trim_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                });
+            let username = data["username"].as_str().unwrap_or("").trim().to_string();
+            let password = data["password"]
+                .as_str()
+                .or_else(|| data["token"].as_str())
+                .unwrap_or("")
+                .to_string();
+            registries.push(EnvRegistryCredentialRow {
+                credential_id: cid,
+                credential_name: cred_name,
+                registry,
+                repo_prefix,
+                priority,
+                username,
+                password,
+                is_default,
+            });
+        }
+
+        Ok(EnvImageContext {
+            profile,
+            has_explicit_pull_policy,
+            registries,
+        })
+    }
+
     /// 加载执行环境绑定的全部镜像仓库凭证（含默认镜像仓与多仓关联表），用于按 `(registry_host, repo_prefix)` 自动匹配
     async fn load_env_bound_registries(
         &self,
@@ -2401,117 +2602,158 @@ impl PipelineRunner {
         masker: &SecretMasker,
         env_name: Option<&str>,
     ) -> anyhow::Result<Vec<(String, Option<String>, String, String, bool)>> {
-        let env_row: Option<(Uuid, Option<Uuid>)> = if let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) {
-            sqlx::query_as(
-                "SELECT id, default_registry_credential_id FROM execution_environments WHERE name = $1 LIMIT 1",
-            )
-            .bind(name)
-            .fetch_optional(&self.db)
-            .await?
-        } else {
-            sqlx::query_as(
-                "SELECT id, default_registry_credential_id FROM execution_environments WHERE is_default = true AND enabled = true LIMIT 1",
-            )
-            .fetch_optional(&self.db)
-            .await?
-        };
-        let Some((env_id, default_reg_id)) = env_row else {
-            return Ok(vec![]);
-        };
-
-        let bound_ids: Vec<(Uuid,)> = sqlx::query_as(
-            "SELECT credential_id FROM execution_environment_registries WHERE environment_id = $1 ORDER BY priority ASC, created_at ASC",
-        )
-        .bind(env_id)
-        .fetch_all(&self.db)
-        .await?;
-
-        let mut ordered_ids: Vec<(Uuid, bool)> = Vec::new();
-        for (cid,) in bound_ids {
-            let is_def = default_reg_id == Some(cid);
-            if !ordered_ids.iter().any(|(id, _)| *id == cid) {
-                ordered_ids.push((cid, is_def));
-            }
-        }
-        if let Some(def_id) = default_reg_id {
-            if !ordered_ids.iter().any(|(id, _)| *id == def_id) {
-                ordered_ids.push((def_id, true));
-            }
-        }
-
-        let mut out = Vec::new();
-        for (cid, is_default) in ordered_ids {
-            let Ok((_name, _ctype, data)) = self
-                .resolve_credential_by_id(build_id, project_id, cid, masker)
-                .await
-            else {
-                continue;
-            };
-            let registry = data["registry"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    s.trim_start_matches("https://")
-                        .trim_start_matches("http://")
-                        .trim_end_matches('/')
-                        .to_string()
-                });
-            let Some(registry) = registry else {
-                continue;
-            };
-            let repo_prefix = data["repo_prefix"]
-                .as_str()
-                .map(str::trim)
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty());
-            let username = data["username"].as_str().unwrap_or("").trim().to_string();
-            let password = data["password"]
-                .as_str()
-                .or_else(|| data["token"].as_str())
-                .unwrap_or("")
-                .to_string();
-            if username.is_empty() || password.is_empty() {
-                continue;
-            }
-            out.push((registry, repo_prefix, username, password, is_default));
-        }
-        Ok(out)
+        let ctx = self
+            .load_env_image_context(build_id, project_id, masker, env_name)
+            .await?;
+        Ok(ctx.legacy_tuples())
     }
 
-    /// 按步骤显式凭证优先、否则按执行环境 `(registry_host, repo_prefix)` 最长前缀匹配（未命中再回退默认仓库）解析目标镜像认证
-    async fn resolve_registry_auth_for_image(
+    /// 解析单个步骤镜像的有效引用（Alias/Mirror 重写、显式凭证冲突保护、pull_policy 与鉴权信息）
+    async fn resolve_step_image(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
+        env_ctx: &EnvImageContext,
+        raw_image: &str,
         explicit_cred: Option<&str>,
-        env_name: Option<&str>,
-        image: &str,
-    ) -> anyhow::Result<Option<(String, String, String)>> {
-        if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some((host, username, password)) = self
-                .load_registry_login_with_host(build_id, project_id, masker, cred_name)
+        step_pull_policy: Option<&str>,
+    ) -> anyhow::Result<StepImageResolution> {
+        let loaded_explicit = if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
+            self.load_registry_login_with_host(build_id, project_id, masker, cred_name)
                 .await?
-            {
-                let reg = host
-                    .or_else(|| crate::clients::docker::registry_of_image(image).map(str::to_string))
-                    .unwrap_or_else(|| "index.docker.io".to_string());
-                return Ok(Some((reg, username, password)));
-            }
-            return Ok(None);
-        }
+                .map(|(host, username, password)| (cred_name.to_string(), host, username, password))
+        } else {
+            None
+        };
+        let explicit_arg = loaded_explicit
+            .as_ref()
+            .map(|(cname, host, _, _)| (cname.as_str(), host.as_deref()));
+        let plans = env_ctx.binding_plans();
+        let resolved = crate::clients::docker::resolve_image(
+            raw_image,
+            explicit_arg,
+            step_pull_policy,
+            &env_ctx.profile,
+            &plans,
+        )
+        .map_err(|err| anyhow::anyhow!(err))?;
 
-        let bindings = self
-            .load_env_bound_registries(build_id, project_id, masker, env_name)
-            .await?;
-        if bindings.is_empty() {
-            return Ok(None);
-        }
-        Ok(match_registry_binding_for_image(image, &bindings))
+        let auth = match &resolved.auth {
+            crate::clients::docker::ResolvedAuth::StepExplicit { registry_host, .. } => {
+                loaded_explicit.map(|(_, _, username, password)| {
+                    (registry_host.clone(), username, password)
+                })
+            }
+            crate::clients::docker::ResolvedAuth::EnvBinding {
+                credential_id,
+                is_anonymous: false,
+                ..
+            } => env_ctx
+                .registries
+                .iter()
+                .find(|r| r.credential_id.to_string() == *credential_id)
+                .filter(|r| !r.username.is_empty() && !r.password.is_empty())
+                .map(|r| (r.registry.clone(), r.username.clone(), r.password.clone())),
+            crate::clients::docker::ResolvedAuth::EnvBinding { is_anonymous: true, .. }
+            | crate::clients::docker::ResolvedAuth::Anonymous
+            | crate::clients::docker::ResolvedAuth::LocalOnly => None,
+        };
+
+        Ok(StepImageResolution { resolved, auth })
     }
 
-    /// 合并显式凭证与目标执行环境绑定的所有镜像仓库，在目标命名空间创建多仓库 `dockerconfigjson` Secret
+    async fn pull_image_on_docker_runtime(
+        &self,
+        choice: &crate::clients::docker::RuntimeChoice,
+        auth_ctx: Option<&crate::clients::docker::DockerAuthContext>,
+        image: &str,
+        registry_auth: Option<&(String, String, String)>,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<()> {
+        let docker_host = match choice {
+            crate::clients::docker::RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.as_str()),
+            _ => None,
+        };
+        let adapter = match choice {
+            crate::clients::docker::RuntimeChoice::RemoteDocker { runtime_adapter, .. } => *runtime_adapter,
+            _ => crate::clients::docker::RuntimeAdapter::DockerSocket,
+        };
+        let auth_ref = registry_auth.map(|(h, u, p)| (h.as_str(), u.as_str(), p.as_str()));
+        crate::clients::docker::pull_image_on_target(docker_host, auth_ctx, adapter, image, auth_ref)
+            .await
+            .map_err(|err| anyhow::anyhow!(err))?;
+        log.append(&format!("[image] pulled {image}\n"));
+        Ok(())
+    }
+
+    async fn ensure_docker_image_ready(
+        &self,
+        choice: &crate::clients::docker::RuntimeChoice,
+        auth_ctx: Option<&crate::clients::docker::DockerAuthContext>,
+        resolution: &StepImageResolution,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<String> {
+        let docker_host = match choice {
+            crate::clients::docker::RuntimeChoice::RemoteDocker { docker_host, .. } => Some(docker_host.as_str()),
+            _ => None,
+        };
+        let adapter = match choice {
+            crate::clients::docker::RuntimeChoice::RemoteDocker { runtime_adapter, .. } => *runtime_adapter,
+            _ => crate::clients::docker::RuntimeAdapter::DockerSocket,
+        };
+        let effective = &resolution.resolved.effective_image;
+        match resolution.resolved.effective_pull_policy {
+            crate::clients::docker::ImagePullPolicy::Always => {
+                self.pull_image_on_docker_runtime(choice, auth_ctx, effective, resolution.auth.as_ref(), log)
+                    .await?;
+                Ok(effective.clone())
+            }
+            crate::clients::docker::ImagePullPolicy::IfNotPresent => {
+                let groups = vec![resolution.resolved.local_candidates.clone()];
+                let hits = crate::clients::docker::inspect_local_images(
+                    docker_host,
+                    auth_ctx,
+                    adapter,
+                    &groups,
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    log.append(&format!("[image] local inspect skipped ({err}), falling back to pull\n"));
+                    vec![None]
+                });
+                if let Some(Some(hit)) = hits.into_iter().next() {
+                    log.append(&format!("[image] local cache hit: {hit}\n"));
+                    return Ok(hit);
+                }
+                self.pull_image_on_docker_runtime(choice, auth_ctx, effective, resolution.auth.as_ref(), log)
+                    .await?;
+                Ok(effective.clone())
+            }
+            crate::clients::docker::ImagePullPolicy::Never => {
+                let groups = vec![resolution.resolved.local_candidates.clone()];
+                let hits = crate::clients::docker::inspect_local_images(
+                    docker_host,
+                    auth_ctx,
+                    adapter,
+                    &groups,
+                )
+                .await
+                .map_err(|err| anyhow::anyhow!("离线本地镜像检查失败: {err}"))?;
+                if let Some(Some(hit)) = hits.into_iter().next() {
+                    log.append(&format!("[image] offline cache hit: {hit}\n"));
+                    return Ok(hit);
+                }
+                Err(anyhow::anyhow!(
+                    "离线策略（pull_policy=never）下宿主机缺少本地镜像 '{}'（已检查候选: {}），请先执行预检确认或手工导入",
+                    resolution.resolved.original_image,
+                    resolution.resolved.local_candidates.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// 合并显式凭证与目标执行环境绑定的镜像仓库，在目标命名空间创建多仓库 `dockerconfigjson` Secret
     async fn create_merged_registry_secret(
         &self,
         build_id: Uuid,
@@ -2522,6 +2764,7 @@ impl PipelineRunner {
         explicit_cred: Option<&str>,
         env_name: Option<&str>,
         destination: &str,
+        include_env_bindings: bool,
     ) -> anyhow::Result<Option<String>> {
         let mut entries: Vec<(String, String, String)> = Vec::new();
         let mut seen_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2542,14 +2785,16 @@ impl PipelineRunner {
             }
         }
 
-        // 2. 合并执行环境绑定的所有镜像仓库（多仓库联合拉取/推送）
-        let bindings = self
-            .load_env_bound_registries(build_id, project_id, masker, env_name)
-            .await?;
-        for (reg, _prefix, username, password, _is_def) in bindings {
-            let key = reg.to_ascii_lowercase();
-            if seen_hosts.insert(key) {
-                entries.push((reg, username, password));
+        // 2. 按需合并执行环境绑定的所有镜像仓库（多仓库联合拉取/推送）
+        if include_env_bindings {
+            let bindings = self
+                .load_env_bound_registries(build_id, project_id, masker, env_name)
+                .await?;
+            for (reg, _prefix, username, password, _is_def) in bindings {
+                let key = reg.to_ascii_lowercase();
+                if seen_hosts.insert(key) {
+                    entries.push((reg, username, password));
+                }
             }
         }
 
@@ -2778,7 +3023,7 @@ impl PipelineRunner {
         Ok(auth_ctx)
     }
 
-    /// 根据 RuntimeChoice 加载远程 Docker 的临时认证上下文（mTLS 或 SSH）
+    /// 根据 RuntimeChoice 加载容器执行环境的临时认证上下文（LocalConfig 隔离 DOCKER_CONFIG，或 mTLS / SSH）
     async fn load_docker_auth_context(
         &self,
         build_id: Uuid,
@@ -2786,16 +3031,23 @@ impl PipelineRunner {
         masker: &SecretMasker,
         choice: &crate::clients::docker::RuntimeChoice,
     ) -> anyhow::Result<Option<crate::clients::docker::DockerAuthContext>> {
-        let crate::clients::docker::RuntimeChoice::RemoteDocker {
-            auth_mode,
-            credential_id,
-            ..
-        } = choice
-        else {
-            return Ok(None);
+        let (auth_mode, credential_id) = match choice {
+            crate::clients::docker::RuntimeChoice::LocalDocker => {
+                return Ok(Some(crate::clients::docker::DockerAuthContext::from_material(
+                    crate::clients::docker::DockerAuthMaterial::LocalConfig,
+                )?));
+            }
+            crate::clients::docker::RuntimeChoice::RemoteDocker {
+                auth_mode,
+                credential_id,
+                ..
+            } => (auth_mode, credential_id),
+            _ => return Ok(None),
         };
         if matches!(auth_mode, crate::clients::docker::DockerAuthMode::None) {
-            return Ok(None);
+            return Ok(Some(crate::clients::docker::DockerAuthContext::from_material(
+                crate::clients::docker::DockerAuthMaterial::LocalConfig,
+            )?));
         }
         let cid_str = credential_id
             .as_deref()
@@ -3152,6 +3404,7 @@ pub fn is_local_chart_path(chart: Option<&str>, repo_url: Option<&str>) -> bool 
 
 /// 根据目标镜像引用按 `(registry_host, repo_prefix)` 最长前缀匹配执行环境绑定的仓库；
 /// 若没有任何精确 host+prefix 命中，则回退到标记为默认仓库的条目。
+#[cfg(test)]
 fn match_registry_binding_for_image(
     image: &str,
     bindings: &[(String, Option<String>, String, String, bool)],
@@ -3209,6 +3462,105 @@ fn match_registry_binding_for_image(
         .iter()
         .find(|b| b.4)
         .map(|b| (b.0.clone(), b.2.clone(), b.3.clone()))
+}
+
+struct EnvRegistryCredentialRow {
+    credential_id: Uuid,
+    credential_name: String,
+    registry: String,
+    repo_prefix: Option<String>,
+    priority: i32,
+    username: String,
+    password: String,
+    is_default: bool,
+}
+
+#[derive(Default)]
+struct EnvImageContext {
+    profile: crate::clients::docker::ImageProfilePlan,
+    has_explicit_pull_policy: bool,
+    registries: Vec<EnvRegistryCredentialRow>,
+}
+
+impl EnvImageContext {
+    fn binding_plans(&self) -> Vec<crate::clients::docker::RegistryBindingPlan> {
+        self.registries
+            .iter()
+            .map(|r| crate::clients::docker::RegistryBindingPlan {
+                credential_id: r.credential_id.to_string(),
+                credential_name: r.credential_name.clone(),
+                registry_host: r.registry.clone(),
+                repo_prefix: r.repo_prefix.clone().unwrap_or_default(),
+                priority: r.priority,
+                is_default: r.is_default,
+                is_anonymous: r.username.is_empty() || r.password.is_empty(),
+            })
+            .collect()
+    }
+
+    fn legacy_tuples(&self) -> Vec<(String, Option<String>, String, String, bool)> {
+        self.registries
+            .iter()
+            .filter(|r| !r.username.is_empty() && !r.password.is_empty())
+            .map(|r| {
+                (
+                    r.registry.clone(),
+                    r.repo_prefix.clone(),
+                    r.username.clone(),
+                    r.password.clone(),
+                    r.is_default,
+                )
+            })
+            .collect()
+    }
+}
+
+struct StepImageResolution {
+    resolved: crate::clients::docker::ResolvedImage,
+    auth: Option<(String, String, String)>,
+}
+
+fn chosen_env_name<'a>(
+    choice: &'a crate::clients::docker::RuntimeChoice,
+    requested: Option<&'a str>,
+) -> Option<&'a str> {
+    match choice {
+        crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => Some(name.as_str()),
+        crate::clients::docker::RuntimeChoice::Kubernetes {
+            name: Some(name), ..
+        } => Some(name.as_str()),
+        _ => requested,
+    }
+}
+
+/// 从 `execution_environments.image_profile` JSONB 转换规划期 `ImageProfilePlan`
+pub(crate) fn image_profile_to_plan(
+    val: &serde_json::Value,
+) -> (crate::clients::docker::ImageProfilePlan, bool) {
+    let has_explicit_pull_policy = val
+        .get("pull_policy")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let dto: sunmao_shared::dto::ImageProfile =
+        serde_json::from_value(val.clone()).unwrap_or_default();
+    let image_auth_policy =
+        crate::clients::docker::parse_image_auth_policy(&dto.image_auth_policy).unwrap_or_default();
+    let pull_policy =
+        crate::clients::docker::parse_image_pull_policy(&dto.pull_policy).unwrap_or_default();
+    let opt_trim = |v: Option<String>| v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let plan = crate::clients::docker::ImageProfilePlan {
+        image_auth_policy,
+        pull_policy,
+        git_clone_image: opt_trim(dto.git_clone_image),
+        kaniko_image: opt_trim(dto.kaniko_image),
+        helm_image: opt_trim(dto.helm_image),
+        default_build_image: opt_trim(dto.default_build_image),
+        default_runtime_image: opt_trim(dto.default_runtime_image),
+        image_aliases: dto.image_aliases,
+        registry_mirrors: dto.registry_mirrors,
+        required_images: dto.required_images,
+    };
+    (plan, has_explicit_pull_policy)
 }
 
 #[cfg(test)]
@@ -3374,12 +3726,64 @@ mod host_shell_tests {
         // 次长前缀匹配 team-a
         let m2 = super::match_registry_binding_for_image("harbor.internal/team-a/dev/api:v2", &bindings).unwrap();
         assert_eq!(m2.1, "u-a");
-        // host 匹配无 prefix 条目
+        // host matches entry with no prefix
         let m3 = super::match_registry_binding_for_image("harbor.internal/other/app:latest", &bindings).unwrap();
         assert_eq!(m3.1, "generic");
         // 未命中 host 时回退默认仓库
         let m4 = super::match_registry_binding_for_image("other.reg.io/foo/bar:1", &bindings).unwrap();
         assert_eq!(m4.0, "default.reg.io");
         assert_eq!(m4.1, "u-def");
+    }
+
+    #[test]
+    fn test_image_profile_to_plan_parses_slots_and_explicit_pull() {
+        let empty = serde_json::json!({});
+        let (plan_empty, explicit_empty) = super::image_profile_to_plan(&empty);
+        assert!(!explicit_empty);
+        assert_eq!(plan_empty.pull_policy, crate::clients::docker::ImagePullPolicy::IfNotPresent);
+        assert_eq!(plan_empty.image_auth_policy, crate::clients::docker::ImageAuthPolicy::AutoByDomain);
+
+        let full = serde_json::json!({
+            "image_auth_policy": "explicit",
+            "pull_policy": "never",
+            "kaniko_image": "harbor.corp/ci/kaniko:v1.23.2-debug",
+            "helm_image": "harbor.corp/ci/helm:3.16.4",
+            "default_runtime_image": "harbor.corp/base/alpine:3.20",
+            "registry_mirrors": {
+                "docker.io": "harbor.corp/dockerhub-cache"
+            }
+        });
+        let (plan_full, explicit_full) = super::image_profile_to_plan(&full);
+        assert!(explicit_full);
+        assert_eq!(plan_full.image_auth_policy, crate::clients::docker::ImageAuthPolicy::Explicit);
+        assert_eq!(plan_full.pull_policy, crate::clients::docker::ImagePullPolicy::Never);
+        assert_eq!(plan_full.kaniko_image.as_deref(), Some("harbor.corp/ci/kaniko:v1.23.2-debug"));
+        assert_eq!(plan_full.helm_image.as_deref(), Some("harbor.corp/ci/helm:3.16.4"));
+        assert_eq!(plan_full.default_runtime_image.as_deref(), Some("harbor.corp/base/alpine:3.20"));
+        assert_eq!(
+            plan_full.registry_mirrors.get("docker.io").map(String::as_str),
+            Some("harbor.corp/dockerhub-cache")
+        );
+    }
+
+    #[test]
+    fn test_local_config_auth_context_isolates_and_cleans_up() {
+        let dir_path = {
+            let ctx = crate::clients::docker::DockerAuthContext::from_material(
+                crate::clients::docker::DockerAuthMaterial::LocalConfig,
+            )
+            .expect("local config auth context");
+            let mut cmd = tokio::process::Command::new("echo");
+            ctx.apply_to_command(&mut cmd);
+            let envs: Vec<_> = cmd.as_std().get_envs().collect();
+            let docker_cfg = envs
+                .iter()
+                .find(|(k, _)| *k == "DOCKER_CONFIG")
+                .and_then(|(_, v)| v.map(|p| std::path::PathBuf::from(p)))
+                .expect("DOCKER_CONFIG env var should be set");
+            assert!(docker_cfg.exists());
+            docker_cfg
+        };
+        assert!(!dir_path.exists(), "temp DOCKER_CONFIG dir should be removed on Drop");
     }
 }

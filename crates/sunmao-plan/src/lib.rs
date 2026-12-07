@@ -4,6 +4,9 @@
 
 use std::collections::HashMap;
 
+pub mod image;
+pub use image::*;
+
 /// 执行环境种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvKind {

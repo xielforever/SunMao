@@ -13,13 +13,18 @@ use sunmao_engine::clients::kubernetes::KubeClient;
 use uuid::Uuid;
 
 use crate::app_state::AppState;
+use crate::handlers::registry_probe::{
+    append_registry_login_checks, fetch_env_registries_map, sync_env_registries,
+    validate_registry_bindings,
+};
 use crate::middleware::audit::log_audit;
 use crate::middleware::auth::AuthUser;
 use crate::middleware::rbac::require_global;
 use sunmao_shared::dto::{
     CreateExecutionEnvironmentRequest, EnvDiagnosticCheck, EnvDiagnostics,
-    ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse, TestExecutionEnvironmentRequest,
-    TestExecutionEnvironmentResponse, UpdateExecutionEnvironmentRequest,
+    EnvRegistryBindingResponse, ExecutionCapabilitiesResponse, ExecutionEnvironmentResponse,
+    TestExecutionEnvironmentRequest, TestExecutionEnvironmentResponse,
+    UpdateExecutionEnvironmentRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::ExecutionEnvironment;
@@ -31,15 +36,17 @@ pub struct DeleteEnvQuery {
 }
 
 const ENV_MODEL_COLS: &str = "id, name, kind, description, docker_host, auth_mode, runtime_adapter, detected_runtime, \
-    credential_id, k8s_namespace, enabled, is_default, last_tested_at, last_test_ok, \
-    last_test_message, last_test_details, created_at, updated_at";
+    credential_id, default_registry_credential_id, image_profile, k8s_namespace, enabled, is_default, \
+    last_tested_at, last_test_ok, last_test_message, last_test_details, created_at, updated_at";
 
 const ENV_SELECT_SQL: &str = "SELECT e.id, e.name, e.kind, e.description, e.docker_host, e.auth_mode, \
-    e.runtime_adapter, e.detected_runtime, e.credential_id, c.name AS credential_name, e.k8s_namespace, \
-    e.enabled, e.is_default, e.last_tested_at, e.last_test_ok, e.last_test_message, \
-    e.last_test_details, e.created_at, e.updated_at \
+    e.runtime_adapter, e.detected_runtime, e.credential_id, c.name AS credential_name, \
+    e.default_registry_credential_id, rc.name AS default_registry_credential_name, \
+    e.image_profile, e.k8s_namespace, e.enabled, e.is_default, e.last_tested_at, e.last_test_ok, \
+    e.last_test_message, e.last_test_details, e.created_at, e.updated_at \
     FROM execution_environments e \
-    LEFT JOIN credentials c ON c.id = e.credential_id";
+    LEFT JOIN credentials c ON c.id = e.credential_id \
+    LEFT JOIN credentials rc ON rc.id = e.default_registry_credential_id";
 
 #[derive(sqlx::FromRow)]
 struct EnvJoinRow {
@@ -53,6 +60,9 @@ struct EnvJoinRow {
     detected_runtime: Option<String>,
     credential_id: Option<Uuid>,
     credential_name: Option<String>,
+    default_registry_credential_id: Option<Uuid>,
+    default_registry_credential_name: Option<String>,
+    image_profile: serde_json::Value,
     k8s_namespace: Option<String>,
     enabled: bool,
     is_default: bool,
@@ -64,7 +74,10 @@ struct EnvJoinRow {
     updated_at: chrono::DateTime<chrono::Utc>,
 }
 
-fn row_to_response(r: EnvJoinRow) -> ExecutionEnvironmentResponse {
+fn row_to_response(
+    r: EnvJoinRow,
+    registries: Vec<EnvRegistryBindingResponse>,
+) -> ExecutionEnvironmentResponse {
     ExecutionEnvironmentResponse {
         id: r.id,
         name: r.name,
@@ -76,6 +89,10 @@ fn row_to_response(r: EnvJoinRow) -> ExecutionEnvironmentResponse {
         detected_runtime: r.detected_runtime,
         credential_id: r.credential_id,
         credential_name: r.credential_name,
+        default_registry_credential_id: r.default_registry_credential_id,
+        default_registry_credential_name: r.default_registry_credential_name,
+        registries,
+        image_profile: r.image_profile,
         k8s_namespace: r.k8s_namespace,
         enabled: r.enabled,
         is_default: r.is_default,
@@ -241,7 +258,17 @@ pub async fn list(
         .fetch_all(&state.db)
         .await?;
 
-    Ok(Json(rows.into_iter().map(row_to_response).collect()))
+    let env_ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    let mut reg_map = fetch_env_registries_map(&state.db, &env_ids).await?;
+
+    Ok(Json(
+        rows.into_iter()
+            .map(|r| {
+                let regs = reg_map.remove(&r.id).unwrap_or_default();
+                row_to_response(r, regs)
+            })
+            .collect(),
+    ))
 }
 
 async fn clear_tier_default(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, kind: &str) -> AppResult<()> {
@@ -267,7 +294,9 @@ async fn fetch_one_response(db: &sqlx::PgPool, id: Uuid) -> AppResult<ExecutionE
         .bind(id)
         .fetch_one(db)
         .await?;
-    Ok(row_to_response(row))
+    let mut reg_map = fetch_env_registries_map(db, &[id]).await?;
+    let regs = reg_map.remove(&id).unwrap_or_default();
+    Ok(row_to_response(row, regs))
 }
 
 /// POST /api/execution-environments
@@ -295,37 +324,54 @@ pub async fn create(
         )
         .await?;
 
+    let normalized_registries = validate_registry_bindings(
+        &state.db,
+        req.default_registry_credential_id,
+        &req.registries,
+    )
+    .await?;
+    let image_profile = req
+        .image_profile
+        .unwrap_or_else(|| serde_json::json!({}));
+
     let mut tx = state.db.begin().await?;
     if req.is_default {
         clear_tier_default(&mut tx, &req.kind).await?;
     }
     let insert_sql = format!(
         "INSERT INTO execution_environments \
-             (name, kind, description, docker_host, auth_mode, runtime_adapter, credential_id, k8s_namespace, enabled, is_default) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
+             (name, kind, description, docker_host, auth_mode, runtime_adapter, credential_id, \
+              default_registry_credential_id, image_profile, k8s_namespace, enabled, is_default) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) \
          RETURNING {ENV_MODEL_COLS}"
     );
     let inserted: ExecutionEnvironment = sqlx::query_as(&insert_sql)
-    .bind(name)
-    .bind(&req.kind)
-    .bind(req.description.trim())
-    .bind(&docker_host)
-    .bind(&auth_mode)
-    .bind(&runtime_adapter)
-    .bind(credential_id)
-    .bind(&k8s_namespace)
-    .bind(req.enabled)
-    .bind(req.is_default)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|err| {
-        if let Some(db_err) = err.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return AppError::Conflict(format!("execution environment '{name}' already exists"));
+        .bind(name)
+        .bind(&req.kind)
+        .bind(req.description.trim())
+        .bind(&docker_host)
+        .bind(&auth_mode)
+        .bind(&runtime_adapter)
+        .bind(credential_id)
+        .bind(req.default_registry_credential_id)
+        .bind(&image_profile)
+        .bind(&k8s_namespace)
+        .bind(req.enabled)
+        .bind(req.is_default)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let Some(db_err) = err.as_database_error() {
+                if db_err.code().as_deref() == Some("23505") {
+                    return AppError::Conflict(format!("execution environment '{name}' already exists"));
+                }
             }
-        }
-        AppError::from(err)
-    })?;
+            AppError::from(err)
+        })?;
+
+    if !normalized_registries.is_empty() {
+        sync_env_registries(&mut tx, inserted.id, &normalized_registries).await?;
+    }
     tx.commit().await?;
 
     let actor = auth
@@ -344,6 +390,7 @@ pub async fn create(
     Ok((StatusCode::CREATED, Json(fetch_one_response(&state.db, inserted.id).await?)))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connection_config_changed(
     existing: &ExecutionEnvironment,
     new_kind: &str,
@@ -351,6 +398,9 @@ fn connection_config_changed(
     auth_mode: &str,
     runtime_adapter: &str,
     credential_id: Option<Uuid>,
+    default_registry_credential_id: Option<Uuid>,
+    image_profile: &serde_json::Value,
+    registries_changed: bool,
     k8s_namespace: &Option<String>,
 ) -> bool {
     existing.kind != new_kind
@@ -358,6 +408,9 @@ fn connection_config_changed(
         || existing.auth_mode != auth_mode
         || existing.runtime_adapter != runtime_adapter
         || existing.credential_id != credential_id
+        || existing.default_registry_credential_id != default_registry_credential_id
+        || existing.image_profile != *image_profile
+        || registries_changed
         || existing.k8s_namespace != *k8s_namespace
 }
 
@@ -374,10 +427,10 @@ pub async fn update(
         "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
     );
     let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
 
     let new_name = req
         .name
@@ -397,6 +450,15 @@ pub async fn update(
         .runtime_adapter
         .unwrap_or_else(|| existing.runtime_adapter.clone());
     let new_cred_in = req.credential_id.or(existing.credential_id);
+    let new_default_reg_id = if req.clear_default_registry {
+        None
+    } else {
+        req.default_registry_credential_id
+            .or(existing.default_registry_credential_id)
+    };
+    let new_image_profile = req
+        .image_profile
+        .unwrap_or_else(|| existing.image_profile.clone());
     let new_ns_in = req.k8s_namespace.or_else(|| existing.k8s_namespace.clone());
     let new_enabled = req.enabled.unwrap_or(existing.enabled);
     let new_is_default = req.is_default.unwrap_or(existing.is_default);
@@ -413,6 +475,15 @@ pub async fn update(
         )
         .await?;
 
+    let normalized_registries = if let Some(ref regs) = req.registries {
+        Some(validate_registry_bindings(&state.db, new_default_reg_id, regs).await?)
+    } else {
+        validate_registry_bindings(&state.db, new_default_reg_id, &[]).await?;
+        None
+    };
+
+    let registries_changed = normalized_registries.is_some();
+
     let reset_probe = connection_config_changed(
         &existing,
         &new_kind,
@@ -420,6 +491,9 @@ pub async fn update(
         &auth_mode,
         &runtime_adapter,
         credential_id,
+        new_default_reg_id,
+        &new_image_profile,
+        registries_changed,
         &k8s_namespace,
     );
 
@@ -430,38 +504,46 @@ pub async fn update(
     let update_sql = if reset_probe {
         "UPDATE execution_environments \
          SET name = $2, kind = $3, description = $4, docker_host = $5, auth_mode = $6, \
-             runtime_adapter = $7, credential_id = $8, k8s_namespace = $9, enabled = $10, is_default = $11, \
+             runtime_adapter = $7, credential_id = $8, default_registry_credential_id = $9, \
+             image_profile = $10, k8s_namespace = $11, enabled = $12, is_default = $13, \
              detected_runtime = NULL, last_tested_at = NULL, last_test_ok = NULL, \
              last_test_message = NULL, last_test_details = NULL, updated_at = now() \
          WHERE id = $1"
     } else {
         "UPDATE execution_environments \
          SET name = $2, kind = $3, description = $4, docker_host = $5, auth_mode = $6, \
-             runtime_adapter = $7, credential_id = $8, k8s_namespace = $9, enabled = $10, is_default = $11, updated_at = now() \
+             runtime_adapter = $7, credential_id = $8, default_registry_credential_id = $9, \
+             image_profile = $10, k8s_namespace = $11, enabled = $12, is_default = $13, updated_at = now() \
          WHERE id = $1"
     };
     sqlx::query(update_sql)
-    .bind(id)
-    .bind(&new_name)
-    .bind(&new_kind)
-    .bind(&new_desc)
-    .bind(&docker_host)
-    .bind(&auth_mode)
-    .bind(&runtime_adapter)
-    .bind(credential_id)
-    .bind(&k8s_namespace)
-    .bind(new_enabled)
-    .bind(new_is_default)
-    .execute(&mut *tx)
-    .await
-    .map_err(|err| {
-        if let Some(db_err) = err.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return AppError::Conflict(format!("execution environment '{new_name}' already exists"));
+        .bind(id)
+        .bind(&new_name)
+        .bind(&new_kind)
+        .bind(&new_desc)
+        .bind(&docker_host)
+        .bind(&auth_mode)
+        .bind(&runtime_adapter)
+        .bind(credential_id)
+        .bind(new_default_reg_id)
+        .bind(&new_image_profile)
+        .bind(&k8s_namespace)
+        .bind(new_enabled)
+        .bind(new_is_default)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| {
+            if let Some(db_err) = err.as_database_error() {
+                if db_err.code().as_deref() == Some("23505") {
+                    return AppError::Conflict(format!("execution environment '{new_name}' already exists"));
+                }
             }
-        }
-        AppError::from(err)
-    })?;
+            AppError::from(err)
+        })?;
+
+    if let Some(ref regs) = normalized_registries {
+        sync_env_registries(&mut tx, id, regs).await?;
+    }
     tx.commit().await?;
 
     let actor = auth
@@ -788,7 +870,14 @@ pub async fn test_draft(
 ) -> AppResult<Json<TestExecutionEnvironmentResponse>> {
     require_global(auth.as_ref().map(|e| &e.0), "environment.manage")?;
 
-    let result = run_connectivity_probe(
+    let normalized_regs = validate_registry_bindings(
+        &state.db,
+        req.default_registry_credential_id,
+        &req.registries,
+    )
+    .await?;
+
+    let mut result = run_connectivity_probe(
         &state,
         &req.kind,
         req.docker_host.as_deref(),
@@ -798,6 +887,16 @@ pub async fn test_draft(
         req.k8s_namespace.as_deref(),
     )
     .await?;
+
+    let reg_ids: Vec<Uuid> = normalized_regs.iter().map(|r| r.credential_id).collect();
+    append_registry_login_checks(
+        &state.db,
+        &mut result,
+        req.default_registry_credential_id,
+        &reg_ids,
+    )
+    .await;
+
     Ok(Json(result))
 }
 
@@ -813,12 +912,12 @@ pub async fn test_existing(
         "SELECT {ENV_MODEL_COLS} FROM execution_environments WHERE id = $1"
     );
     let existing: ExecutionEnvironment = sqlx::query_as(&select_sql)
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| AppError::NotFound(format!("execution environment {id} not found")))?;
 
-    let result = run_connectivity_probe(
+    let mut result = run_connectivity_probe(
         &state,
         &existing.kind,
         existing.docker_host.as_deref(),
@@ -828,6 +927,19 @@ pub async fn test_existing(
         existing.k8s_namespace.as_deref(),
     )
     .await?;
+
+    let reg_map = fetch_env_registries_map(&state.db, &[id]).await?;
+    let reg_ids: Vec<Uuid> = reg_map
+        .get(&id)
+        .map(|items| items.iter().map(|i| i.credential_id).collect())
+        .unwrap_or_default();
+    append_registry_login_checks(
+        &state.db,
+        &mut result,
+        existing.default_registry_credential_id,
+        &reg_ids,
+    )
+    .await;
 
     let detected_runtime = result
         .diagnostics
@@ -936,6 +1048,7 @@ mod tests {
         let now = chrono::Utc::now();
         let cred_a = Uuid::new_v4();
         let cred_b = Uuid::new_v4();
+        let reg_a = Uuid::new_v4();
         let existing = ExecutionEnvironment {
             id: Uuid::new_v4(),
             name: "edge-docker".to_string(),
@@ -946,6 +1059,8 @@ mod tests {
             runtime_adapter: "auto".to_string(),
             detected_runtime: Some("podman 4.9.3".to_string()),
             credential_id: Some(cred_a),
+            default_registry_credential_id: Some(reg_a),
+            image_profile: serde_json::json!({}),
             k8s_namespace: None,
             enabled: true,
             is_default: false,
@@ -956,6 +1071,7 @@ mod tests {
             created_at: now,
             updated_at: now,
         };
+        let empty_profile = serde_json::json!({});
 
         // Metadata-only changes must keep cached probe diagnostics
         assert!(!connection_config_changed(
@@ -965,10 +1081,13 @@ mod tests {
             "ssh",
             "auto",
             Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
 
-        // Any connection field change must invalidate cached probe diagnostics
+        // Any connection or registry/profile change must invalidate cached probe diagnostics
         assert!(connection_config_changed(
             &existing,
             "kubernetes",
@@ -976,6 +1095,9 @@ mod tests {
             "ssh",
             "auto",
             Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
         assert!(connection_config_changed(
@@ -985,6 +1107,9 @@ mod tests {
             "ssh",
             "auto",
             Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
         assert!(connection_config_changed(
@@ -994,6 +1119,9 @@ mod tests {
             "tls",
             "auto",
             Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
         assert!(connection_config_changed(
@@ -1003,6 +1131,9 @@ mod tests {
             "ssh",
             "ssh_cli_podman",
             Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
         assert!(connection_config_changed(
@@ -1012,6 +1143,9 @@ mod tests {
             "ssh",
             "auto",
             Some(cred_b),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &None,
         ));
         assert!(connection_config_changed(
@@ -1021,6 +1155,33 @@ mod tests {
             "ssh",
             "auto",
             Some(cred_a),
+            None,
+            &empty_profile,
+            false,
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            true,
+            &None,
+        ));
+        assert!(connection_config_changed(
+            &existing,
+            "remote_docker",
+            &Some("ssh://root@10.0.0.2".to_string()),
+            "ssh",
+            "auto",
+            Some(cred_a),
+            Some(reg_a),
+            &empty_profile,
+            false,
             &Some("prod".to_string()),
         ));
     }

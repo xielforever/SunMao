@@ -34,7 +34,7 @@ import ProjectFormModal from '../components/ProjectFormModal';
 import ProjectPermissionsPanel from '../components/ProjectPermissionsPanel';
 import ProjectSchedulesPanel from '../components/ProjectSchedulesPanel';
 import LastBuildCell from '../components/LastBuildCell';
-import { tokens } from '../theme';
+import { tintStyle, tokens } from '../theme';
 import type { Pipeline, ParamDef } from '../types';
 import dayjs from 'dayjs';
 
@@ -149,7 +149,6 @@ const PipelineDetail: React.FC = () => {
           key={p.name}
           name={p.name}
           label={p.name}
-          tooltip={p.description}
           extra={p.description}
           valuePropName="checked"
           getValueFromEvent={(checked: boolean) => String(checked)}
@@ -165,7 +164,6 @@ const PipelineDetail: React.FC = () => {
           key={p.name}
           name={p.name}
           label={p.name}
-          tooltip={p.description}
           extra={p.description}
           rules={p.required ? [{ required: true, message: `${p.name} 必填` }] : undefined}
         >
@@ -178,7 +176,6 @@ const PipelineDetail: React.FC = () => {
         key={p.name}
         name={p.name}
         label={p.name}
-        tooltip={p.description}
         extra={p.description}
         rules={p.required ? [{ required: true, message: `${p.name} 必填` }] : undefined}
       >
@@ -217,22 +214,33 @@ const PipelineDetail: React.FC = () => {
       dataIndex: 'name',
       key: 'name',
       render: (name: string, record: Pipeline) => (
-        <Link to={`/pipelines/${record.id}/builds`} style={{ fontWeight: 500 }}>
-          {name}
-        </Link>
+        <Tooltip title={name}>
+          <Link
+            to={`/pipelines/${record.id}/builds`}
+            style={{
+              display: 'block',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+              fontWeight: 500,
+            }}
+          >
+            {name}
+          </Link>
+        </Tooltip>
       ),
     },
     {
       title: '最近构建',
       key: 'last_build',
-      width: 180,
+      width: 175,
       render: (_: unknown, record: Pipeline) => <LastBuildCell build={record.last_build} />,
     },
     {
       title: '版本',
       dataIndex: 'version',
       key: 'version',
-      width: 70,
+      width: 68,
       onHeaderCell: noWrapCell,
       onCell: noWrapCell,
       render: (v: number) => <span className="sm-mono">{v}</span>,
@@ -240,7 +248,7 @@ const PipelineDetail: React.FC = () => {
     {
       title: '步骤',
       key: 'steps',
-      width: 70,
+      width: 68,
       onHeaderCell: noWrapCell,
       onCell: noWrapCell,
       render: (_: unknown, record: Pipeline) => record.definition?.steps?.length ?? 0,
@@ -249,7 +257,7 @@ const PipelineDetail: React.FC = () => {
       title: '更新时间',
       dataIndex: 'updated_at',
       key: 'updated_at',
-      width: 160,
+      width: 150,
       onHeaderCell: noWrapCell,
       onCell: noWrapCell,
       render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
@@ -257,8 +265,7 @@ const PipelineDetail: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      fixed: 'right' as const,
-      width: showEditInline ? 240 : 190,
+      width: showEditInline ? 236 : 186,
       render: (_: unknown, record: Pipeline) => {
         const moreItems: MenuProps['items'] = [
           ...(!showEditInline && canManagePipeline
@@ -283,7 +290,7 @@ const PipelineDetail: React.FC = () => {
         ];
 
         return (
-          <Space size="small">
+          <Space size={4}>
             {canTriggerBuild && (
               <Button
                 size="small"
@@ -380,10 +387,12 @@ const PipelineDetail: React.FC = () => {
             </div>
             <Space size={4} style={{ flex: 'none' }}>
               <Typography.Text type="secondary">默认分支</Typography.Text>
-              <Tag style={{ margin: 0 }}>{project.default_branch}</Tag>
+              <Tag bordered={false} style={{ ...tintStyle('gray'), margin: 0 }}>
+                {project.default_branch}
+              </Tag>
             </Space>
             {project.credential_id && (
-              <Tag color="blue" style={{ margin: 0 }}>
+              <Tag bordered={false} style={{ ...tintStyle('blue'), margin: 0 }}>
                 已关联凭证
               </Tag>
             )}
@@ -432,7 +441,8 @@ const PipelineDetail: React.FC = () => {
             <Card className="sm-glass" size="small">
               <Table
                 rowKey="id"
-                scroll={{ x: 'max-content' }}
+                tableLayout="fixed"
+                scroll={{ x: 860 }}
                 columns={columns}
                 dataSource={filteredPipelines}
                 loading={isLoading}
@@ -457,6 +467,7 @@ const PipelineDetail: React.FC = () => {
                   current: page,
                   pageSize: 20,
                   total: pipelinesData?.total ?? 0,
+                  hideOnSinglePage: true,
                   onChange: (p) => setPage(p),
                   showTotal: (t) => `共 ${t} 条`,
                 }}

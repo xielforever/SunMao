@@ -25,7 +25,7 @@ import {
   triggerSchedule,
 } from '../api/schedules';
 import type { Pipeline, PipelineSchedule } from '../types';
-import { palette } from '../theme';
+import { palette, tintStyle } from '../theme';
 import dayjs from 'dayjs';
 
 interface ProjectSchedulesPanelProps {
@@ -162,11 +162,13 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '任务名称',
       dataIndex: 'name',
       key: 'name',
-      width: 150,
+      width: 145,
       render: (v: string) => (
-        <Space size={6}>
-          <ClockCircleOutlined style={{ color: palette.primary }} />
-          <span>{v}</span>
+        <Space size={6} style={{ maxWidth: '100%' }}>
+          <ClockCircleOutlined style={{ color: palette.primary, flex: 'none' }} />
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: 105 }}>
+            {v}
+          </Typography.Text>
         </Space>
       ),
     },
@@ -174,14 +176,17 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '关联管道',
       dataIndex: 'pipeline_name',
       key: 'pipeline_name',
-      width: 160,
-      render: (name: string | null | undefined, r: PipelineSchedule) =>
-        name || r.pipeline_id.slice(0, 8),
+      width: 145,
+      render: (name: string | null | undefined, r: PipelineSchedule) => (
+        <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {name || r.pipeline_id.slice(0, 8)}
+        </Typography.Text>
+      ),
     },
     {
       title: 'Cron / 时区',
       key: 'cron',
-      width: 210,
+      width: 175,
       render: (_: unknown, r: PipelineSchedule) => (
         <div>
           <Typography.Text code>{r.cron_expr}</Typography.Text>
@@ -193,25 +198,30 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '目标分支',
       dataIndex: 'branch',
       key: 'branch',
-      width: 120,
-      render: (b: string) => <Tag>{b || '默认分支'}</Tag>,
+      width: 105,
+      render: (b: string) => (
+        <Tag bordered={false} style={{ ...tintStyle('gray'), maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {b || '默认分支'}
+        </Tag>
+      ),
     },
     {
       title: '下次执行',
       dataIndex: 'next_run_at',
       key: 'next_run_at',
-      width: 170,
-      render: (v: string | null) => (v ? dayjs(v).format('YYYY-MM-DD HH:mm:ss') : '-'),
+      width: 145,
+      render: (v: string | null) =>
+        v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm:ss')}</span> : '-',
     },
     {
       title: '最近执行',
       key: 'last_run',
-      width: 200,
+      width: 145,
       render: (_: unknown, r: PipelineSchedule) =>
         r.last_run_at ? (
           <Space size={6}>
-            <span>{dayjs(r.last_run_at).format('MM-DD HH:mm')}</span>
-            {r.last_build_id && <Link to={`/builds/${r.last_build_id}`}>查看构建</Link>}
+            <span style={{ whiteSpace: 'nowrap' }}>{dayjs(r.last_run_at).format('MM-DD HH:mm')}</span>
+            {r.last_build_id && <Link to={`/builds/${r.last_build_id}`}>构建</Link>}
           </Space>
         ) : (
           '-'
@@ -221,7 +231,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '启用',
       dataIndex: 'enabled',
       key: 'enabled',
-      width: 80,
+      width: 68,
       render: (enabled: boolean, r: PipelineSchedule) => (
         <Switch
           size="small"
@@ -236,7 +246,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       key: 'actions',
       width: 210,
       render: (_: unknown, r: PipelineSchedule) => (
-        <Space>
+        <Space size={4}>
           {canTriggerBuild && (
             <Button
               size="small"
@@ -244,7 +254,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
               loading={triggerMut.isPending}
               onClick={() => triggerMut.mutate(r.id)}
             >
-              立即执行
+              执行
             </Button>
           )}
           {canManagePipeline && (
@@ -266,7 +276,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
         <Typography.Text type="secondary">
           支持标准 5 段/6 段 Cron 与 IANA 时区，按期自动触发构建。
         </Typography.Text>
@@ -285,11 +295,17 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       <Card className="sm-glass" size="small">
         <Table
           rowKey="id"
-          scroll={{ x: 'max-content' }}
+          tableLayout="fixed"
+          scroll={{ x: 960 }}
           columns={columns}
           dataSource={schedules ?? []}
           loading={isLoading}
-          pagination={false}
+          pagination={{
+            pageSize: 10,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            showTotal: (t) => `共 ${t} 条`,
+          }}
         />
       </Card>
 
@@ -322,7 +338,8 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
                 {CRON_PRESETS.map((p) => (
                   <Tag
                     key={p.value}
-                    style={{ cursor: 'pointer' }}
+                    bordered={false}
+                    style={{ ...tintStyle('blue'), cursor: 'pointer' }}
                     onClick={() => form.setFieldValue('cron_expr', p.value)}
                   >
                     {p.label}

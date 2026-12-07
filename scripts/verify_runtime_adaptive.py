@@ -45,6 +45,13 @@ def http_req(base: str, path: str, method: str = "GET", token: Optional[str] = N
         return err.code, err.read().decode("utf-8", "replace")
 
 
+def safe_delete(base: str, path: str, token: Optional[str] = None) -> None:
+    try:
+        http_req(base, path, method="DELETE", token=token)
+    except Exception as exc:
+        print(f"[WARN] cleanup DELETE {path} failed: {exc}", file=sys.stderr)
+
+
 def wait_http_200(base: str, path: str, timeout_secs: float = 20.0) -> str:
     deadline = time.time() + timeout_secs
     last_err = ""
@@ -186,12 +193,12 @@ def verify_ca1(base_url: str, token: str, repo_root: Path) -> str:
                 raise CheckFailure("GET 列表未返回更新后的 runtime_adapter")
         finally:
             for eid in list(created_env_ids):
-                http_req(base_url, f"/api/execution-environments/{eid}?force=true", method="DELETE", token=token)
+                safe_delete(base_url, f"/api/execution-environments/{eid}?force=true", token=token)
             created_env_ids.clear()
-            http_req(base_url, f"/api/credentials/{cred_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/credentials/{cred_id}", token=token)
     finally:
         for eid in created_env_ids:
-            http_req(base_url, f"/api/execution-environments/{eid}?force=true", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/execution-environments/{eid}?force=true", token=token)
 
     return "0017 LF OK; default='auto'; invalid rejected (400); ssh_cli_* create/PUT/GET & cleanup OK"
 
@@ -289,8 +296,8 @@ def verify_ca2(base_url: str, token: str, env_name: Optional[str]) -> str:
         return f"draft & persisted diagnostics verified (zero key leak){extra}"
     finally:
         if env_id:
-            http_req(base_url, f"/api/execution-environments/{env_id}?force=true", method="DELETE", token=token)
-        http_req(base_url, f"/api/credentials/{cred_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/execution-environments/{env_id}?force=true", token=token)
+        safe_delete(base_url, f"/api/credentials/{cred_id}", token=token)
 
 
 def fetch_build_logs(base_url: str, build_id: str, token: str) -> str:
@@ -316,9 +323,10 @@ def resolve_swr_credential_name(base_url: str, token: str) -> Optional[str]:
     if st != 200:
         return None
     items = json.loads(raw).get("items", [])
-    for c in items:
-        if c.get("scope") == "global" and c.get("cred_type") in ("swr_auth", "docker_registry"):
-            return c.get("name")
+    for preferred_type in ("swr_auth", "docker_registry"):
+        for c in items:
+            if c.get("scope") == "global" and c.get("cred_type") == preferred_type:
+                return c.get("name")
     return None
 
 
@@ -419,9 +427,9 @@ steps:
         )
     finally:
         if pipeline_id:
-            http_req(base_url, f"/api/pipelines/{pipeline_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/pipelines/{pipeline_id}", token=token)
         if project_id:
-            http_req(base_url, f"/api/projects/{project_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/projects/{project_id}", token=token)
 
 
 def verify_ca4(frontend_url: str) -> str:
@@ -474,7 +482,7 @@ def main() -> int:
     parser.add_argument("--env-name", default=None, help="目标容器主机执行环境名称（用于 ca3 及 ca2 实机探测）")
     parser.add_argument(
         "--image",
-        default="swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine",
+        default="nginx:alpine",
         help="ca3 测试部署镜像",
     )
     parser.add_argument(

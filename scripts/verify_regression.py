@@ -42,6 +42,7 @@ import verify_runtime_adaptive as vra  # noqa: E402
 CheckFailure = vra.CheckFailure
 http_req = vra.http_req
 wait_http_200 = vra.wait_http_200
+safe_delete = vra.safe_delete
 
 ALL_STAGES = ("local", "health", "i40", "i41", "i43", "i44", "ca1", "ca2", "ca3", "ca4")
 AUTH_REQUIRED_STAGES = {"i40", "i41", "i43", "i44", "ca1", "ca2", "ca3"}
@@ -342,9 +343,9 @@ def verify_i43(base_url: str, token: str) -> Tuple[str, str]:
         return "PASS", "users/options=200; global 403 & project matrix (read=200, delete=403) + cleanup OK"
     finally:
         if temp_project_id:
-            http_req(base_url, f"/api/projects/{temp_project_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/projects/{temp_project_id}", token=token)
         if temp_user_id:
-            http_req(base_url, f"/api/users/{temp_user_id}", method="DELETE", token=token)
+            safe_delete(base_url, f"/api/users/{temp_user_id}", token=token)
 
 
 def verify_i44(
@@ -426,7 +427,7 @@ def verify_i44(
             k8s_note = f"; external K8s probe ok (ns={k8s_namespace}, version={k8s_res.get('version')})"
         finally:
             if cred_id:
-                http_req(base_url, f"/api/credentials/{cred_id}", method="DELETE", token=token)
+                safe_delete(base_url, f"/api/credentials/{cred_id}", token=token)
 
     return (
         f"capabilities(k8s={caps['kubernetes']}, local_docker={caps['local_docker']}, "
@@ -482,7 +483,7 @@ def main() -> int:
     parser.add_argument("--env-name", default=None, help="目标容器主机执行环境名称（用于 ca2 实机探测与 ca3/#48）")
     parser.add_argument(
         "--image",
-        default="swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine",
+        default="nginx:alpine",
         help="ca3 测试部署镜像",
     )
     parser.add_argument(

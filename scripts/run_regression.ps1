@@ -1,4 +1,5 @@
-﻿<#
+﻿#!/usr/bin/env pwsh
+<#
 .SYNOPSIS
     SunMao 一键回归验收脚本（Windows PowerShell 5.1 兼容）
 .DESCRIPTION
@@ -14,7 +15,7 @@ param(
     [string]$FrontendUrl = "",
     [string]$Stage = "all",
     [string]$EnvName = "",
-    [string]$Image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine",
+    [string]$Image = "nginx:alpine",
     [string]$RegistryCredential = "",
     [string]$KubeconfigFile = "",
     [string]$K8sNamespace = "sunmao",

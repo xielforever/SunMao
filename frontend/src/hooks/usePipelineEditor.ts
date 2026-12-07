@@ -43,6 +43,11 @@ export function usePipelineEditor(initialYaml?: string) {
   const updateMeta = useCallback(<K extends keyof PipelineDef>(key: K, value: PipelineDef[K]) => {
     setPipelineDef(prev => {
       if (!prev) return prev;
+      if (value === undefined) {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
       return { ...prev, [key]: value };
     });
   }, []);

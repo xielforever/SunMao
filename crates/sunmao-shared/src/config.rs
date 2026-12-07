@@ -171,6 +171,10 @@ pub struct ExecutorConfig {
     #[serde(default)]
     pub helm_images: HashMap<String, String>,
 
+    /// 默认 Shell 执行镜像（当步骤、流水线和环境均未指定时回退，支持 Nacos 热更新）
+    #[serde(default = "default_shell_image")]
+    pub default_shell_image: String,
+
     /// Host 档遇到显式 shell.image 时是否严格拦截（默认 false：仅打印告警并继续）
     #[serde(default)]
     pub strict_image_runtime: bool,
@@ -209,9 +213,14 @@ impl Default for ExecutorConfig {
             image_pull_secret: String::new(),
             helm_image: default_helm_image(),
             helm_images: HashMap::new(),
+            default_shell_image: default_shell_image(),
             strict_image_runtime: false,
         }
     }
+}
+
+fn default_shell_image() -> String {
+    "alpine:3.19".to_string()
 }
 
 fn default_helm_image() -> String {

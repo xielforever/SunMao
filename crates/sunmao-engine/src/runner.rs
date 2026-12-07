@@ -34,6 +34,40 @@ struct MainLoopOutcome {
 struct PipelineRunSettings {
     environment: Option<String>,
     strict_image_runtime: bool,
+    default_image: Option<String>,
+}
+
+fn resolve_shell_raw_image(
+    step_image: Option<&str>,
+    pipeline_default_image: Option<&str>,
+    env_default_runtime_image: Option<&str>,
+    env_default_build_image: Option<&str>,
+    executor_default_shell_image: &str,
+) -> (String, &'static str) {
+    let pick = |opt: Option<&str>| {
+        opt.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(img) = pick(step_image) {
+        return (img, "step.image");
+    }
+    if let Some(img) = pick(pipeline_default_image) {
+        return (img, "pipeline.default_image");
+    }
+    if let Some(img) = pick(env_default_runtime_image) {
+        return (img, "env.default_runtime_image");
+    }
+    if let Some(img) = pick(env_default_build_image) {
+        return (img, "env.default_build_image");
+    }
+    let exec_trimmed = executor_default_shell_image.trim();
+    let final_img = if exec_trimmed.is_empty() {
+        "alpine:3.19".to_string()
+    } else {
+        exec_trimmed.to_string()
+    };
+    (final_img, "executor.default_shell_image")
 }
 
 fn evaluate_host_shell_image(
@@ -282,6 +316,7 @@ impl PipelineRunner {
         let run_settings = PipelineRunSettings {
             environment: pipeline_def.environment.clone(),
             strict_image_runtime: pipeline_def.strict_image_runtime,
+            default_image: pipeline_def.default_image.clone(),
         };
 
         // 执行主步骤（带可选硬性超时保护，避免忽略 cancel_rx 的步骤永久阻塞）
@@ -1738,6 +1773,12 @@ impl PipelineRunner {
                     .map(|s| substitute_env(s, env))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let pipeline_default_image = run_settings
+                    .default_image
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 let kubeconfig = match kubeconfig_credential
                     .as_deref()
                     .map(|s| substitute_env(s, env))
@@ -1770,7 +1811,8 @@ impl PipelineRunner {
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
                     let effective_strict = run_settings.strict_image_runtime || self.executor_config.strict_image_runtime;
-                    match evaluate_host_shell_image(step_image.as_deref(), effective_strict) {
+                    let explicit_host_img = step_image.as_deref().or(pipeline_default_image.as_deref());
+                    match evaluate_host_shell_image(explicit_host_img, effective_strict) {
                         Ok(Some(warn_line)) => log.append(&warn_line),
                         Ok(None) => {}
                         Err(msg) => {
@@ -1809,10 +1851,13 @@ impl PipelineRunner {
                 let env_ctx = self
                     .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
                     .await?;
-                let raw_image = step_image
-                    .or_else(|| env_ctx.profile.default_runtime_image.clone())
-                    .or_else(|| env_ctx.profile.default_build_image.clone())
-                    .unwrap_or_else(|| "alpine:3.19".to_string());
+                let (raw_image, image_source) = resolve_shell_raw_image(
+                    step_image.as_deref(),
+                    pipeline_default_image.as_deref(),
+                    env_ctx.profile.default_runtime_image.as_deref(),
+                    env_ctx.profile.default_build_image.as_deref(),
+                    &self.executor_config.default_shell_image,
+                );
                 let img_res = self
                     .resolve_step_image(
                         build_id,
@@ -1824,7 +1869,11 @@ impl PipelineRunner {
                         None,
                     )
                     .await?;
-                log.append(&format!("[shell] {}\n", img_res.resolved.log_line()));
+                log.append(&format!(
+                    "[shell] image_source={} {}\n",
+                    image_source,
+                    img_res.resolved.log_line()
+                ));
 
                 let (ext_cred_id, ext_namespace, env_name) = match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
@@ -3976,6 +4025,87 @@ mod host_shell_tests {
         assert_eq!(
             super::substitute_env("reg-${CRED_ENV}", &env),
             "reg-prod"
+        );
+    }
+
+    #[test]
+    fn test_resolve_shell_raw_image_four_level_priority_and_profile_rewrite() {
+        // 1. step.image wins over all lower tiers
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                Some("  golang:1.22 "),
+                Some("node:22-alpine"),
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("golang:1.22".to_string(), "step.image")
+        );
+        // 2. pipeline.default_image wins over env defaults
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                Some("   "),
+                Some("node:22-alpine"),
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("node:22-alpine".to_string(), "pipeline.default_image")
+        );
+        // 3. env.default_runtime_image wins over env.default_build_image
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                None,
+                None,
+                Some("python:3.12"),
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("python:3.12".to_string(), "env.default_runtime_image")
+        );
+        // 4. env.default_build_image wins over executor default
+        assert_eq!(
+            super::resolve_shell_raw_image(
+                None,
+                None,
+                None,
+                Some("busybox:1.36"),
+                "ubuntu:24.04",
+            ),
+            ("busybox:1.36".to_string(), "env.default_build_image")
+        );
+        // 5. executor.default_shell_image wins over hardcoded fallback
+        assert_eq!(
+            super::resolve_shell_raw_image(None, None, None, None, "ubuntu:24.04"),
+            ("ubuntu:24.04".to_string(), "executor.default_shell_image")
+        );
+        // 6. blank executor default falls back to alpine:3.19
+        assert_eq!(
+            super::resolve_shell_raw_image(None, None, None, None, "  "),
+            ("alpine:3.19".to_string(), "executor.default_shell_image")
+        );
+
+        // Integration check with alias + mirror rewrite
+        let (raw, src) = super::resolve_shell_raw_image(
+            None,
+            Some("node-lts"),
+            Some("ignored-env-default:1.0"),
+            None,
+            "alpine:3.19",
+        );
+        assert_eq!(src, "pipeline.default_image");
+        let mut profile = crate::clients::docker::ImageProfilePlan::default();
+        profile
+            .image_aliases
+            .insert("node-lts".to_string(), "docker.io/library/node:22-alpine".to_string());
+        profile
+            .registry_mirrors
+            .insert("docker.io".to_string(), "harbor.corp/cache".to_string());
+        let resolved = crate::clients::docker::resolve_image(&raw, None, None, &profile, &[])
+            .expect("alias + mirror rewrite");
+        assert_eq!(
+            resolved.effective_image,
+            "harbor.corp/cache/library/node:22-alpine"
         );
     }
 }

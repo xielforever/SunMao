@@ -96,6 +96,9 @@ pub struct PipelineDef {
     /// 执行环境名称。为空时使用已登记的默认环境。
     #[serde(default)]
     pub environment: Option<String>,
+    /// 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_image: Option<String>,
     /// Host 档遇到显式 shell.image 时是否严格拦截（默认 false：打印告警并继续）
     #[serde(default, skip_serializing_if = "is_false")]
     pub strict_image_runtime: bool,
@@ -1082,6 +1085,21 @@ impl PipelineDef {
         if let Some(0) = self.timeout_secs {
             return Err("pipeline timeout_secs must be >= 1".into());
         }
+        if let Some(raw_default_img) = self.default_image.as_deref() {
+            let trimmed = raw_default_img.trim();
+            if trimmed.is_empty() {
+                return Err("pipeline default_image cannot be empty".into());
+            }
+            if trimmed.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(c, ';' | '|' | '&' | '`' | '<' | '>' | '\'' | '"')
+            }) {
+                return Err(format!(
+                    "pipeline default_image '{}' contains invalid whitespace or shell metacharacters",
+                    trimmed
+                ));
+            }
+        }
         if self.steps.is_empty() {
             return Err("pipeline must have at least one step".into());
         }
@@ -1416,6 +1434,7 @@ impl PipelineDef {
     /// 递归提取流水线引用的全部容器镜像与 Helm OCI Chart（结合 `env` 与 `params.default` 做静态变量展开）
     pub fn referenced_image_specs(&self, defaults: &PipelineImageDefaults) -> Vec<PipelineImageSpec> {
         let vars = self.static_env_map();
+        let pipeline_default_image = Self::expand_opt_trimmed(self.default_image.as_deref(), &vars);
         let mut destinations = std::collections::HashSet::new();
         Self::collect_build_destinations(&self.steps, &vars, &mut destinations);
         if let Some(post) = &self.post {
@@ -1425,11 +1444,39 @@ impl PipelineDef {
         }
 
         let mut out = Vec::new();
-        Self::collect_step_images(&self.steps, &vars, &destinations, defaults, &mut out);
+        Self::collect_step_images(
+            &self.steps,
+            &vars,
+            pipeline_default_image.as_deref(),
+            &destinations,
+            defaults,
+            &mut out,
+        );
         if let Some(post) = &self.post {
-            Self::collect_step_images(&post.always, &vars, &destinations, defaults, &mut out);
-            Self::collect_step_images(&post.on_success, &vars, &destinations, defaults, &mut out);
-            Self::collect_step_images(&post.on_failure, &vars, &destinations, defaults, &mut out);
+            Self::collect_step_images(
+                &post.always,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
+            Self::collect_step_images(
+                &post.on_success,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
+            Self::collect_step_images(
+                &post.on_failure,
+                &vars,
+                pipeline_default_image.as_deref(),
+                &destinations,
+                defaults,
+                &mut out,
+            );
         }
         out
     }
@@ -1518,6 +1565,7 @@ impl PipelineDef {
     fn collect_step_images(
         steps: &[StepDef],
         vars: &HashMap<String, String>,
+        pipeline_default_image: Option<&str>,
         destinations: &std::collections::HashSet<String>,
         defaults: &PipelineImageDefaults,
         out: &mut Vec<PipelineImageSpec>,
@@ -1581,7 +1629,10 @@ impl PipelineDef {
                     let exp_img = Self::expand_opt_trimmed(image.as_deref(), vars);
                     let (raw_image, is_default_slot) = match exp_img {
                         Some(img) => (img, false),
-                        None => (defaults.default_shell_image.clone(), true),
+                        None => match pipeline_default_image {
+                            Some(def_img) => (def_img.to_string(), false),
+                            None => (defaults.default_shell_image.clone(), true),
+                        },
                     };
                     out.push(PipelineImageSpec {
                         step_name: name.clone(),
@@ -1694,11 +1745,32 @@ impl PipelineDef {
                     }
                 }
                 StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
-                    Self::collect_step_images(inner, vars, destinations, defaults, out);
+                    Self::collect_step_images(
+                        inner,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
                 }
                 StepDef::If { then_steps, else_steps, .. } => {
-                    Self::collect_step_images(then_steps, vars, destinations, defaults, out);
-                    Self::collect_step_images(else_steps, vars, destinations, defaults, out);
+                    Self::collect_step_images(
+                        then_steps,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
+                    Self::collect_step_images(
+                        else_steps,
+                        vars,
+                        pipeline_default_image,
+                        destinations,
+                        defaults,
+                        out,
+                    );
                 }
                 _ => {}
             }
@@ -1730,12 +1802,17 @@ impl Default for PipelineImageDefaults {
 
 impl From<&crate::config::ExecutorConfig> for PipelineImageDefaults {
     fn from(cfg: &crate::config::ExecutorConfig) -> Self {
+        let default_shell = if cfg.default_shell_image.trim().is_empty() {
+            "alpine:3.19".to_string()
+        } else {
+            cfg.default_shell_image.trim().to_string()
+        };
         Self {
             git_image: cfg.git_image.clone(),
             kaniko_image: cfg.kaniko_image.clone(),
             helm_image: cfg.helm_image.clone(),
             helm_images: cfg.helm_images.clone(),
-            default_shell_image: "alpine:3.19".to_string(),
+            default_shell_image: default_shell,
         }
     }
 }
@@ -2476,5 +2553,56 @@ env:
         let yaml_strict = format!("strict_image_runtime: true\n{}", yaml_alias);
         let p_strict = PipelineDef::from_yaml(&yaml_strict).unwrap();
         assert!(p_strict.strict_image_runtime);
+    }
+
+    #[test]
+    fn test_pipeline_default_image_inheritance_validation_and_executor_defaults() {
+        let yaml = r#"
+name: default-image-test
+default_image: ${BASE_REG}/node:22-alpine
+env:
+  BASE_REG: harbor.corp/base
+steps:
+  - type: shell
+    name: s1-inherit
+    script: node -v
+  - type: shell
+    name: s2-override
+    image: golang:1.22
+    script: go version
+post:
+  always:
+    - type: shell
+      name: s3-post-inherit
+      script: echo done
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        p.validate().unwrap();
+        assert_eq!(p.default_image.as_deref(), Some("${BASE_REG}/node:22-alpine"));
+
+        let mut cfg = crate::config::ExecutorConfig::default();
+        cfg.default_shell_image = "harbor.corp/base/alpine:3.20".to_string();
+        let defaults = PipelineImageDefaults::from(&cfg);
+        assert_eq!(defaults.default_shell_image, "harbor.corp/base/alpine:3.20");
+
+        let specs = p.referenced_image_specs(&defaults);
+        let s1 = specs.iter().find(|s| s.step_name == "s1-inherit").unwrap();
+        assert_eq!(s1.raw_image, "harbor.corp/base/node:22-alpine");
+        assert!(!s1.is_default_slot);
+
+        let s2 = specs.iter().find(|s| s.step_name == "s2-override").unwrap();
+        assert_eq!(s2.raw_image, "golang:1.22");
+        assert!(!s2.is_default_slot);
+
+        let s3 = specs.iter().find(|s| s.step_name == "s3-post-inherit").unwrap();
+        assert_eq!(s3.raw_image, "harbor.corp/base/node:22-alpine");
+        assert!(!s3.is_default_slot);
+
+        // Blank or injected default_image must fail validate()
+        let empty_default = "name: bad\ndefault_image: \"   \"\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
+        assert!(PipelineDef::from_yaml(empty_default).unwrap().validate().is_err());
+
+        let injected_default = "name: bad\ndefault_image: \"alpine:3.19;rm -rf /\"\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
+        assert!(PipelineDef::from_yaml(injected_default).unwrap().validate().is_err());
     }
 }

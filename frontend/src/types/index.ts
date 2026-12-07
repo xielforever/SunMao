@@ -66,6 +66,8 @@ export interface PipelineDef {
   env?: Record<string, string>;
   /** 点名执行环境。留空则跟随 SunMao 自己的部署环境。 */
   environment?: string;
+  /** 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换） */
+  default_image?: string;
   /** Host 档遇到显式 shell.image 时是否严格拦截（默认 false：仅打印告警并继续） */
   strict_image_runtime?: boolean;
   /** 流水线总超时秒数（可选） */

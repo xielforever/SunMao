@@ -416,6 +416,14 @@ const PipelineEditor: React.FC = () => {
             }
             onChange={(val) => editor.updateMeta('environment', val?.trim() ? val : undefined)}
           />
+          <Input
+            allowClear
+            size="small"
+            style={{ width: 340, maxWidth: '100%' }}
+            placeholder="默认镜像 default_image（可选，支持 ${VAR}，供 shell 继承）"
+            value={editor.pipelineDef.default_image || ''}
+            onChange={(e) => editor.updateMeta('default_image', e.target.value.trim() ? e.target.value : undefined)}
+          />
         </div>
       )}
 

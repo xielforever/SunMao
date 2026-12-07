@@ -312,7 +312,13 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
           }
         } else {
           const v = values[f.name];
-          if (v !== undefined && v !== null) {
+          const isBlankOptionalInput =
+            !f.required &&
+            f.control === 'input' &&
+            f.defaultValue === undefined &&
+            typeof v === 'string' &&
+            v.trim() === '';
+          if (v !== undefined && v !== null && !isBlankOptionalInput) {
             updated[f.name] = v;
           } else if (f.defaultValue !== undefined) {
             updated[f.name] = f.defaultValue;

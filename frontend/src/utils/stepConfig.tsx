@@ -187,7 +187,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
       { name: 'script', label: '脚本内容', control: 'textarea', required: true, placeholder: '#!/bin/sh\necho hello' },
-      { name: 'image', label: '执行镜像', control: 'input', placeholder: 'alpine:3.19', defaultValue: 'alpine:3.19' },
+      { name: 'image', label: '执行镜像', control: 'input', placeholder: '留空自动继承 default_image / 环境默认镜像（默认 alpine:3.19）' },
       { name: 'registry_credential', label: '镜像仓库凭证（可选）', control: 'input', placeholder: '留空自动继承执行环境关联镜像仓' },
       { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '可选，只读挂载并注入 KUBECONFIG 环境变量' },
       { name: 'resources', label: '资源限制', control: 'resourceDef' },

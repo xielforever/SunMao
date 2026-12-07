@@ -103,13 +103,12 @@ const Registries: React.FC = () => {
       dataIndex: 'name',
       key: 'name',
       width: 190,
-      ellipsis: true,
       render: (name: string) => (
-        <Space size={6}>
-          <CloudServerOutlined style={{ color: palette.primary }} />
-          <span className="sm-mono" style={{ fontWeight: 600 }}>
+        <Space size={6} style={{ maxWidth: '100%' }}>
+          <CloudServerOutlined style={{ color: palette.primary, flex: 'none' }} />
+          <Typography.Text className="sm-mono" strong ellipsis={{ tooltip: true }} style={{ maxWidth: 145 }}>
             {name}
-          </span>
+          </Typography.Text>
         </Space>
       ),
     },
@@ -117,7 +116,6 @@ const Registries: React.FC = () => {
       title: '镜像仓库地址 (Registry)',
       dataIndex: 'account_url',
       key: 'account_url',
-      ellipsis: true,
       render: (url: string | null) =>
         url ? (
           <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
@@ -276,6 +274,8 @@ const Registries: React.FC = () => {
           locale={{ emptyText: '暂未配置镜像仓库，点击右上角「新增镜像仓库」添加' }}
           pagination={{
             pageSize: 20,
+            showSizeChanger: true,
+            hideOnSinglePage: true,
             showTotal: (t) => `共 ${t} 个镜像仓库`,
           }}
         />

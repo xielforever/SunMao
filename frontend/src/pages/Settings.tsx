@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, Navigate, useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Alert, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio } from 'antd';
+import { Alert, Table, Button, Modal, Form, Input, Select, message, Popconfirm, Tag, Card, Space, Typography, Radio, Tooltip } from 'antd';
 import { ApiOutlined, CloudServerOutlined, CopyOutlined, EditOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import {
   createCredential,
@@ -188,15 +188,17 @@ const Settings: React.FC = () => {
         }
         if (/^https?:\/\//i.test(url)) {
           return (
-            <Typography.Link
-              href={url}
-              target="_blank"
-              rel="noopener noreferrer"
-              ellipsis={{ tooltip: true }}
-              style={{ maxWidth: '100%' }}
-            >
-              {url}
-            </Typography.Link>
+            <Tooltip title={url}>
+              <Typography.Link
+                href={url}
+                target="_blank"
+                rel="noopener noreferrer"
+                ellipsis
+                style={{ maxWidth: '100%', display: 'inline-block' }}
+              >
+                {url}
+              </Typography.Link>
+            </Tooltip>
           );
         }
         return (

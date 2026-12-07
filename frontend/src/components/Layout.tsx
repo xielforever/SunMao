@@ -10,14 +10,11 @@ import {
   Grid,
   Drawer,
   Button,
-  Modal,
-  Form,
-  Input,
-  message,
+  Tooltip,
+  type MenuProps,
 } from 'antd';
 import {
   ProjectOutlined,
-  SettingOutlined,
   RocketOutlined,
   BookOutlined,
   DashboardOutlined,
@@ -27,20 +24,23 @@ import {
   UserOutlined,
   LogoutOutlined,
   MenuOutlined,
+  MenuFoldOutlined,
+  MenuUnfoldOutlined,
   ClusterOutlined,
+  CloudServerOutlined,
   TeamOutlined,
   KeyOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useLocation, Outlet, Link } from 'react-router-dom';
-import { useMutation, useQuery } from '@tanstack/react-query';
+import { useQuery } from '@tanstack/react-query';
 import { useAuth } from '../hooks/useAuth';
-import { changePassword } from '../api/users';
 import { getApprovals } from '../api/approvals';
 import { useProject, usePipeline, useBuild } from '../hooks/useResource';
 import { palette, tokens } from '../theme';
 
 const { Header, Sider, Content } = AntLayout;
+const SIDER_COLLAPSED_KEY = 'sunmao_sider_collapsed';
 
 // 磨砂玻璃基础样式
 const glass: React.CSSProperties = {
@@ -57,24 +57,38 @@ const segmentLabels: Record<string, string> = {
   builds: '构建',
   new: '新建',
   edit: '编辑',
-  settings: '凭证管理',
+  settings: '凭据管理',
+  credentials: '凭据管理',
+  registries: '镜像仓库',
   environments: '执行环境',
-  users: '用户管理',
+  users: '用户与权限',
   audit: '审计日志',
   approvals: '审批中心',
   templates: '模板',
+  account: '个人中心',
   help: '语法帮助',
 };
+
+type NavItem = NonNullable<MenuProps['items']>[number];
 
 const AppLayout: React.FC = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { username, displayName, isAuthenticated, isAdmin, hasGlobalPerm, setSession, logout } = useAuth();
+  const { username, displayName, isAuthenticated, isAdmin, hasGlobalPerm, logout } = useAuth();
   const screens = Grid.useBreakpoint();
   const isMobile = screens.lg === false;
   const [navOpen, setNavOpen] = React.useState(false);
-  const [pwdOpen, setPwdOpen] = React.useState(false);
-  const [pwdForm] = Form.useForm();
+  const [collapsed, setCollapsed] = React.useState<boolean>(
+    () => localStorage.getItem(SIDER_COLLAPSED_KEY) === '1'
+  );
+
+  const toggleCollapsed = () => {
+    setCollapsed((prev) => {
+      const next = !prev;
+      localStorage.setItem(SIDER_COLLAPSED_KEY, next ? '1' : '0');
+      return next;
+    });
+  };
 
   // 审批中心 Badge 计数（30s 轮询）
   const { data: approvalsData } = useQuery({
@@ -84,17 +98,6 @@ const AppLayout: React.FC = () => {
     refetchInterval: 30_000,
   });
   const waitingCount = approvalsData?.length ?? 0;
-
-  const pwdMut = useMutation({
-    mutationFn: changePassword,
-    onSuccess: (res) => {
-      setSession(res.token, res.username);
-      message.success('密码修改成功');
-      setPwdOpen(false);
-      pwdForm.resetFields();
-    },
-    onError: (e: Error) => message.error(e.message),
-  });
 
   // 路径参数解析（避免把 /projects/:id/pipelines/new 中的 new 当作 pipelineId）
   const pathMatch = location.pathname.match(/^\/projects\/([^/]+)/);
@@ -163,48 +166,102 @@ const AppLayout: React.FC = () => {
     if (p.startsWith('/projects') || p.startsWith('/pipelines') || p.startsWith('/builds')) return '/projects';
     if (p.startsWith('/approvals')) return '/approvals';
     if (p.startsWith('/templates')) return '/templates';
-    if (p.startsWith('/settings')) return '/settings';
     if (p.startsWith('/environments')) return '/environments';
+    if (p.startsWith('/registries')) return '/registries';
+    if (p.startsWith('/credentials') || p.startsWith('/settings')) return '/credentials';
     if (p.startsWith('/users')) return '/users';
     if (p.startsWith('/audit')) return '/audit';
+    if (p.startsWith('/account')) return '/account';
     if (p.startsWith('/help')) return '/help/pipeline';
     return '/';
   };
 
-  // 按权限构建侧栏独立菜单
-  const menuItems = [
-    { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
-    { key: '/projects', icon: <ProjectOutlined />, label: '项目' },
-    {
-      key: '/approvals',
-      icon: <CheckCircleOutlined />,
+  // 按业务域分组构建侧栏菜单（方案 A：单侧栏分组）
+  const buildMainMenuItems = (isIconOnly: boolean): MenuProps['items'] => {
+    const workspaceItems: NavItem[] = [
+      { key: '/', icon: <DashboardOutlined />, label: '仪表盘' },
+      { key: '/projects', icon: <ProjectOutlined />, label: '项目' },
+      {
+        key: '/approvals',
+        icon: (
+          <Badge dot={isIconOnly && waitingCount > 0} size="small" offset={[2, 0]}>
+            <CheckCircleOutlined />
+          </Badge>
+        ),
+        label: (
+          <Space>
+            <span>审批中心</span>
+            {waitingCount > 0 && <Badge count={waitingCount} size="small" />}
+          </Space>
+        ),
+      },
+      ...(hasGlobalPerm('template.read')
+        ? [{ key: '/templates', icon: <FileTextOutlined />, label: '模板' }]
+        : []),
+    ];
+
+    const infraItems: NavItem[] = [
+      ...(hasGlobalPerm('environment.read')
+        ? [{ key: '/environments', icon: <ClusterOutlined />, label: '执行环境' }]
+        : []),
+      ...(hasGlobalPerm('credential.read')
+        ? [
+            { key: '/registries', icon: <CloudServerOutlined />, label: '镜像仓库' },
+            { key: '/credentials', icon: <KeyOutlined />, label: '凭据管理' },
+          ]
+        : []),
+    ];
+
+    const adminItems: NavItem[] = [
+      ...(isAdmin || hasGlobalPerm('user.manage')
+        ? [{ key: '/users', icon: <TeamOutlined />, label: '用户与权限' }]
+        : []),
+      ...(isAdmin || hasGlobalPerm('audit.read')
+        ? [{ key: '/audit', icon: <AuditOutlined />, label: '审计日志' }]
+        : []),
+    ];
+
+    const groups: { key: string; label: string; children: NavItem[] }[] = [
+      { key: 'grp-workspace', label: '研发工作台', children: workspaceItems },
+      ...(infraItems.length > 0 ? [{ key: 'grp-infra', label: '基础设施', children: infraItems }] : []),
+      ...(adminItems.length > 0 ? [{ key: 'grp-admin', label: '管理后台', children: adminItems }] : []),
+    ];
+
+    if (isIconOnly) {
+      const flat: MenuProps['items'] = [];
+      groups.forEach((g, idx) => {
+        if (idx > 0) flat.push({ type: 'divider', key: `div-${g.key}` });
+        flat.push(...g.children);
+      });
+      return flat;
+    }
+
+    return groups.map((g) => ({
+      type: 'group' as const,
+      key: g.key,
       label: (
-        <Space>
-          <span>审批中心</span>
-          {waitingCount > 0 && <Badge count={waitingCount} size="small" />}
-        </Space>
+        <span
+          style={{
+            fontSize: 11,
+            fontWeight: 600,
+            letterSpacing: '0.04em',
+            color: palette.textTertiary,
+          }}
+        >
+          {g.label}
+        </span>
       ),
-    },
-    ...(hasGlobalPerm('template.read')
-      ? [{ key: '/templates', icon: <FileTextOutlined />, label: '模板' }]
-      : []),
-    ...(hasGlobalPerm('credential.read')
-      ? [{ key: '/settings', icon: <SettingOutlined />, label: '凭证管理' }]
-      : []),
-    ...(hasGlobalPerm('environment.read')
-      ? [{ key: '/environments', icon: <ClusterOutlined />, label: '执行环境' }]
-      : []),
-    ...(isAdmin || hasGlobalPerm('user.manage')
-      ? [{ key: '/users', icon: <TeamOutlined />, label: '用户管理' }]
-      : []),
-    ...(isAdmin || hasGlobalPerm('audit.read')
-      ? [{ key: '/audit', icon: <AuditOutlined />, label: '审计日志' }]
-      : []),
+      children: g.children,
+    }));
+  };
+
+  const footerMenuItems: MenuProps['items'] = [
+    { key: '/account', icon: <UserOutlined />, label: '个人中心' },
     { key: '/help/pipeline', icon: <BookOutlined />, label: '语法帮助' },
   ];
 
-  // 用户下拉菜单
-  const userMenuItems = [
+  // 顶部用户下拉菜单（直达个人中心各页签）
+  const userMenuItems: MenuProps['items'] = [
     {
       key: 'user',
       label: (
@@ -214,22 +271,26 @@ const AppLayout: React.FC = () => {
       ),
       disabled: true,
     },
-    { type: 'divider' as const },
+    { type: 'divider' },
+    {
+      key: 'account-profile',
+      icon: <UserOutlined />,
+      label: '个人资料与权限',
+      onClick: () => navigate('/account'),
+    },
     {
       key: 'change-password',
       icon: <KeyOutlined />,
       label: '修改密码',
-      onClick: () => {
-        pwdForm.resetFields();
-        setPwdOpen(true);
-      },
+      onClick: () => navigate('/account?tab=security'),
     },
     {
       key: 'api-tokens',
       icon: <SafetyCertificateOutlined />,
       label: '个人访问令牌 (PAT)',
-      onClick: () => navigate('/settings?tab=tokens'),
+      onClick: () => navigate('/account?tab=tokens'),
     },
+    { type: 'divider' },
     {
       key: 'logout',
       icon: <LogoutOutlined />,
@@ -238,36 +299,52 @@ const AppLayout: React.FC = () => {
     },
   ];
 
-  const renderNavContent = (onAfterClick?: () => void) => (
-    <>
+  const selectedKey = getSelectedKey();
+
+  const renderNavContent = (isIconOnly: boolean, onAfterClick?: () => void) => (
+    <div style={{ display: 'flex', flexDirection: 'column', height: '100%' }}>
       <div
+        onClick={() => {
+          navigate('/');
+          onAfterClick?.();
+        }}
         style={{
-          height: 60,
+          height: 58,
           display: 'flex',
           alignItems: 'center',
-          padding: '0 22px',
+          justifyContent: isIconOnly ? 'center' : 'flex-start',
+          padding: isIconOnly ? '0 12px' : '0 20px',
           color: palette.textBase,
+          cursor: 'pointer',
+          flex: 'none',
         }}
       >
-        <RocketOutlined style={{ marginRight: 10, color: palette.primary }} />
-        <span className="sm-brand" style={{ fontSize: 20 }}>
-          SunMao
-        </span>
+        <RocketOutlined style={{ fontSize: 18, marginRight: isIconOnly ? 0 : 10, color: palette.primary }} />
+        {!isIconOnly && (
+          <span className="sm-brand" style={{ fontSize: 20 }}>
+            SunMao
+          </span>
+        )}
       </div>
-      <div
-        style={{
-          padding: '0 22px 14px',
-          color: palette.textTertiary,
-          fontSize: 12,
-        }}
-      >
-        持续集成 / 持续交付
-      </div>
-      <div style={{ overflowY: 'auto', maxHeight: 'calc(100vh - 125px)' }}>
+      {!isIconOnly && (
+        <div
+          style={{
+            padding: '0 20px 10px',
+            color: palette.textTertiary,
+            fontSize: 12,
+            flex: 'none',
+          }}
+        >
+          持续集成 / 持续交付
+        </div>
+      )}
+
+      <div style={{ flex: 1, overflowY: 'auto', overflowX: 'hidden', padding: '4px 0' }}>
         <Menu
           mode="inline"
-          selectedKeys={[getSelectedKey()]}
-          items={menuItems}
+          inlineCollapsed={isIconOnly}
+          selectedKeys={[selectedKey]}
+          items={buildMainMenuItems(isIconOnly)}
           onClick={({ key }) => {
             navigate(key);
             onAfterClick?.();
@@ -275,7 +352,49 @@ const AppLayout: React.FC = () => {
           style={{ borderInlineEnd: 'none', background: 'transparent' }}
         />
       </div>
-    </>
+
+      <div
+        style={{
+          flex: 'none',
+          borderTop: `1px solid ${palette.glassBorder}`,
+          padding: '6px 0 8px',
+        }}
+      >
+        <Menu
+          mode="inline"
+          inlineCollapsed={isIconOnly}
+          selectedKeys={[selectedKey]}
+          items={footerMenuItems}
+          onClick={({ key }) => {
+            navigate(key);
+            onAfterClick?.();
+          }}
+          style={{ borderInlineEnd: 'none', background: 'transparent' }}
+        />
+        {!isMobile && (
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: isIconOnly ? 'center' : 'flex-end',
+              padding: isIconOnly ? '4px 0 0' : '4px 14px 0',
+            }}
+          >
+            <Tooltip title={isIconOnly ? '展开侧栏' : '收起侧栏'} placement="right">
+              <Button
+                type="text"
+                size="small"
+                aria-label={isIconOnly ? '展开侧栏' : '收起侧栏'}
+                icon={isIconOnly ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />}
+                onClick={toggleCollapsed}
+                style={{ color: palette.textSecondary }}
+              >
+                {!isIconOnly && '收起'}
+              </Button>
+            </Tooltip>
+          </div>
+        )}
+      </div>
+    </div>
   );
 
   const outerSpace = isMobile ? tokens.space.sm : tokens.space.md;
@@ -290,15 +409,22 @@ const AppLayout: React.FC = () => {
     >
       {!isMobile && (
         <Sider
-          width={230}
+          collapsible
+          collapsed={collapsed}
+          collapsedWidth={68}
+          width={236}
+          trigger={null}
           style={{
             ...glass,
             borderRadius: tokens.radiusLg,
             boxShadow: tokens.shadowSm,
             overflow: 'hidden',
+            height: `calc(100vh - ${outerSpace * 2}px)`,
+            position: 'sticky',
+            top: outerSpace,
           }}
         >
-          {renderNavContent()}
+          {renderNavContent(collapsed)}
         </Sider>
       )}
       {isMobile && (
@@ -306,11 +432,11 @@ const AppLayout: React.FC = () => {
           placement="left"
           open={navOpen}
           onClose={() => setNavOpen(false)}
-          width={240}
+          width={248}
           closable={false}
-          styles={{ body: { padding: 0 } }}
+          styles={{ body: { padding: 0, height: '100%' } }}
         >
-          {renderNavContent(() => setNavOpen(false))}
+          {renderNavContent(false, () => setNavOpen(false))}
         </Drawer>
       )}
       <AntLayout style={{ gap: outerSpace, background: 'transparent', minWidth: 0 }}>
@@ -380,54 +506,6 @@ const AppLayout: React.FC = () => {
           <Outlet />
         </Content>
       </AntLayout>
-
-      <Modal
-        title="修改个人密码"
-        open={pwdOpen}
-        onCancel={() => {
-          setPwdOpen(false);
-          pwdForm.resetFields();
-        }}
-        onOk={async () => {
-          const v = await pwdForm.validateFields();
-          pwdMut.mutate({ old_password: v.old_password, new_password: v.new_password });
-        }}
-        confirmLoading={pwdMut.isPending}
-      >
-        <Form form={pwdForm} layout="vertical">
-          <Form.Item name="old_password" label="当前密码" rules={[{ required: true, message: '请输入当前密码' }]}>
-            <Input.Password />
-          </Form.Item>
-          <Form.Item
-            name="new_password"
-            label="新密码"
-            rules={[
-              { required: true, message: '请输入新密码' },
-              { min: 6, message: '密码至少 6 位' },
-            ]}
-          >
-            <Input.Password placeholder="至少 6 位字符" />
-          </Form.Item>
-          <Form.Item
-            name="confirm_password"
-            label="确认新密码"
-            dependencies={['new_password']}
-            rules={[
-              { required: true, message: '请再次输入新密码' },
-              ({ getFieldValue }) => ({
-                validator(_, value) {
-                  if (!value || getFieldValue('new_password') === value) {
-                    return Promise.resolve();
-                  }
-                  return Promise.reject(new Error('两次输入的密码不一致'));
-                },
-              }),
-            ]}
-          >
-            <Input.Password />
-          </Form.Item>
-        </Form>
-      </Modal>
     </AntLayout>
   );
 };

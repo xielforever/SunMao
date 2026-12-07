@@ -149,6 +149,49 @@ h6.ant-typography {
   font-variant-numeric: tabular-nums;
 }
 
+/* 表头防两字折行 + 磨砂柔和表头与行悬浮反馈 */
+.ant-table-wrapper .ant-table-thead > tr > th {
+  white-space: nowrap;
+  background: rgba(255, 255, 255, 0.45);
+  color: var(--sm-text-secondary);
+  font-weight: 600;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  transition: background-color 0.16s ease;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr:hover > td {
+  background: rgba(0, 113, 227, 0.045) !important;
+}
+
+/* 侧栏菜单玻璃胶囊选中态与悬浮过渡 */
+.ant-menu-inline .ant-menu-item,
+.ant-menu-vertical .ant-menu-item {
+  border-radius: var(--sm-radius-sm);
+  transition: background-color 0.16s ease, color 0.16s ease;
+}
+
+.ant-menu-light .ant-menu-item-selected {
+  background: rgba(0, 113, 227, 0.11) !important;
+  font-weight: 600;
+}
+
+.ant-menu-light .ant-menu-item:not(.ant-menu-item-selected):hover {
+  background: rgba(0, 0, 0, 0.045) !important;
+}
+
+/* 仪表盘统计卡片微悬浮反馈 */
+.sm-stat-card {
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+
+.sm-stat-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--sm-shadow-md);
+  border-color: rgba(0, 113, 227, 0.25);
+}
+
 /* Statistic 大数字同样启用等宽数字 */
 .ant-statistic-content {
   font-variant-numeric: tabular-nums;

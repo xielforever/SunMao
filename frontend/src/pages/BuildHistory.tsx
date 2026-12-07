@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Link, useParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
-import { Table, Button, Space, Select, Input, Card } from 'antd';
+import { Table, Button, Space, Select, Input, Card, Typography } from 'antd';
 import { ArrowLeftOutlined, SearchOutlined } from '@ant-design/icons';
 import { getBuilds } from '../api/builds';
 import type { BuildFilters } from '../api/builds';
@@ -23,12 +23,13 @@ const BuildHistory: React.FC = () => {
   const { pipelineId } = useParams<{ pipelineId: string }>();
   const navigate = useNavigate();
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(20);
   const [statusFilter, setStatusFilter] = useState<string | undefined>();
   const [branchFilter, setBranchFilter] = useState<string | undefined>();
 
   const filters: BuildFilters = {
     page,
-    page_size: 20,
+    page_size: pageSize,
     status: statusFilter,
     branch: branchFilter || undefined,
   };
@@ -64,7 +65,11 @@ const BuildHistory: React.FC = () => {
       dataIndex: 'branch',
       key: 'branch',
       width: 120,
-      ellipsis: true,
+      render: (v: string) => (
+        <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          {v}
+        </Typography.Text>
+      ),
     },
     {
       title: 'Commit',
@@ -78,7 +83,14 @@ const BuildHistory: React.FC = () => {
       title: '提交信息',
       dataIndex: 'commit_msg',
       key: 'commit_msg',
-      ellipsis: { showTitle: true },
+      render: (v: string | null) =>
+        v ? (
+          <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+            {v}
+          </Typography.Text>
+        ) : (
+          '-'
+        ),
     },
     {
       title: '触发',
@@ -92,7 +104,7 @@ const BuildHistory: React.FC = () => {
       dataIndex: 'started_at',
       key: 'started_at',
       width: 145,
-      render: (v: string | null) => (v ? dayjs(v).format('MM-DD HH:mm:ss') : '-'),
+      render: (v: string | null) => (v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm:ss')}</span> : '-'),
     },
     {
       title: '耗时',
@@ -108,14 +120,14 @@ const BuildHistory: React.FC = () => {
 
   return (
     <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: tokens.space.md }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
           </Button>
           <h2 className="sm-page-title" style={{ margin: 0 }}>构建历史</h2>
         </Space>
-        <Space>
+        <Space wrap>
           <Select
             placeholder="按状态过滤"
             allowClear
@@ -145,9 +157,14 @@ const BuildHistory: React.FC = () => {
           loading={isLoading}
           pagination={{
             current: page,
-            pageSize: 20,
+            pageSize,
             total: data?.total ?? 0,
-            onChange: (p) => setPage(p),
+            showSizeChanger: true,
+            hideOnSinglePage: true,
+            onChange: (p, ps) => {
+              setPage(ps !== pageSize ? 1 : p);
+              setPageSize(ps);
+            },
             showTotal: (t) => `共 ${t} 条`,
           }}
         />

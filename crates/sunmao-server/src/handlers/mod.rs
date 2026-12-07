@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod pipelines;
 pub mod project_permissions;
 pub mod projects;
+pub mod registry_probe;
 pub mod schedules;
 pub mod stats;
 pub mod templates;

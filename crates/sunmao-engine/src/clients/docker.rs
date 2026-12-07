@@ -505,6 +505,111 @@ pub async fn run_with_secret_stdin(
         .map_err(|err| anyhow::anyhow!("Failed to wait for login command: {err}"))
 }
 
+/// 为远端 `ssh_cli_*` 构建单次隔离认证脚本（`docker --config <tmp>` / `podman --authfile <tmp>/auth.json`），
+/// 并在脚本退出时通过 `trap` 自动清理临时目录，避免在目标主机残留明文镜像仓库凭证。
+/// 密码通过 stdin 送入，不出现在命令串或日志中。
+pub fn build_ssh_cli_ephemeral_auth_script(
+    adapter: RuntimeAdapter,
+    registry: &str,
+    username: &str,
+    action_args: &[String],
+) -> Result<String, String> {
+    let prefix = adapter
+        .ssh_cli_prefix()
+        .ok_or_else(|| format!("适配器 '{}' 不属于 ssh_cli_* 模式", adapter.as_str()))?;
+    if action_args.is_empty() {
+        return Err("远端容器操作参数不能为空".to_string());
+    }
+    let is_podman = matches!(
+        adapter,
+        RuntimeAdapter::SshCliPodman | RuntimeAdapter::SshCliSudoPodman
+    );
+    let prefix_str = prefix.join(" ");
+    let q_reg = shell_single_quote(registry);
+    let q_user = shell_single_quote(username);
+
+    let (login_cmd, action_cmd) = if is_podman {
+        let subcmd = shell_single_quote(&action_args[0]);
+        let rest: String = action_args[1..]
+            .iter()
+            .map(|a| shell_single_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let login = format!(
+            "{prefix_str} login --authfile \"$TMP_CFG/auth.json\" -u {q_user} --password-stdin {q_reg}"
+        );
+        let action = if rest.is_empty() {
+            format!("{prefix_str} {subcmd} --authfile \"$TMP_CFG/auth.json\"")
+        } else {
+            format!("{prefix_str} {subcmd} --authfile \"$TMP_CFG/auth.json\" {rest}")
+        };
+        (login, action)
+    } else {
+        let args_str = action_args
+            .iter()
+            .map(|a| shell_single_quote(a))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let login = format!(
+            "{prefix_str} --config \"$TMP_CFG\" login -u {q_user} --password-stdin {q_reg}"
+        );
+        let action = format!("{prefix_str} --config \"$TMP_CFG\" {args_str}");
+        (login, action)
+    };
+
+    Ok(format!(
+        "TMP_CFG=$(mktemp -d /tmp/sunmao-regauth-XXXXXX) && chmod 700 \"$TMP_CFG\" && trap 'sudo -n rm -rf \"$TMP_CFG\" 2>/dev/null || rm -rf \"$TMP_CFG\"' EXIT && {login_cmd} && {action_cmd}"
+    ))
+}
+
+/// 在远端 `ssh_cli_*` 主机上使用临时隔离认证目录执行「登录 + 拉取/推送」原子操作，
+/// 密码通过 stdin 送入，结束后自动销毁临时目录。
+pub async fn run_ssh_cli_with_ephemeral_auth(
+    plan: &DockerRunPlan,
+    auth: Option<&DockerAuthContext>,
+    registry: &str,
+    username: &str,
+    secret: &str,
+    log: &mut LogCapture,
+) -> anyhow::Result<std::process::Output> {
+    let host = plan
+        .docker_host
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("ssh_cli adapter requires docker_host"))?;
+    let target_label = redact_docker_host(host);
+    log.append(&format!(
+        "[runtime] adapter={} target={} registry={} (ephemeral auth)\n",
+        plan.adapter.as_str(),
+        target_label,
+        registry
+    ));
+
+    let remote_script =
+        build_ssh_cli_ephemeral_auth_script(plan.adapter, registry, username, &plan.args)
+            .map_err(anyhow::Error::msg)?;
+    let mut cmd = build_ssh_base_command(host, auth, &remote_script)?;
+    cmd.stdin(std::process::Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("Failed to execute remote authenticated container command: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin
+            .write_all(secret.as_bytes())
+            .await
+            .map_err(|err| anyhow::anyhow!("Failed to write registry login secret: {err}"))?;
+        stdin
+            .write_all(b"\n")
+            .await
+            .map_err(|err| anyhow::anyhow!("Failed to write registry login secret: {err}"))?;
+    }
+    child
+        .wait_with_output()
+        .await
+        .map_err(|err| anyhow::anyhow!("Failed to wait for remote authenticated container command: {err}"))
+}
+
 pub fn friendly_docker_error(raw: &str, is_remote: bool) -> String {
     let trimmed = raw.trim();
     if trimmed.contains("http://docker.example.com")
@@ -1498,5 +1603,39 @@ mod tests {
         assert!(out11.message.contains("ssh_cli_podman"));
         assert_eq!(out11.diagnostics.recommended_adapter.as_deref(), Some("ssh_cli_podman"));
         assert!(out11.diagnostics.effective_adapter.is_none());
+    }
+
+    #[test]
+    fn test_build_ssh_cli_ephemeral_auth_script_isolation_and_cleanup() {
+        let push_args = vec!["push".to_string(), "reg.example.com/team/app:v1".to_string()];
+        let docker_script = build_ssh_cli_ephemeral_auth_script(
+            RuntimeAdapter::SshCliDocker,
+            "reg.example.com",
+            "ci-bot",
+            &push_args,
+        )
+        .unwrap();
+        assert!(docker_script.contains("chmod 700 \"$TMP_CFG\""));
+        assert!(docker_script.contains("trap 'sudo -n rm -rf \"$TMP_CFG\" 2>/dev/null || rm -rf \"$TMP_CFG\"' EXIT"));
+        assert!(docker_script.contains("docker --config \"$TMP_CFG\" login -u 'ci-bot' --password-stdin 'reg.example.com'"));
+        assert!(docker_script.contains("docker --config \"$TMP_CFG\" 'push' 'reg.example.com/team/app:v1'"));
+
+        let sudo_podman_script = build_ssh_cli_ephemeral_auth_script(
+            RuntimeAdapter::SshCliSudoPodman,
+            "reg.example.com",
+            "ci-bot",
+            &["pull".to_string(), "reg.example.com/team/app:v1".to_string()],
+        )
+        .unwrap();
+        assert!(sudo_podman_script.contains("sudo -n podman login --authfile \"$TMP_CFG/auth.json\" -u 'ci-bot' --password-stdin 'reg.example.com'"));
+        assert!(sudo_podman_script.contains("sudo -n podman 'pull' --authfile \"$TMP_CFG/auth.json\" 'reg.example.com/team/app:v1'"));
+
+        assert!(build_ssh_cli_ephemeral_auth_script(
+            RuntimeAdapter::DockerSocket,
+            "reg.example.com",
+            "ci-bot",
+            &push_args,
+        )
+        .is_err());
     }
 }

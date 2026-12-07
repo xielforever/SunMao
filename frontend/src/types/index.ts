@@ -136,7 +136,7 @@ export interface RollbackDef {
 
 export type StepDef =
   | ({ type: 'git_clone'; name: string; url: string; branch?: string; credential?: string } & StepCommon)
-  | ({ type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({ type: 'kaniko_build'; name: string; dockerfile: string; context: string; destination: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
   | ({ type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
   | ({ type: 'health_check'; name: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
   | ({
@@ -280,6 +280,28 @@ export interface GenerateSshKeyResponse {
   install_command: string;
 }
 
+export interface TestRegistryResult {
+  ok: boolean;
+  message: string;
+  registry?: string | null;
+  status_code?: number | null;
+}
+
+export interface EnvRegistryBindingInput {
+  credential_id: string;
+  repo_prefix?: string;
+  priority?: number;
+}
+
+export interface EnvRegistryBinding {
+  credential_id: string;
+  credential_name: string;
+  cred_type: string;
+  registry_host?: string | null;
+  repo_prefix: string;
+  priority: number;
+}
+
 export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';
 export type ExecutionEnvAuthMode = 'none' | 'tls' | 'ssh' | 'kubeconfig';
 export type RuntimeAdapter =
@@ -323,6 +345,10 @@ export interface ExecutionEnvironment {
   detected_runtime?: string | null;
   credential_id?: string | null;
   credential_name?: string | null;
+  default_registry_credential_id?: string | null;
+  default_registry_credential_name?: string | null;
+  registries?: EnvRegistryBinding[];
+  image_profile?: Record<string, unknown> | null;
   k8s_namespace?: string | null;
   enabled?: boolean;
   is_default: boolean;

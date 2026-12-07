@@ -420,6 +420,16 @@ pub async fn update_scope(
     require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
     let (scope, project_id) = normalize_scope(Some(&req.scope), req.project_id)?;
 
+    if scope == "project" {
+        let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
+        if !refs.is_empty() {
+            return Err(AppError::Conflict(format!(
+                "该凭证正被执行环境（{}）引用，无法降级为项目私有",
+                refs.join("、")
+            )));
+        }
+    }
+
     if let Some(pid) = project_id {
         let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
             .bind(pid)
@@ -498,6 +508,14 @@ pub async fn remove(
         require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
     } else if let Some(pid) = project_id {
         require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
+    }
+
+    let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
+    if !refs.is_empty() {
+        return Err(sunmao_shared::AppError::Conflict(format!(
+            "该凭证正被执行环境（{}）引用，无法删除",
+            refs.join("、")
+        )));
     }
 
     let result = sqlx::query("DELETE FROM credentials WHERE id = $1")

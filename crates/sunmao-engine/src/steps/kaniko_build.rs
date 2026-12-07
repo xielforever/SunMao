@@ -1,6 +1,6 @@
 //! Kaniko 镜像构建步骤
 //!
-//! 创建 Kaniko Pod 执行 daemonless 镜像构建并推送到 SWR。
+//! 创建 Kaniko Pod 执行 daemonless 镜像构建并推送到镜像仓库。
 //! 降级路径：Kaniko → Buildah → 远程 Docker (bollard)
 
 use crate::clients::kubernetes::{attach_build_id_label, build_kaniko_pod, KubeClient, PodPhase};
@@ -41,7 +41,7 @@ pub struct KanikoBuildParams {
     pub timeout_secs: u64,
     /// Git 分支
     pub branch: String,
-    /// SWR 认证 Secret 名称
+    /// 镜像仓库认证 Secret 名称
     pub swr_secret_name: Option<String>,
     /// Git 仓库 URL（用于 initContainer clone）
     pub git_repo: Option<String>,
@@ -116,7 +116,8 @@ pub async fn execute(
         format!("--destination={}", params.destination),
         format!("--context={}", context),
         "--cache=true".to_string(),
-        format!("--cache-repo={}/cache", 
+        format!(
+            "--cache-repo={}/cache",
             params.destination.rsplit_once('/').map(|(r, _)| r).unwrap_or(&params.destination)
         ),
         "--verbosity=info".to_string(),
@@ -219,24 +220,56 @@ async fn extract_commit_info(kube: &KubeClient, namespace: &str, pod_name: &str)
     }
 }
 
-/// 生成 SWR Docker Config JSON
-///
-/// 用于创建 K8s docker-registry Secret
+/// 生成单仓库 Docker Config JSON（兼容旧调用方）
 pub fn generate_swr_docker_config(
     registry: &str,
     username: &str,
     password: &str,
 ) -> String {
+    generate_multi_registry_docker_config(&[(
+        registry.to_string(),
+        username.to_string(),
+        password.to_string(),
+    )])
+}
+
+/// 生成多仓库合并 Docker Config JSON（供 K8s `kubernetes.io/dockerconfigjson` Secret 与 Kaniko 使用）
+pub fn generate_multi_registry_docker_config(
+    entries: &[(String, String, String)],
+) -> String {
     use base64::Engine as _;
-    let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", username, password));
-    serde_json::json!({
-        "auths": {
-            registry: {
+    let mut auths = serde_json::Map::new();
+    for (registry, username, password) in entries {
+        let reg = registry.trim();
+        if reg.is_empty() || username.is_empty() || password.is_empty() {
+            continue;
+        }
+        let auth = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", username, password));
+        auths.insert(
+            reg.to_string(),
+            serde_json::json!({
                 "username": username,
                 "password": password,
                 "auth": auth
-            }
-        }
-    })
-    .to_string()
+            }),
+        );
+    }
+    serde_json::json!({ "auths": auths }).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_generate_multi_registry_docker_config_merges_entries() {
+        let json_str = generate_multi_registry_docker_config(&[
+            ("registry.a.local".to_string(), "u1".to_string(), "p1".to_string()),
+            ("registry.b.local:5000".to_string(), "u2".to_string(), "p2".to_string()),
+        ]);
+        let val: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(val["auths"]["registry.a.local"]["username"], "u1");
+        assert_eq!(val["auths"]["registry.b.local:5000"]["username"], "u2");
+        assert!(val["auths"]["registry.a.local"]["auth"].as_str().unwrap().len() > 4);
+    }
 }

@@ -531,6 +531,42 @@ pub struct GenerateSshKeyResponse {
     pub install_command: String,
 }
 
+/// 镜像仓库凭证连通性测试响应
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestRegistryResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+}
+
+/// 执行环境关联镜像仓库输入项
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EnvRegistryBindingInput {
+    pub credential_id: Uuid,
+    #[serde(default)]
+    pub repo_prefix: String,
+    #[serde(default = "default_registry_priority")]
+    pub priority: i32,
+}
+
+fn default_registry_priority() -> i32 {
+    100
+}
+
+/// 执行环境关联镜像仓库响应项（脱敏摘要）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvRegistryBindingResponse {
+    pub credential_id: Uuid,
+    pub credential_name: String,
+    pub cred_type: String,
+    pub registry_host: Option<String>,
+    pub repo_prefix: String,
+    pub priority: i32,
+}
+
 /// 登记执行环境
 #[derive(Debug, Deserialize)]
 pub struct CreateExecutionEnvironmentRequest {
@@ -544,6 +580,12 @@ pub struct CreateExecutionEnvironmentRequest {
     #[serde(default = "default_runtime_adapter")]
     pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub default_registry_credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub registries: Vec<EnvRegistryBindingInput>,
+    #[serde(default)]
+    pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
     #[serde(default = "default_env_enabled")]
     pub enabled: bool,
@@ -573,6 +615,11 @@ pub struct UpdateExecutionEnvironmentRequest {
     pub auth_mode: Option<String>,
     pub runtime_adapter: Option<String>,
     pub credential_id: Option<Uuid>,
+    pub default_registry_credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_default_registry: bool,
+    pub registries: Option<Vec<EnvRegistryBindingInput>>,
+    pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
     pub enabled: Option<bool>,
     pub is_default: Option<bool>,
@@ -588,6 +635,10 @@ pub struct TestExecutionEnvironmentRequest {
     #[serde(default = "default_runtime_adapter")]
     pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub default_registry_credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub registries: Vec<EnvRegistryBindingInput>,
     pub k8s_namespace: Option<String>,
 }
 
@@ -655,6 +706,12 @@ pub struct ExecutionEnvironmentResponse {
     pub detected_runtime: Option<String>,
     pub credential_id: Option<Uuid>,
     pub credential_name: Option<String>,
+    pub default_registry_credential_id: Option<Uuid>,
+    pub default_registry_credential_name: Option<String>,
+    #[serde(default)]
+    pub registries: Vec<EnvRegistryBindingResponse>,
+    #[serde(default)]
+    pub image_profile: serde_json::Value,
     pub k8s_namespace: Option<String>,
     pub enabled: bool,
     pub is_default: bool,
@@ -679,6 +736,10 @@ impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse 
             detected_runtime: row.detected_runtime,
             credential_id: row.credential_id,
             credential_name: None,
+            default_registry_credential_id: row.default_registry_credential_id,
+            default_registry_credential_name: None,
+            registries: Vec::new(),
+            image_profile: row.image_profile,
             k8s_namespace: row.k8s_namespace,
             enabled: row.enabled,
             is_default: row.is_default,

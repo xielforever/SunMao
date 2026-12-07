@@ -55,6 +55,7 @@ pub fn create_router(state: AppState) -> Router {
         .route("/credentials/generate-ssh-key", post(handlers::credentials::generate_ssh_key))
         .route("/credentials/{id}", delete(handlers::credentials::remove))
         .route("/credentials/{id}/scope", put(handlers::credentials::update_scope))
+        .route("/credentials/{id}/test", post(handlers::registry_probe::test_credential))
         .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))
         .route("/execution-environments/capabilities", get(handlers::environments::capabilities))
         .route("/execution-environments/test", post(handlers::environments::test_draft))

@@ -202,6 +202,9 @@ pub struct ExecutionEnvironment {
     pub docker_host: Option<String>,
     pub auth_mode: String,
     pub credential_id: Option<Uuid>,
+    pub default_registry_credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub image_profile: serde_json::Value,
     pub k8s_namespace: Option<String>,
     pub enabled: bool,
     pub is_default: bool,

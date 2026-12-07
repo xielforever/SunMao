@@ -5,6 +5,7 @@ import {
   App,
   Button,
   Card,
+  Collapse,
   Drawer,
   Form,
   Input,
@@ -336,6 +337,8 @@ const Environments: React.FC = () => {
       kind: 'remote_docker',
       auth_mode: 'ssh',
       runtime_adapter: 'auto',
+      default_registry_credential_id: undefined,
+      registry_credential_ids: [],
       enabled: true,
       is_default: false,
     });
@@ -365,6 +368,8 @@ const Environments: React.FC = () => {
       auth_mode: resolvedAuth,
       runtime_adapter: env.runtime_adapter || 'auto',
       credential_id: env.credential_id || undefined,
+      default_registry_credential_id: env.default_registry_credential_id || undefined,
+      registry_credential_ids: (env.registries ?? []).map((r) => r.credential_id),
       k8s_namespace: env.k8s_namespace || '',
       enabled: env.enabled ?? true,
       is_default: env.is_default,
@@ -409,8 +414,18 @@ const Environments: React.FC = () => {
     });
   };
 
+  const buildRegistryBindings = (ids?: string[]) =>
+    (ids ?? []).map((cid, idx) => ({
+      credential_id: cid,
+      repo_prefix: '',
+      priority: (idx + 1) * 10,
+    }));
+
   const handleSave = async (autoProbe: boolean) => {
-    const v = await form.validateFields();
+    await form.validateFields();
+    const v = form.getFieldsValue(true);
+    const defaultRegId = v.default_registry_credential_id || null;
+    const registries = buildRegistryBindings(v.registry_credential_ids as string[] | undefined);
     const payload = {
       name: String(v.name).trim(),
       description: v.description || '',
@@ -430,6 +445,9 @@ const Environments: React.FC = () => {
         v.kind === 'local_docker' || (v.kind === 'remote_docker' && v.auth_mode === 'none')
           ? null
           : v.credential_id ?? null,
+      default_registry_credential_id: defaultRegId,
+      clear_default_registry: !defaultRegId,
+      registries,
       k8s_namespace: v.kind === 'kubernetes' ? v.k8s_namespace || null : null,
       enabled: v.enabled ?? true,
       is_default: !!v.is_default,
@@ -476,7 +494,7 @@ const Environments: React.FC = () => {
 
   const handleDraftTest = async () => {
     try {
-      const v = await form.validateFields([
+      await form.validateFields([
         'kind',
         'docker_host',
         'auth_mode',
@@ -484,6 +502,7 @@ const Environments: React.FC = () => {
         'credential_id',
         'k8s_namespace',
       ]);
+      const v = form.getFieldsValue(true);
       setDraftTesting(true);
       setDraftResult(null);
       const res = await testDraftExecutionEnvironment({
@@ -492,6 +511,8 @@ const Environments: React.FC = () => {
         auth_mode: v.kind === 'kubernetes' ? 'kubeconfig' : v.kind === 'local_docker' ? 'none' : v.auth_mode,
         runtime_adapter: v.kind === 'remote_docker' ? v.runtime_adapter || 'auto' : 'auto',
         credential_id: v.credential_id ?? null,
+        default_registry_credential_id: v.default_registry_credential_id ?? null,
+        registries: buildRegistryBindings(v.registry_credential_ids as string[] | undefined),
         k8s_namespace: v.kind === 'kubernetes' ? v.k8s_namespace || null : null,
       });
       setDraftResult(res);
@@ -562,6 +583,10 @@ const Environments: React.FC = () => {
     return false;
   });
 
+  const globalRegistryCredentials = (credsData?.items ?? []).filter(
+    (c) => c.scope !== 'project' && (c.cred_type === 'swr_auth' || c.cred_type === 'docker_registry')
+  );
+
   const columns = [
     {
       title: '名称',
@@ -621,7 +646,7 @@ const Environments: React.FC = () => {
     {
       title: '认证与执行通道',
       key: 'auth',
-      width: 215,
+      width: 225,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const mode = r.auth_mode || 'none';
         const effectiveAdapter =
@@ -631,6 +656,7 @@ const Environments: React.FC = () => {
         const adapterMeta = effectiveAdapter
           ? runtimeAdapterMeta[effectiveAdapter as RuntimeAdapter]
           : undefined;
+        const boundCount = r.registries?.length ?? 0;
         return (
           <Space direction="vertical" size={4}>
             <Space size={4} wrap>
@@ -651,6 +677,14 @@ const Environments: React.FC = () => {
                     {r.detected_runtime}
                   </Typography.Text>
                 )}
+              </Space>
+            )}
+            {(r.default_registry_credential_name || boundCount > 0) && (
+              <Space size={4} wrap>
+                <Tag bordered={false} style={tintStyle('purple')}>
+                  镜像仓: {r.default_registry_credential_name || r.registries?.[0]?.credential_name}
+                  {boundCount > (r.default_registry_credential_name ? 0 : 1) ? ` (+${boundCount})` : ''}
+                </Tag>
               </Space>
             )}
           </Space>
@@ -862,7 +896,7 @@ const Environments: React.FC = () => {
         footer={
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <Button icon={<ApiOutlined />} loading={draftTesting} onClick={handleDraftTest}>
-              测试连接
+              测试连接与镜像仓
             </Button>
             <Space>
               <Button onClick={closeDrawer} disabled={isBusy}>
@@ -1183,6 +1217,67 @@ const Environments: React.FC = () => {
               </Form.Item>
             </>
           )}
+
+          <Collapse
+            size="small"
+            defaultActiveKey={
+              editTarget?.default_registry_credential_id || (editTarget?.registries?.length ?? 0) > 0
+                ? ['registries']
+                : []
+            }
+            style={{ marginBottom: 16 }}
+            items={[
+              {
+                key: 'registries',
+                forceRender: true,
+                label: (
+                  <Space size={6}>
+                    <CloudServerOutlined style={{ color: palette.primary }} />
+                    <span>镜像仓库关联（可选，供流水线按域名自动继承）</span>
+                  </Space>
+                ),
+                children: (
+                  <>
+                    <Form.Item
+                      name="default_registry_credential_id"
+                      label="默认镜像仓库凭证"
+                      extra="当流水线步骤未显式指定 registry_credential 且未按域名命中关联仓时，自动回退使用此仓库"
+                    >
+                      <Select
+                        allowClear
+                        showSearch
+                        optionFilterProp="label"
+                        placeholder="选择全局镜像仓库凭证（可在「镜像仓库」页面添加）"
+                        onChange={() => setDraftResult(null)}
+                        options={globalRegistryCredentials.map((c) => ({
+                          value: c.id,
+                          label: c.account_url ? `${c.name} (${c.account_url})` : c.name,
+                        }))}
+                      />
+                    </Form.Item>
+                    <Form.Item
+                      name="registry_credential_ids"
+                      label="额外关联镜像仓库（多选，按域名自动匹配）"
+                      extra="支持同时绑定多个全局镜像仓（如 Harbor 基础仓 + SWR 业务仓），测试连接时将一并验证仓库登录"
+                    >
+                      <Select
+                        mode="multiple"
+                        allowClear
+                        showSearch
+                        optionFilterProp="label"
+                        placeholder="可选择多个全局镜像仓库"
+                        onChange={() => setDraftResult(null)}
+                        options={globalRegistryCredentials.map((c) => ({
+                          value: c.id,
+                          label: c.account_url ? `${c.name} (${c.account_url})` : c.name,
+                        }))}
+                      />
+                    </Form.Item>
+                  </>
+                ),
+              },
+            ]}
+          />
 
           <Space size="large" style={{ marginBottom: 12 }}>
             <Form.Item name="enabled" label="启用状态" valuePropName="checked" style={{ marginBottom: 0 }}>

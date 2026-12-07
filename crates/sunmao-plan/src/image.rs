@@ -723,6 +723,466 @@ pub fn normalize_target_platform(uname_m: &str) -> String {
     }
 }
 
+/// 流水线静态提取出的单条镜像分析输入（零外部依赖纯结构）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineImageInput {
+    pub step_name: String,
+    pub step_type: String,
+    pub role: String,
+    pub raw_image: String,
+    pub is_default_slot: bool,
+    pub explicit_credential: Option<String>,
+    pub explicit_credential_host: Option<String>,
+    pub pull_policy: Option<String>,
+    pub is_build_artifact: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageDependencyKind {
+    StaticDependency,
+    DynamicArtifact,
+}
+
+impl ImageDependencyKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::StaticDependency => "static_dependency",
+            Self::DynamicArtifact => "dynamic_artifact",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineImageAnalysisItem {
+    pub step_name: String,
+    pub step_type: String,
+    pub role: String,
+    pub dependency_kind: ImageDependencyKind,
+    pub original_image: String,
+    pub resolved_image: String,
+    pub registry_host: Option<String>,
+    pub credential_name: Option<String>,
+    pub auth_source: Option<String>,
+    pub pull_policy: String,
+    /// `OK` | `WARN` | `BLOCKED` | `SKIPPED`
+    pub status: String,
+    pub detail: String,
+}
+
+fn posix_quote_arg(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+fn resolve_slot_override(input: &PipelineImageInput, profile: &ImageProfilePlan) -> String {
+    if !input.is_default_slot {
+        return input.raw_image.trim().to_string();
+    }
+    let override_opt = match input.role.as_str() {
+        "tool_git" => profile.git_clone_image.as_deref(),
+        "tool_kaniko" => profile.kaniko_image.as_deref(),
+        "tool_helm" => profile.helm_image.as_deref(),
+        "runtime" => profile
+            .default_runtime_image
+            .as_deref()
+            .or(profile.default_build_image.as_deref()),
+        _ => None,
+    };
+    override_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| input.raw_image.trim())
+        .to_string()
+}
+
+fn extract_static_host_and_repo_hint(raw: &str) -> (Option<String>, String) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, String::new());
+    }
+    if !trimmed.contains("${") {
+        if let Ok(n) = normalize_image_ref(trimmed) {
+            return (Some(n.registry_host), n.repository);
+        }
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() >= 2 {
+        let first = parts[0].trim();
+        if !first.is_empty()
+            && !first.contains("${")
+            && (first.contains('.') || first.contains(':') || first.eq_ignore_ascii_case("localhost"))
+        {
+            let host = normalize_registry_host_token(first);
+            if !host.is_empty() {
+                let mut static_segs = Vec::new();
+                for seg in &parts[1..] {
+                    if seg.contains("${") {
+                        if let Some((prefix_before_var, _)) = seg.split_once("${") {
+                            let clean = prefix_before_var.trim_matches('/');
+                            if !clean.is_empty() {
+                                static_segs.push(clean);
+                            }
+                        }
+                        break;
+                    }
+                    let clean = seg.split(':').next().unwrap_or(seg).trim();
+                    if !clean.is_empty() {
+                        static_segs.push(clean);
+                    }
+                }
+                return (Some(host), static_segs.join("/").to_ascii_lowercase());
+            }
+        }
+    }
+    (None, String::new())
+}
+
+fn extract_static_host_hint(raw: &str) -> Option<String> {
+    extract_static_host_and_repo_hint(raw).0
+}
+
+fn match_binding_by_host_and_repo<'a>(
+    host: &str,
+    repo: &str,
+    bindings: &'a [RegistryBindingPlan],
+) -> Option<&'a RegistryBindingPlan> {
+    let mut best: Option<(usize, i32, bool, usize, &'a RegistryBindingPlan)> = None;
+    for (idx, b) in bindings.iter().enumerate() {
+        let b_host = normalize_registry_host_token(&b.registry_host);
+        if b_host.is_empty() || !hosts_match(&b_host, host) {
+            continue;
+        }
+        let prefix = b.repo_prefix.trim().trim_matches('/').to_ascii_lowercase();
+        let prefix_len = if prefix.is_empty() {
+            0
+        } else if repo == prefix || repo.starts_with(&format!("{prefix}/")) {
+            prefix.len() + 1
+        } else {
+            continue;
+        };
+        let candidate = (prefix_len, b.priority, b.is_default, idx, b);
+        let replace = match best {
+            None => true,
+            Some((best_len, best_prio, best_def, best_idx, _)) => {
+                candidate.0 > best_len
+                    || (candidate.0 == best_len
+                        && (candidate.1 < best_prio
+                            || (candidate.1 == best_prio
+                                && ((candidate.2 && !best_def)
+                                    || (candidate.2 == best_def && candidate.3 < best_idx)))))
+            }
+        };
+        if replace {
+            best = Some(candidate);
+        }
+    }
+    best.map(|(_, _, _, _, b)| b)
+}
+
+/// 纯函数：对流水线提取的镜像执行环境变量替换/槽位覆盖/Mirror重写/凭据匹配及「动静分离」判定
+pub fn analyze_pipeline_images(
+    inputs: &[PipelineImageInput],
+    profile: &ImageProfilePlan,
+    bindings: &[RegistryBindingPlan],
+    is_host_env: bool,
+) -> Vec<PipelineImageAnalysisItem> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let effective_raw = resolve_slot_override(input, profile);
+        let is_dynamic = input.is_build_artifact || effective_raw.contains("${");
+        let dependency_kind = if is_dynamic {
+            ImageDependencyKind::DynamicArtifact
+        } else {
+            ImageDependencyKind::StaticDependency
+        };
+        let explicit_arg = input
+            .explicit_credential
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|c| (c, input.explicit_credential_host.as_deref()));
+
+        if is_host_env {
+            out.push(PipelineImageAnalysisItem {
+                step_name: input.step_name.clone(),
+                step_type: input.step_type.clone(),
+                role: input.role.clone(),
+                dependency_kind,
+                original_image: effective_raw.clone(),
+                resolved_image: effective_raw,
+                registry_host: None,
+                credential_name: explicit_arg.map(|(c, _)| c.to_string()),
+                auth_source: None,
+                pull_policy: input
+                    .pull_policy
+                    .as_deref()
+                    .unwrap_or(profile.pull_policy.as_str())
+                    .to_string(),
+                status: "SKIPPED".to_string(),
+                detail: "Host 直接执行环境不使用容器镜像".to_string(),
+            });
+            continue;
+        }
+
+        if effective_raw.contains("${") {
+            let (parsed_host, repo_hint) = extract_static_host_and_repo_hint(&effective_raw);
+            let host_hint = parsed_host.or_else(|| {
+                input
+                    .explicit_credential_host
+                    .as_deref()
+                    .map(normalize_registry_host_token)
+                    .filter(|s| !s.is_empty())
+            });
+            let (cred_name, auth_source, status, detail) = if let Some((cname, _chost)) = explicit_arg
+            {
+                (
+                    Some(cname.to_string()),
+                    Some("step_explicit".to_string()),
+                    "OK".to_string(),
+                    format!(
+                        "动态构建/参数化镜像，已显式指定凭证 '{}'（不要求预先存在于仓库）",
+                        cname
+                    ),
+                )
+            } else if profile.image_auth_policy == ImageAuthPolicy::LocalOnly {
+                (
+                    None,
+                    Some("local_only".to_string()),
+                    "WARN".to_string(),
+                    "当前环境为 local_only 离线模式，运行期含变量镜像将仅检查本地节点缓存"
+                        .to_string(),
+                )
+            } else if profile.image_auth_policy == ImageAuthPolicy::Public {
+                (
+                    None,
+                    Some("anonymous".to_string()),
+                    "OK".to_string(),
+                    "包含运行期变量，将于触发时按 public 策略匿名拉取（无需预先存在）".to_string(),
+                )
+            } else {
+                let matched_binding = host_hint
+                    .as_deref()
+                    .and_then(|h| match_binding_by_host_and_repo(h, &repo_hint, bindings));
+                if let Some(b) = matched_binding {
+                    (
+                        Some(b.credential_name.clone()),
+                        Some(if b.is_anonymous { "env_anonymous" } else { "env_binding" }.to_string()),
+                        "OK".to_string(),
+                        format!(
+                            "动态镜像引用（不要求预先存在），命中环境仓库凭证 '{}'",
+                            b.credential_name
+                        ),
+                    )
+                } else if profile.image_auth_policy == ImageAuthPolicy::Explicit {
+                    (
+                        None,
+                        None,
+                        "BLOCKED".to_string(),
+                        "环境处于强制鉴权模式 (explicit)，动态镜像缺少可匹配的静态绑定仓库或显式凭证"
+                            .to_string(),
+                    )
+                } else if let Some(def) = bindings.iter().find(|b| b.is_default) {
+                    (
+                        Some(def.credential_name.clone()),
+                        Some("env_binding".to_string()),
+                        "OK".to_string(),
+                        format!(
+                            "动态镜像引用（不要求预先存在），将回退环境默认仓库 '{}'",
+                            def.credential_name
+                        ),
+                    )
+                } else {
+                    (
+                        None,
+                        Some("anonymous".to_string()),
+                        "OK".to_string(),
+                        "包含运行期变量（不要求预先存在），构建时按实际值匹配仓库认证"
+                            .to_string(),
+                    )
+                }
+            };
+
+            out.push(PipelineImageAnalysisItem {
+                step_name: input.step_name.clone(),
+                step_type: input.step_type.clone(),
+                role: input.role.clone(),
+                dependency_kind: ImageDependencyKind::DynamicArtifact,
+                original_image: effective_raw.clone(),
+                resolved_image: effective_raw,
+                registry_host: host_hint,
+                credential_name: cred_name,
+                auth_source,
+                pull_policy: input
+                    .pull_policy
+                    .as_deref()
+                    .unwrap_or(profile.pull_policy.as_str())
+                    .to_string(),
+                status,
+                detail,
+            });
+            continue;
+        }
+
+        // Static string or static build artifact
+        let step_pull_override = if input.is_build_artifact && input.role == "build_destination" {
+            None
+        } else {
+            input.pull_policy.as_deref()
+        };
+
+        match resolve_image(
+            &effective_raw,
+            explicit_arg,
+            step_pull_override,
+            profile,
+            bindings,
+        ) {
+            Ok(resolved) => {
+                let cred_name = resolved.auth.credential_label().map(str::to_string);
+                let auth_src = resolved.auth.kind_label().to_string();
+                let pull_str = resolved.effective_pull_policy.as_str().to_string();
+                let reg_host = Some(resolved.normalized_effective.registry_host.clone());
+
+                let (status, detail) = if dependency_kind == ImageDependencyKind::DynamicArtifact {
+                    if profile.image_auth_policy == ImageAuthPolicy::LocalOnly
+                        && input.role == "build_destination"
+                    {
+                        (
+                            "WARN".to_string(),
+                            "环境处于 local_only 策略，构建产物不会自动推送至远端私有仓库"
+                                .to_string(),
+                        )
+                    } else if input.role == "build_destination"
+                        && matches!(resolved.auth, ResolvedAuth::Anonymous)
+                    {
+                        (
+                            "WARN".to_string(),
+                            "构建产物未匹配到推送仓库凭证，目标仓库需允许匿名推送或补充凭证"
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "OK".to_string(),
+                            "动态构建产物（无需预先存在于仓库，已完成目标仓库与凭证解析）"
+                                .to_string(),
+                        )
+                    }
+                } else if resolved.effective_pull_policy == ImagePullPolicy::Never {
+                    (
+                        "WARN".to_string(),
+                        "离线策略（never/local_only）：构建前需确保目标宿主机已缓存或手工导入该镜像"
+                            .to_string(),
+                    )
+                } else if resolved.mirror_applied {
+                    (
+                        "OK".to_string(),
+                        format!(
+                            "已按环境 Mirror 重写为 {}，可通过环境预检/预拉取确认",
+                            resolved.effective_image
+                        ),
+                    )
+                } else {
+                    (
+                        "OK".to_string(),
+                        "静态依赖镜像已按环境策略完成解析，可通过环境预检或预拉取就绪"
+                            .to_string(),
+                    )
+                };
+
+                out.push(PipelineImageAnalysisItem {
+                    step_name: input.step_name.clone(),
+                    step_type: input.step_type.clone(),
+                    role: input.role.clone(),
+                    dependency_kind,
+                    original_image: resolved.original_image,
+                    resolved_image: resolved.effective_image,
+                    registry_host: reg_host,
+                    credential_name: cred_name,
+                    auth_source: Some(auth_src),
+                    pull_policy: pull_str,
+                    status,
+                    detail,
+                });
+            }
+            Err(err) => {
+                out.push(PipelineImageAnalysisItem {
+                    step_name: input.step_name.clone(),
+                    step_type: input.step_type.clone(),
+                    role: input.role.clone(),
+                    dependency_kind,
+                    original_image: effective_raw.clone(),
+                    resolved_image: effective_raw.clone(),
+                    registry_host: extract_static_host_hint(&effective_raw),
+                    credential_name: explicit_arg.map(|(c, _)| c.to_string()),
+                    auth_source: None,
+                    pull_policy: input
+                        .pull_policy
+                        .as_deref()
+                        .unwrap_or(profile.pull_policy.as_str())
+                        .to_string(),
+                    status: "BLOCKED".to_string(),
+                    detail: err,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// 按目标机架构与容器运行时适配器生成批量离线迁移脚本（返回 `(export_script, import_script)`）
+pub fn build_offline_migration_script(
+    images: &[String],
+    target_platform: Option<&str>,
+    runtime_adapter: Option<&str>,
+) -> (String, String) {
+    let mut unique: Vec<String> = Vec::new();
+    for raw in images {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !trimmed.contains("${")
+            && !unique.iter().any(|u| u == trimmed)
+        {
+            unique.push(trimmed.to_string());
+        }
+    }
+
+    let platform = target_platform
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("linux/amd64");
+    let runtime_cmd = match runtime_adapter.map(str::trim).unwrap_or("") {
+        "ssh_cli_podman" => "podman",
+        "ssh_cli_sudo_podman" => "sudo -n podman",
+        "ssh_cli_sudo_docker" => "sudo -n docker",
+        _ => "docker",
+    };
+
+    if unique.is_empty() {
+        let export_empty = "# 当前环境关联的流水线暂无需要离线迁移的静态镜像\n".to_string();
+        let import_empty = format!(
+            "# 当前无待导入静态镜像；如有离线 tar 包可执行：\n# {runtime_cmd} load -i sunmao-offline-images.tar\n"
+        );
+        return (export_empty, import_empty);
+    }
+
+    let mut array_lines = String::new();
+    for img in &unique {
+        array_lines.push_str("  ");
+        array_lines.push_str(&posix_quote_arg(img));
+        array_lines.push('\n');
+    }
+
+    let quoted_platform = posix_quote_arg(platform);
+    let export_script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nPLATFORM={quoted_platform}\nOUT_TAR=\"sunmao-offline-images.tar\"\nIMAGES=(\n{array_lines})\nfor img in \"${{IMAGES[@]}}\"; do\n  echo \"[export] pulling --platform ${{PLATFORM}} ${{img}}\"\n  docker pull --platform \"${{PLATFORM}}\" \"${{img}}\"\ndone\necho \"[export] saving ${{#IMAGES[@]}} image(s) -> ${{OUT_TAR}}\"\ndocker save -o \"${{OUT_TAR}}\" \"${{IMAGES[@]}}\"\n"
+    );
+
+    let import_script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\nIN_TAR=\"${{1:-sunmao-offline-images.tar}}\"\necho \"[import] loading offline images from ${{IN_TAR}}\"\n{runtime_cmd} load -i \"${{IN_TAR}}\"\n"
+    );
+
+    (export_script, import_script)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,5 +1361,117 @@ mod tests {
         assert_eq!(normalize_target_platform("aarch64"), "linux/arm64");
         assert_eq!(normalize_target_platform("arm64"), "linux/arm64");
         assert_eq!(normalize_target_platform("armv7l"), "linux/arm/v7");
+    }
+
+    #[test]
+    fn analyze_pipeline_images_separates_static_and_dynamic_and_applies_slots() {
+        let mut profile = ImageProfilePlan {
+            image_auth_policy: ImageAuthPolicy::Explicit,
+            pull_policy: ImagePullPolicy::IfNotPresent,
+            git_clone_image: Some("harbor.corp/ci/git:2.45".into()),
+            default_runtime_image: Some("harbor.corp/base/alpine:3.20".into()),
+            ..Default::default()
+        };
+        profile
+            .registry_mirrors
+            .insert("docker.io".into(), "harbor.corp/dockerhub-proxy".into());
+
+        let bindings = vec![binding("b1", "harbor-ci", "harbor.corp", "ci", 10, false),
+            binding("b2", "harbor-prod", "harbor.corp", "", 100, true)];
+
+        let inputs = vec![
+            PipelineImageInput {
+                step_name: "shell-default".into(),
+                step_type: "shell".into(),
+                role: "runtime".into(),
+                raw_image: "alpine:3.19".into(),
+                is_default_slot: true,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+            PipelineImageInput {
+                step_name: "build-app".into(),
+                step_type: "kaniko_build".into(),
+                role: "tool_git".into(),
+                raw_image: "alpine/git:latest".into(),
+                is_default_slot: true,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+            PipelineImageInput {
+                step_name: "build-app".into(),
+                step_type: "kaniko_build".into(),
+                role: "build_destination".into(),
+                raw_image: "harbor.corp/apps/api:${COMMIT_SHA_SHORT}".into(),
+                is_default_slot: false,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: true,
+            },
+            PipelineImageInput {
+                step_name: "deploy-app".into(),
+                step_type: "deploy".into(),
+                role: "deploy".into(),
+                raw_image: "harbor.corp/apps/api:v1".into(),
+                is_default_slot: false,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: true,
+            },
+            PipelineImageInput {
+                step_name: "public-tool".into(),
+                step_type: "container_deploy".into(),
+                role: "deploy".into(),
+                raw_image: "ghcr.io/foo/bar:1".into(),
+                is_default_slot: false,
+                explicit_credential: None,
+                explicit_credential_host: None,
+                pull_policy: None,
+                is_build_artifact: false,
+            },
+        ];
+
+        let items = analyze_pipeline_images(&inputs, &profile, &bindings, false);
+        assert_eq!(items.len(), 5);
+        assert_eq!(items[0].resolved_image, "harbor.corp/base/alpine:3.20");
+        assert_eq!(items[0].dependency_kind, ImageDependencyKind::StaticDependency);
+        assert_eq!(items[0].credential_name.as_deref(), Some("harbor-prod"));
+        assert_eq!(items[0].status, "OK");
+
+        assert_eq!(items[1].resolved_image, "harbor.corp/ci/git:2.45");
+        assert_eq!(items[1].credential_name.as_deref(), Some("harbor-ci"));
+
+        assert_eq!(items[2].dependency_kind, ImageDependencyKind::DynamicArtifact);
+        assert_eq!(items[2].status, "OK");
+        assert_eq!(items[2].credential_name.as_deref(), Some("harbor-prod"));
+
+        assert_eq!(items[3].dependency_kind, ImageDependencyKind::DynamicArtifact);
+        assert_eq!(items[3].status, "OK");
+
+        // Unbound ghcr.io static dependency in explicit mode must be BLOCKED
+        assert_eq!(items[4].status, "BLOCKED");
+    }
+
+    #[test]
+    fn offline_migration_script_respects_platform_and_podman_sudo() {
+        let imgs = vec![
+            "harbor.corp/base/alpine:3.20".to_string(),
+            "harbor.corp/ci/git:2.45".to_string(),
+            "harbor.corp/base/alpine:3.20".to_string(),
+            "harbor.corp/apps/api:${TAG}".to_string(),
+        ];
+        let (exp, imp) =
+            build_offline_migration_script(&imgs, Some("linux/arm64"), Some("ssh_cli_sudo_podman"));
+        assert!(exp.contains("PLATFORM='linux/arm64'"), "{exp}");
+        assert!(exp.contains("'harbor.corp/base/alpine:3.20'"), "{exp}");
+        assert!(exp.contains("docker save -o \"${OUT_TAR}\""), "{exp}");
+        assert!(!exp.contains("${TAG}"), "dynamic ref should be excluded: {exp}");
+        assert!(imp.contains("sudo -n podman load -i"), "{imp}");
     }
 }

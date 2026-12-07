@@ -1,5 +1,6 @@
 import client from './client';
 import type {
+  EnvPipelineImagesResult,
   EnvRegistryBindingInput,
   ExecutionCapabilities,
   ExecutionEnvAuthMode,
@@ -78,6 +79,13 @@ export async function prepullExecutionEnvironmentImages(
   images: string[] = []
 ): Promise<PrepullImagesResult> {
   const { data } = await client.post(`/execution-environments/${id}/prepull`, { images });
+  return data;
+}
+
+export async function getExecutionEnvironmentPipelineImages(
+  id: string
+): Promise<EnvPipelineImagesResult> {
+  const { data } = await client.get(`/execution-environments/${id}/pipeline-images`);
   return data;
 }
 

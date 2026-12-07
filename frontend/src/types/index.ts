@@ -414,6 +414,64 @@ export interface PrepullImagesResult {
   diagnostics?: EnvDiagnostics | null;
 }
 
+export interface PipelineImageAnalysisItem {
+  step_name: string;
+  step_type: string;
+  role: string;
+  dependency_kind: 'static_dependency' | 'dynamic_artifact' | string;
+  original_image: string;
+  resolved_image: string;
+  registry_host?: string | null;
+  credential_name?: string | null;
+  auth_source?: string | null;
+  pull_policy: string;
+  status: 'OK' | 'READY' | 'PULLABLE' | 'ACTION_REQUIRED' | 'WARN' | 'BLOCKED' | 'SKIPPED' | string;
+  detail: string;
+}
+
+export interface PipelineValidateEnvSummary {
+  id?: string | null;
+  name: string;
+  kind: string;
+  is_default: boolean;
+  enabled: boolean;
+  last_test_ok?: boolean | null;
+  target_platform?: string | null;
+  image_auth_policy: string;
+  pull_policy: string;
+}
+
+export interface PipelineValidateResult {
+  ok: boolean;
+  expanded_step_count: number;
+  environment?: PipelineValidateEnvSummary | null;
+  image_analysis?: PipelineImageAnalysisItem[];
+  warnings?: string[];
+}
+
+export interface EnvPipelineImageRef {
+  image: string;
+  resolved_image: string;
+  dependency_kind: 'static_dependency' | 'dynamic_artifact' | string;
+  credential_name?: string | null;
+  pipelines: string[];
+  steps: string[];
+  cached_status?: string | null;
+}
+
+export interface EnvPipelineImagesResult {
+  environment_id: string;
+  environment_name: string;
+  kind: string;
+  target_platform?: string | null;
+  runtime_adapter: string;
+  pipeline_count: number;
+  static_images: EnvPipelineImageRef[];
+  dynamic_artifacts: EnvPipelineImageRef[];
+  offline_export_script: string;
+  offline_import_script: string;
+}
+
 export type GlobalPermission =
   | 'overall.read'
   | 'user.manage'

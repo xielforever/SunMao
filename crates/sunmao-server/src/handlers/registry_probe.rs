@@ -307,6 +307,7 @@ fn normalize_registry_base(raw: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub(crate) struct LoadedRegistryCred {
     pub credential_id: Uuid,
     pub credential_name: String,
@@ -317,6 +318,108 @@ pub(crate) struct LoadedRegistryCred {
     pub password: String,
     pub tls_verify: bool,
     pub ca_cert: Option<String>,
+}
+
+/// 按项目/全局作用域批量查询步骤显式凭证的 `registry` 域名与存在性（零解密，不泄露敏感信息）
+pub(crate) async fn load_explicit_cred_hosts(
+    db: &sqlx::PgPool,
+    project_id: Option<Uuid>,
+    specs: &[sunmao_shared::PipelineImageSpec],
+) -> AppResult<(HashMap<String, Option<String>>, HashSet<String>)> {
+    let names: Vec<String> = specs
+        .iter()
+        .filter_map(|s| s.explicit_credential.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("${"))
+        .map(str::to_string)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    if names.is_empty() {
+        return Ok((HashMap::new(), HashSet::new()));
+    }
+
+    let rows: Vec<(String, serde_json::Value)> = sqlx::query_as(
+        "SELECT name, data FROM credentials \
+         WHERE name = ANY($1) \
+           AND (scope = 'global' OR ($2::uuid IS NOT NULL AND scope = 'project' AND project_id = $2))",
+    )
+    .bind(&names)
+    .bind(project_id)
+    .fetch_all(db)
+    .await?;
+
+    let mut host_map = HashMap::new();
+    let mut found_names = HashSet::new();
+    for (name, data) in rows {
+        found_names.insert(name.clone());
+        let host = data
+            .get("registry")
+            .or_else(|| data.get("account_url"))
+            .and_then(|v| v.as_str())
+            .map(docker::normalize_registry_host_token)
+            .filter(|s| !s.is_empty());
+        host_map.insert(name, host);
+    }
+
+    let missing: HashSet<String> = names
+        .into_iter()
+        .filter(|n| !found_names.contains(n))
+        .collect();
+    Ok((host_map, missing))
+}
+
+pub(crate) fn specs_to_pipeline_inputs(
+    specs: Vec<sunmao_shared::PipelineImageSpec>,
+    explicit_hosts: &HashMap<String, Option<String>>,
+) -> Vec<docker::PipelineImageInput> {
+    specs
+        .into_iter()
+        .map(|s| {
+            let explicit_host = s
+                .explicit_credential
+                .as_deref()
+                .and_then(|c| explicit_hosts.get(c.trim()).cloned().flatten());
+            docker::PipelineImageInput {
+                step_name: s.step_name,
+                step_type: s.step_type,
+                role: s.role,
+                raw_image: s.raw_image,
+                is_default_slot: s.is_default_slot,
+                explicit_credential: s.explicit_credential,
+                explicit_credential_host: explicit_host,
+                pull_policy: s.pull_policy,
+                is_build_artifact: s.is_build_artifact,
+            }
+        })
+        .collect()
+}
+
+/// 从 `execution_environments.last_test_details` 提取 `(target_platform, cached_adapter, 镜像->预检状态映射)`
+pub(crate) fn cached_image_status_map(
+    last_test_details: Option<&serde_json::Value>,
+) -> (Option<String>, Option<String>, HashMap<String, String>) {
+    let Some(val) = last_test_details else {
+        return (None, None, HashMap::new());
+    };
+    let Ok(diag) = serde_json::from_value::<EnvDiagnostics>(val.clone()) else {
+        return (None, None, HashMap::new());
+    };
+    let adapter = diag
+        .effective_adapter
+        .or(diag.recommended_adapter)
+        .filter(|s| !s.trim().is_empty() && s != "auto");
+    let mut status_map = HashMap::new();
+    for chk in diag.image_checks {
+        if !chk.resolved_image.trim().is_empty() {
+            status_map.insert(chk.resolved_image.clone(), chk.status.clone());
+        }
+        if !chk.image.trim().is_empty() {
+            status_map.entry(chk.image).or_insert(chk.status);
+        }
+    }
+    (diag.target_platform, adapter, status_map)
 }
 
 /// 校验并归一化环境 `image_profile` JSONB（白名单拒绝空白/控制字符/`..`/非法策略），返回清洗后 JSONB 与规划结构体

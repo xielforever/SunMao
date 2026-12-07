@@ -1065,3 +1065,92 @@ pub struct CreateApiTokenResponse {
     pub token: String,
     pub item: ApiTokenResponse,
 }
+
+// ─── Pipeline 静态镜像预检与跨流水线汇总 (Phase 3 #68) ────────────
+
+/// `POST /api/pipelines/validate` 返回的单条镜像动静分离分析结果（脱敏）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineImageAnalysisItemResponse {
+    pub step_name: String,
+    pub step_type: String,
+    pub role: String,
+    /// `"static_dependency"` | `"dynamic_artifact"`
+    pub dependency_kind: String,
+    pub original_image: String,
+    pub resolved_image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_source: Option<String>,
+    pub pull_policy: String,
+    /// `"OK"` | `"READY"` | `"PULLABLE"` | `"ACTION_REQUIRED"` | `"WARN"` | `"BLOCKED"` | `"SKIPPED"`
+    pub status: String,
+    pub detail: String,
+}
+
+/// 流水线目标执行环境脱敏摘要
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PipelineValidateEnvSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    pub name: String,
+    pub kind: String,
+    pub is_default: bool,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_test_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_platform: Option<String>,
+    pub image_auth_policy: String,
+    pub pull_policy: String,
+}
+
+/// `POST /api/pipelines/validate` 完整响应（保持 `ok` 与 `expanded_step_count` 向后兼容）
+#[derive(Debug, Clone, Serialize)]
+pub struct PipelineValidateResponse {
+    pub ok: bool,
+    pub expanded_step_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<PipelineValidateEnvSummary>,
+    #[serde(default)]
+    pub image_analysis: Vec<PipelineImageAnalysisItemResponse>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// `GET /api/execution-environments/{id}/pipeline-images` 汇总项
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvPipelineImageRef {
+    pub image: String,
+    pub resolved_image: String,
+    /// `"static_dependency"` | `"dynamic_artifact"`
+    pub dependency_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_name: Option<String>,
+    #[serde(default)]
+    pub pipelines: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_status: Option<String>,
+}
+
+/// `GET /api/execution-environments/{id}/pipeline-images` 响应
+#[derive(Debug, Clone, Serialize)]
+pub struct EnvPipelineImagesResponse {
+    pub environment_id: Uuid,
+    pub environment_name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_platform: Option<String>,
+    pub runtime_adapter: String,
+    pub pipeline_count: usize,
+    #[serde(default)]
+    pub static_images: Vec<EnvPipelineImageRef>,
+    #[serde(default)]
+    pub dynamic_artifacts: Vec<EnvPipelineImageRef>,
+    pub offline_export_script: String,
+    pub offline_import_script: String,
+}

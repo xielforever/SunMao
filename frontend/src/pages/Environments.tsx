@@ -31,6 +31,7 @@ import {
   CopyOutlined,
   DesktopOutlined,
   EditOutlined,
+  ExportOutlined,
   InfoCircleOutlined,
   KeyOutlined,
   PlusOutlined,
@@ -44,6 +45,7 @@ import {
   createExecutionEnvironment,
   deleteExecutionEnvironment,
   getExecutionCapabilities,
+  getExecutionEnvironmentPipelineImages,
   getExecutionEnvironments,
   prepullExecutionEnvironmentImages,
   testDraftExecutionEnvironment,
@@ -54,6 +56,7 @@ import { useAuth } from '../hooks/useAuth';
 import { palette, tintStyle, tokens, type ToneName } from '../theme';
 import type {
   EnvDiagnostics,
+  EnvPipelineImagesResult,
   ExecutionEnvAuthMode,
   ExecutionEnvKind,
   ExecutionEnvironment,
@@ -396,6 +399,9 @@ const Environments: React.FC = () => {
   const [testingRowId, setTestingRowId] = useState<string | null>(null);
   const [modalProbing, setModalProbing] = useState(false);
   const [modalPrepulling, setModalPrepulling] = useState(false);
+  const [aggregatingImages, setAggregatingImages] = useState(false);
+  const [offlineScriptLoading, setOfflineScriptLoading] = useState(false);
+  const [offlineScriptData, setOfflineScriptData] = useState<EnvPipelineImagesResult | null>(null);
   const [draftTesting, setDraftTesting] = useState(false);
   const [savingAndProbing, setSavingAndProbing] = useState(false);
   const [draftResult, setDraftResult] = useState<TestExecutionEnvResult | null>(null);
@@ -588,6 +594,48 @@ const Environments: React.FC = () => {
       repo_prefix: '',
       priority: (idx + 1) * 10,
     }));
+
+  const openOfflineScriptModal = async (envId: string) => {
+    setOfflineScriptLoading(true);
+    try {
+      const data = await getExecutionEnvironmentPipelineImages(envId);
+      setOfflineScriptData(data);
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '加载关联流水线镜像清单失败');
+    } finally {
+      setOfflineScriptLoading(false);
+    }
+  };
+
+  const handleAggregateFromPipelines = async () => {
+    if (!editTarget) return;
+    setAggregatingImages(true);
+    try {
+      const res = await getExecutionEnvironmentPipelineImages(editTarget.id);
+      const existing = parseImageListLines(form.getFieldValue('ip_required_images_text'));
+      const merged = [...existing];
+      let added = 0;
+      for (const item of res.static_images) {
+        if (!merged.includes(item.image)) {
+          merged.push(item.image);
+          added += 1;
+        }
+      }
+      form.setFieldValue('ip_required_images_text', merged.join('\n'));
+      setDraftResult(null);
+      if (res.pipeline_count === 0) {
+        message.info('当前暂无引用此执行环境的流水线');
+      } else {
+        message.success(
+          `已扫描 ${res.pipeline_count} 条关联流水线，新增 ${added} 个静态镜像（共 ${merged.length} 个）`
+        );
+      }
+    } catch (e: unknown) {
+      message.error(e instanceof Error ? e.message : '汇总关联流水线镜像失败');
+    } finally {
+      setAggregatingImages(false);
+    }
+  };
 
   const buildImageProfilePayload = (v: Record<string, unknown>): ImageProfile | Record<string, never> => {
     const authPolicy = (String(v.ip_auth_policy || 'auto_by_domain') as ImageAuthPolicy);
@@ -1601,7 +1649,36 @@ const Environments: React.FC = () => {
                     </Form.Item>
                     <Form.Item
                       name="ip_required_images_text"
-                      label="预检关键镜像清单（每行或逗号分隔，最多 20 个）"
+                      label={
+                        <Space size={8} wrap>
+                          <span>预检关键镜像清单（每行或逗号分隔，最多 20 个）</span>
+                          {editTarget && (
+                            <>
+                              <Button
+                                size="small"
+                                type="link"
+                                style={{ paddingInline: 4 }}
+                                loading={aggregatingImages}
+                                onClick={handleAggregateFromPipelines}
+                              >
+                                从关联流水线汇总
+                              </Button>
+                              {editTarget.kind !== 'kubernetes' && (
+                                <Button
+                                  size="small"
+                                  type="link"
+                                  icon={<ExportOutlined />}
+                                  style={{ paddingInline: 4 }}
+                                  loading={offlineScriptLoading}
+                                  onClick={() => openOfflineScriptModal(editTarget.id)}
+                                >
+                                  离线迁移脚本
+                                </Button>
+                              )}
+                            </>
+                          )}
+                        </Space>
+                      }
                       extra="测试连接时仅探测这里与工具槽位镜像，不会自动触发拉取"
                     >
                       <Input.TextArea
@@ -1657,6 +1734,20 @@ const Environments: React.FC = () => {
         width={720}
         onCancel={() => setDetailEnv(null)}
         footer={[
+          ...(canManage &&
+          detailEnv &&
+          (detailEnv.kind === 'local_docker' || detailEnv.kind === 'remote_docker')
+            ? [
+                <Button
+                  key="offline-script"
+                  icon={<ExportOutlined />}
+                  loading={offlineScriptLoading}
+                  onClick={() => openOfflineScriptModal(detailEnv.id)}
+                >
+                  离线迁移脚本
+                </Button>,
+              ]
+            : []),
           ...(canManage &&
           detailEnv &&
           (detailEnv.kind === 'local_docker' || detailEnv.kind === 'remote_docker') &&
@@ -1753,6 +1844,118 @@ const Environments: React.FC = () => {
               <Typography.Text type="secondary">暂无结构化诊断记录，请点击列表中的「测试」重新探测。</Typography.Text>
             )}
           </div>
+        )}
+      </Modal>
+
+      <Modal
+        title={`批量离线镜像迁移脚本：${offlineScriptData?.environment_name ?? ''}`}
+        open={Boolean(offlineScriptData)}
+        width={760}
+        onCancel={() => setOfflineScriptData(null)}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setOfflineScriptData(null)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        {offlineScriptData && (
+          <Space direction="vertical" size="middle" style={{ width: '100%' }}>
+            <Space wrap size={6}>
+              <Tag bordered={false} style={tintStyle('blue')}>
+                关联流水线：{offlineScriptData.pipeline_count} 条
+              </Tag>
+              <Tag bordered={false} style={tintStyle('green')}>
+                静态依赖镜像：{offlineScriptData.static_images.length} 个
+              </Tag>
+              <Tag bordered={false} style={tintStyle('purple')}>
+                动态产物（免迁移）：{offlineScriptData.dynamic_artifacts.length} 个
+              </Tag>
+              <Tag bordered={false} style={tintStyle('teal')}>
+                目标架构：{offlineScriptData.target_platform || 'linux/amd64'}
+              </Tag>
+              <Tag bordered={false} style={tintStyle('gray')}>
+                通道：{offlineScriptData.runtime_adapter || 'docker'}
+              </Tag>
+            </Space>
+
+            {offlineScriptData.static_images.length > 0 && (
+              <div>
+                <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
+                  关联流水线静态依赖镜像清单
+                </Typography.Text>
+                <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                  {offlineScriptData.static_images.map((item) => (
+                    <div
+                      key={`${item.image}-${item.resolved_image}`}
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        fontSize: 12,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(0, 0, 0, 0.02)',
+                      }}
+                    >
+                      <Typography.Text className="sm-mono">{item.image}</Typography.Text>
+                      <Space size={4} wrap>
+                        {item.cached_status && (
+                          <Tag bordered={false} style={tintStyle(item.cached_status === 'READY' ? 'green' : 'orange')}>
+                            {item.cached_status}
+                          </Tag>
+                        )}
+                        <Typography.Text type="secondary">
+                          {item.pipelines.join(', ')}
+                        </Typography.Text>
+                      </Space>
+                    </div>
+                  ))}
+                </Space>
+              </div>
+            )}
+
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <Typography.Text strong style={{ fontSize: 13 }}>
+                  步骤 1：在有网机器批量拉取并打包导出（{offlineScriptData.target_platform || 'linux/amd64'}）
+                </Typography.Text>
+                <Button
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() => copyCmdText(offlineScriptData.offline_export_script, '导出脚本')}
+                >
+                  复制导出脚本
+                </Button>
+              </div>
+              <Input.TextArea
+                readOnly
+                autoSize={{ minRows: 4, maxRows: 10 }}
+                className="sm-mono"
+                value={offlineScriptData.offline_export_script}
+              />
+            </div>
+
+            <div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                <Typography.Text strong style={{ fontSize: 13 }}>
+                  步骤 2：拷贝 `sunmao-offline-images.tar` 至目标节点并批量导入
+                </Typography.Text>
+                <Button
+                  size="small"
+                  icon={<CopyOutlined />}
+                  onClick={() => copyCmdText(offlineScriptData.offline_import_script, '导入脚本')}
+                >
+                  复制导入脚本
+                </Button>
+              </div>
+              <Input.TextArea
+                readOnly
+                autoSize={{ minRows: 3, maxRows: 6 }}
+                className="sm-mono"
+                value={offlineScriptData.offline_import_script}
+              />
+            </div>
+          </Space>
         )}
       </Modal>
     </div>

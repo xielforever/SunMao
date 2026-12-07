@@ -1391,6 +1391,385 @@ impl PipelineDef {
             }
         }
     }
+
+    /// 递归提取流水线引用的全部容器镜像与 Helm OCI Chart（结合 `env` 与 `params.default` 做静态变量展开）
+    pub fn referenced_image_specs(&self, defaults: &PipelineImageDefaults) -> Vec<PipelineImageSpec> {
+        let vars = self.static_env_map();
+        let mut destinations = std::collections::HashSet::new();
+        Self::collect_build_destinations(&self.steps, &vars, &mut destinations);
+        if let Some(post) = &self.post {
+            Self::collect_build_destinations(&post.always, &vars, &mut destinations);
+            Self::collect_build_destinations(&post.on_success, &vars, &mut destinations);
+            Self::collect_build_destinations(&post.on_failure, &vars, &mut destinations);
+        }
+
+        let mut out = Vec::new();
+        Self::collect_step_images(&self.steps, &vars, &destinations, defaults, &mut out);
+        if let Some(post) = &self.post {
+            Self::collect_step_images(&post.always, &vars, &destinations, defaults, &mut out);
+            Self::collect_step_images(&post.on_success, &vars, &destinations, defaults, &mut out);
+            Self::collect_step_images(&post.on_failure, &vars, &destinations, defaults, &mut out);
+        }
+        out
+    }
+
+    fn static_env_map(&self) -> HashMap<String, String> {
+        let mut vars = HashMap::new();
+        for param in &self.params {
+            if let Some(def) = &param.default {
+                vars.insert(param.name.clone(), def.clone());
+            }
+        }
+        if let Some(env_map) = &self.env {
+            for (k, v) in env_map {
+                vars.insert(k.clone(), v.clone());
+            }
+        }
+        vars
+    }
+
+    fn expand_static_vars(raw: &str, vars: &HashMap<String, String>) -> String {
+        let mut current = raw.to_string();
+        for _ in 0..8 {
+            let mut next = String::with_capacity(current.len());
+            let mut rest = current.as_str();
+            let mut changed = false;
+            while let Some(start) = rest.find("${") {
+                next.push_str(&rest[..start]);
+                let after_open = &rest[start + 2..];
+                if let Some(end) = after_open.find('}') {
+                    let key = &after_open[..end];
+                    if let Some(val) = vars.get(key) {
+                        next.push_str(val);
+                        changed = true;
+                    } else {
+                        next.push_str("${");
+                        next.push_str(key);
+                        next.push('}');
+                    }
+                    rest = &after_open[end + 1..];
+                } else {
+                    next.push_str(&rest[start..]);
+                    rest = "";
+                    break;
+                }
+            }
+            next.push_str(rest);
+            current = next;
+            if !changed {
+                break;
+            }
+        }
+        current
+    }
+
+    fn expand_opt_trimmed(raw: Option<&str>, vars: &HashMap<String, String>) -> Option<String> {
+        raw.map(|s| Self::expand_static_vars(s, vars))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    fn collect_build_destinations(
+        steps: &[StepDef],
+        vars: &HashMap<String, String>,
+        out: &mut std::collections::HashSet<String>,
+    ) {
+        for step in steps {
+            match step {
+                StepDef::KanikoBuild { destination, .. } => {
+                    let expanded = Self::expand_static_vars(destination, vars).trim().to_string();
+                    if !expanded.is_empty() {
+                        out.insert(expanded);
+                    }
+                }
+                StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
+                    Self::collect_build_destinations(inner, vars, out);
+                }
+                StepDef::If { then_steps, else_steps, .. } => {
+                    Self::collect_build_destinations(then_steps, vars, out);
+                    Self::collect_build_destinations(else_steps, vars, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_step_images(
+        steps: &[StepDef],
+        vars: &HashMap<String, String>,
+        destinations: &std::collections::HashSet<String>,
+        defaults: &PipelineImageDefaults,
+        out: &mut Vec<PipelineImageSpec>,
+    ) {
+        for step in steps {
+            match step {
+                StepDef::KanikoBuild {
+                    name,
+                    context,
+                    destination,
+                    credential,
+                    ..
+                } => {
+                    let exp_dest = Self::expand_static_vars(destination, vars).trim().to_string();
+                    let exp_ctx = Self::expand_static_vars(context, vars).trim().to_string();
+                    let exp_cred = Self::expand_opt_trimmed(credential.as_deref(), vars);
+                    if exp_ctx.starts_with("git://")
+                        || ((exp_ctx.starts_with("https://") || exp_ctx.starts_with("http://"))
+                            && exp_ctx.ends_with(".git"))
+                    {
+                        out.push(PipelineImageSpec {
+                            step_name: name.clone(),
+                            step_type: "kaniko_build".to_string(),
+                            role: "tool_git".to_string(),
+                            raw_image: defaults.git_image.clone(),
+                            is_default_slot: true,
+                            explicit_credential: None,
+                            pull_policy: None,
+                            is_build_artifact: false,
+                        });
+                    }
+                    out.push(PipelineImageSpec {
+                        step_name: name.clone(),
+                        step_type: "kaniko_build".to_string(),
+                        role: "tool_kaniko".to_string(),
+                        raw_image: defaults.kaniko_image.clone(),
+                        is_default_slot: true,
+                        explicit_credential: None,
+                        pull_policy: None,
+                        is_build_artifact: false,
+                    });
+                    if !exp_dest.is_empty() {
+                        out.push(PipelineImageSpec {
+                            step_name: name.clone(),
+                            step_type: "kaniko_build".to_string(),
+                            role: "build_destination".to_string(),
+                            raw_image: exp_dest,
+                            is_default_slot: false,
+                            explicit_credential: exp_cred,
+                            pull_policy: None,
+                            is_build_artifact: true,
+                        });
+                    }
+                }
+                StepDef::Shell { name, image, .. } => {
+                    let exp_img = Self::expand_opt_trimmed(image.as_deref(), vars);
+                    let (raw_image, is_default_slot) = match exp_img {
+                        Some(img) => (img, false),
+                        None => (defaults.default_shell_image.clone(), true),
+                    };
+                    out.push(PipelineImageSpec {
+                        step_name: name.clone(),
+                        step_type: "shell".to_string(),
+                        role: "runtime".to_string(),
+                        raw_image,
+                        is_default_slot,
+                        explicit_credential: None,
+                        pull_policy: None,
+                        is_build_artifact: false,
+                    });
+                }
+                StepDef::ContainerDeploy {
+                    name,
+                    image,
+                    pull_policy,
+                    registry_credential,
+                    ..
+                } => {
+                    let exp_img = Self::expand_static_vars(image, vars).trim().to_string();
+                    if !exp_img.is_empty() {
+                        let is_build_artifact = destinations.contains(&exp_img);
+                        out.push(PipelineImageSpec {
+                            step_name: name.clone(),
+                            step_type: "container_deploy".to_string(),
+                            role: "deploy".to_string(),
+                            raw_image: exp_img,
+                            is_default_slot: false,
+                            explicit_credential: Self::expand_opt_trimmed(registry_credential.as_deref(), vars),
+                            pull_policy: Self::expand_opt_trimmed(pull_policy.as_deref(), vars),
+                            is_build_artifact,
+                        });
+                    }
+                }
+                StepDef::Deploy {
+                    name,
+                    image_overrides,
+                    ..
+                } => {
+                    for ov in image_overrides {
+                        let exp_img = Self::expand_static_vars(&ov.image, vars).trim().to_string();
+                        if !exp_img.is_empty() {
+                            let is_build_artifact = destinations.contains(&exp_img);
+                            out.push(PipelineImageSpec {
+                                step_name: name.clone(),
+                                step_type: "deploy".to_string(),
+                                role: "deploy".to_string(),
+                                raw_image: exp_img,
+                                is_default_slot: false,
+                                explicit_credential: None,
+                                pull_policy: None,
+                                is_build_artifact,
+                            });
+                        }
+                    }
+                }
+                StepDef::HelmDeploy {
+                    name,
+                    chart,
+                    version,
+                    helm_version,
+                    helm_image,
+                    registry_credential,
+                    ..
+                } => {
+                    let exp_helm_img = Self::expand_opt_trimmed(helm_image.as_deref(), vars);
+                    let exp_helm_ver = Self::expand_opt_trimmed(helm_version.as_deref(), vars);
+                    let is_default_slot = exp_helm_img.is_none() && exp_helm_ver.is_none();
+                    let raw_helm = resolve_helm_image_with_map(
+                        &defaults.helm_image,
+                        &defaults.helm_images,
+                        exp_helm_img.as_deref(),
+                        exp_helm_ver.as_deref(),
+                    );
+                    out.push(PipelineImageSpec {
+                        step_name: name.clone(),
+                        step_type: "helm_deploy".to_string(),
+                        role: "tool_helm".to_string(),
+                        raw_image: raw_helm,
+                        is_default_slot,
+                        explicit_credential: None,
+                        pull_policy: None,
+                        is_build_artifact: false,
+                    });
+
+                    if let Some(exp_chart) = Self::expand_opt_trimmed(chart.as_deref(), vars) {
+                        if let Some(stripped) = exp_chart.strip_prefix("oci://") {
+                            let chart_ref = stripped.trim().trim_end_matches('/');
+                            if !chart_ref.is_empty() {
+                                let last_seg = chart_ref.rsplit('/').next().unwrap_or(chart_ref);
+                                let has_ref = last_seg.contains(':') || last_seg.contains('@');
+                                let exp_ver = Self::expand_opt_trimmed(version.as_deref(), vars);
+                                let full_oci = match exp_ver {
+                                    Some(ver) if !has_ref => format!("{chart_ref}:{ver}"),
+                                    _ => chart_ref.to_string(),
+                                };
+                                let is_build_artifact = destinations.contains(&full_oci);
+                                out.push(PipelineImageSpec {
+                                    step_name: name.clone(),
+                                    step_type: "helm_deploy".to_string(),
+                                    role: "oci_chart".to_string(),
+                                    raw_image: full_oci,
+                                    is_default_slot: false,
+                                    explicit_credential: Self::expand_opt_trimmed(registry_credential.as_deref(), vars),
+                                    pull_policy: None,
+                                    is_build_artifact,
+                                });
+                            }
+                        }
+                    }
+                }
+                StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
+                    Self::collect_step_images(inner, vars, destinations, defaults, out);
+                }
+                StepDef::If { then_steps, else_steps, .. } => {
+                    Self::collect_step_images(then_steps, vars, destinations, defaults, out);
+                    Self::collect_step_images(else_steps, vars, destinations, defaults, out);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// 流水线静态镜像提取的平台默认镜像槽位
+#[derive(Debug, Clone)]
+pub struct PipelineImageDefaults {
+    pub git_image: String,
+    pub kaniko_image: String,
+    pub helm_image: String,
+    pub helm_images: HashMap<String, String>,
+    pub default_shell_image: String,
+}
+
+impl Default for PipelineImageDefaults {
+    fn default() -> Self {
+        Self {
+            git_image: "alpine/git:latest".to_string(),
+            kaniko_image: "gcr.io/kaniko-project/executor:v1.23.2".to_string(),
+            helm_image: "alpine/helm:3.17.3".to_string(),
+            helm_images: HashMap::new(),
+            default_shell_image: "alpine:3.19".to_string(),
+        }
+    }
+}
+
+impl From<&crate::config::ExecutorConfig> for PipelineImageDefaults {
+    fn from(cfg: &crate::config::ExecutorConfig) -> Self {
+        Self {
+            git_image: cfg.git_image.clone(),
+            kaniko_image: cfg.kaniko_image.clone(),
+            helm_image: cfg.helm_image.clone(),
+            helm_images: cfg.helm_images.clone(),
+            default_shell_image: "alpine:3.19".to_string(),
+        }
+    }
+}
+
+/// 流水线静态扫描提取出的镜像依赖项
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineImageSpec {
+    pub step_name: String,
+    pub step_type: String,
+    /// `tool_git` | `tool_kaniko` | `tool_helm` | `runtime` | `deploy` | `build_destination` | `oci_chart`
+    pub role: String,
+    pub raw_image: String,
+    pub is_default_slot: bool,
+    pub explicit_credential: Option<String>,
+    pub pull_policy: Option<String>,
+    pub is_build_artifact: bool,
+}
+
+/// 按优先级解析 Helm 容器执行镜像（供运行期与静态分析共用）
+pub fn resolve_helm_image_with_map(
+    default_helm_image: &str,
+    helm_images: &HashMap<String, String>,
+    helm_image: Option<&str>,
+    helm_version: Option<&str>,
+) -> String {
+    if let Some(img) = helm_image.map(str::trim).filter(|s| !s.is_empty()) {
+        return img.to_string();
+    }
+    if let Some(ver) = helm_version.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(mapped) = helm_images.get(ver) {
+            if !mapped.trim().is_empty() {
+                return mapped.trim().to_string();
+            }
+        }
+        let normalized = ver.strip_prefix('v').unwrap_or(ver);
+        if let Some(mapped) = helm_images.get(normalized) {
+            if !mapped.trim().is_empty() {
+                return mapped.trim().to_string();
+            }
+        }
+        let mut prefix_matches: Vec<(&String, &String)> = helm_images
+            .iter()
+            .filter(|(k, v)| {
+                !v.trim().is_empty()
+                    && (k.strip_prefix('v').unwrap_or(k.as_str()).starts_with(&format!("{normalized}."))
+                        || normalized.starts_with(&format!("{}.", k.strip_prefix('v').unwrap_or(k.as_str()))))
+            })
+            .collect();
+        prefix_matches.sort_by(|a, b| b.0.cmp(a.0));
+        if let Some((_, mapped)) = prefix_matches.first() {
+            return mapped.trim().to_string();
+        }
+        let base = default_helm_image.trim();
+        let repo = match base.rsplit_once(':') {
+            Some((left, right)) if !right.contains('/') => left,
+            _ => base,
+        };
+        return format!("{repo}:{normalized}");
+    }
+    default_helm_image.to_string()
 }
 
 #[cfg(test)]
@@ -1893,5 +2272,128 @@ steps:
         let p = PipelineDef::from_yaml(yaml).unwrap();
         assert!(p.validate().is_ok());
         assert!(p.referenced_credential_names().is_empty());
+    }
+
+    #[test]
+    fn test_referenced_image_specs_recurses_control_flow_expands_vars_and_marks_artifacts() {
+        let yaml = r#"
+name: full-matrix
+params:
+  - name: TAG
+    type: string
+    default: v2.1.0
+  - name: BRANCH
+    type: string
+env:
+  REG: harbor.corp/team-a
+steps:
+  - type: shell
+    name: default-shell
+    script: echo ok
+  - type: if
+    name: branch-build
+    condition: "${DEPLOY_ENV} == \"prod\""
+    then_steps:
+      - type: kaniko_build
+        name: build-api
+        dockerfile: Dockerfile
+        context: https://git.corp/org/app.git
+        destination: ${REG}/api:${TAG}
+        credential: harbor-cred
+    else_steps:
+      - type: shell
+        name: alt-shell
+        image: ${REG}/tools:1.0
+        script: echo alt
+  - type: while
+    name: wait-loop
+    condition: "false"
+    steps:
+      - type: container_deploy
+        name: deploy-static
+        image: nginx:alpine
+        pull_policy: if_not_present
+  - type: for_each
+    name: deploy-services
+    items: "a,b"
+    steps:
+      - type: deploy
+        name: k8s-rollout
+        namespace: prod
+        deployment: app
+        image_overrides:
+          - container: api
+            image: ${REG}/api:${TAG}
+post:
+  always:
+    - type: helm_deploy
+      name: cleanup-chart
+      action: upgrade
+      release: app
+      namespace: prod
+      chart: oci://harbor.corp/charts/app
+      version: "1.2.3"
+      helm_version: "3.16.4"
+      registry_credential: oci-cred
+  on_failure:
+    - type: container_deploy
+      name: notify-runner
+      image: busybox:${DYNAMIC_TAG}
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        let specs = p.referenced_image_specs(&PipelineImageDefaults::default());
+
+        assert!(specs.iter().any(|s| {
+            s.step_name == "default-shell"
+                && s.role == "runtime"
+                && s.raw_image == "alpine:3.19"
+                && s.is_default_slot
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "build-api"
+                && s.role == "tool_git"
+                && s.raw_image == "alpine/git:latest"
+                && s.is_default_slot
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "build-api"
+                && s.role == "build_destination"
+                && s.raw_image == "harbor.corp/team-a/api:v2.1.0"
+                && s.is_build_artifact
+                && s.explicit_credential.as_deref() == Some("harbor-cred")
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "alt-shell"
+                && s.raw_image == "harbor.corp/team-a/tools:1.0"
+                && !s.is_default_slot
+                && !s.is_build_artifact
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "deploy-static"
+                && s.raw_image == "nginx:alpine"
+                && !s.is_build_artifact
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "k8s-rollout"
+                && s.raw_image == "harbor.corp/team-a/api:v2.1.0"
+                && s.is_build_artifact
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "cleanup-chart"
+                && s.role == "tool_helm"
+                && s.raw_image == "alpine/helm:3.16.4"
+                && !s.is_default_slot
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "cleanup-chart"
+                && s.role == "oci_chart"
+                && s.raw_image == "harbor.corp/charts/app:1.2.3"
+                && s.explicit_credential.as_deref() == Some("oci-cred")
+        }));
+        assert!(specs.iter().any(|s| {
+            s.step_name == "notify-runner"
+                && s.raw_image == "busybox:${DYNAMIC_TAG}"
+                && !s.is_build_artifact
+        }));
     }
 }

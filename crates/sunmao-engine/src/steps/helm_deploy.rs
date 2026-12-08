@@ -6,7 +6,7 @@
 //! - 支持 `upgrade`（`upgrade --install`）、`rollback`、`uninstall`、`template`
 //! - 敏感参数与凭据仅通过临时 Secret / 0600 临时文件传入，日志严格脱敏，执行后无条件清理
 
-use crate::clients::docker::{redact_docker_host, DockerAuthContext, RuntimeChoice};
+use crate::clients::docker::{DockerAuthContext, RuntimeChoice};
 use crate::clients::kubernetes::{attach_build_id_label, build_helm_pod, KubeClient, PodPhase};
 use crate::log_capture::LogCapture;
 use std::collections::BTreeMap;
@@ -33,7 +33,9 @@ pub struct HelmDeployParams {
     pub values_files: Vec<String>,
     pub values_inline: Option<String>,
     pub set: BTreeMap<String, String>,
+    pub set_string: BTreeMap<String, String>,
     pub set_secrets: BTreeMap<String, String>,
+    pub dependency_update: bool,
     pub kubeconfig: Option<String>,
     /// (registry_host, username, password) 用于 OCI 或 HTTP Repo 认证
     pub registry_auth: Option<(Option<String>, String, String)>,
@@ -210,10 +212,11 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
             shell_quote(repo_url)
         );
         if params.registry_auth.is_some() {
-            add_cmd.push_str(&format!(
-                " --username \"$(cat {dir}/registry-user)\" --password \"$(cat {dir}/registry-pass)\"",
-                dir = shell_quote(secret_dir)
-            ));
+            add_cmd = format!(
+                "cat {dir}/registry-pass | helm repo add sunmao-repo {url} --force-update --username \"$(cat {dir}/registry-user)\" --password-stdin",
+                dir = shell_quote(secret_dir),
+                url = shell_quote(repo_url),
+            );
         }
         lines.push(add_cmd);
         lines.push("helm repo update sunmao-repo".to_string());
@@ -227,6 +230,23 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
     } else {
         chart_ref.map(str::to_string)
     };
+
+    // 2.5 本地 Chart 按需更新子依赖（仅对非 oci:// 且无 repo_url 的本地 Chart 执行）
+    if params.dependency_update
+        && matches!(params.action, HelmAction::Upgrade | HelmAction::Template)
+        && params
+            .repo_url
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("")
+            .is_empty()
+    {
+        if let Some(target) = effective_chart.as_deref() {
+            if !target.starts_with("oci://") {
+                lines.push(format!("helm dependency update {}", shell_quote(target)));
+            }
+        }
+    }
 
     // 3. 拼装核心 Helm 命令
     let mut cmd: Vec<String> = vec!["helm".to_string()];
@@ -248,29 +268,7 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
                 cmd.push("--version".to_string());
                 cmd.push(shell_quote(ver));
             }
-            for vf in &params.values_files {
-                if !vf.trim().is_empty() {
-                    cmd.push("-f".to_string());
-                    cmd.push(shell_quote(vf.trim()));
-                }
-            }
-            if params
-                .values_inline
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                cmd.push("-f".to_string());
-                cmd.push(shell_quote(&format!("{secret_dir}/inline-values.yaml")));
-            }
-            if !params.set_secrets.is_empty() {
-                cmd.push("-f".to_string());
-                cmd.push(shell_quote(&format!("{secret_dir}/secrets-values.yaml")));
-            }
-            for (k, v) in &params.set {
-                cmd.push("--set-string".to_string());
-                cmd.push(shell_quote(&format!("{k}={v}")));
-            }
+            append_helm_values_args(&mut cmd, params, secret_dir);
             if params.atomic {
                 cmd.push("--atomic".to_string());
             }
@@ -332,29 +330,7 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
                 cmd.push("--version".to_string());
                 cmd.push(shell_quote(ver));
             }
-            for vf in &params.values_files {
-                if !vf.trim().is_empty() {
-                    cmd.push("-f".to_string());
-                    cmd.push(shell_quote(vf.trim()));
-                }
-            }
-            if params
-                .values_inline
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
-            {
-                cmd.push("-f".to_string());
-                cmd.push(shell_quote(&format!("{secret_dir}/inline-values.yaml")));
-            }
-            if !params.set_secrets.is_empty() {
-                cmd.push("-f".to_string());
-                cmd.push(shell_quote(&format!("{secret_dir}/secrets-values.yaml")));
-            }
-            for (k, v) in &params.set {
-                cmd.push("--set-string".to_string());
-                cmd.push(shell_quote(&format!("{k}={v}")));
-            }
+            append_helm_values_args(&mut cmd, params, secret_dir);
         }
     }
 
@@ -366,6 +342,43 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
 
     lines.push(cmd.join(" "));
     Ok(lines.join("\n"))
+}
+
+/// 拼装 values 与覆盖参数：保证 `set_secrets` 优先级最高（抑制同 key 的普通 `set`/`set_string` 防止覆盖且不泄漏明文）
+fn append_helm_values_args(cmd: &mut Vec<String>, params: &HelmDeployParams, secret_dir: &str) {
+    for vf in &params.values_files {
+        if !vf.trim().is_empty() {
+            cmd.push("-f".to_string());
+            cmd.push(shell_quote(vf.trim()));
+        }
+    }
+    if params
+        .values_inline
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        cmd.push("-f".to_string());
+        cmd.push(shell_quote(&format!("{secret_dir}/inline-values.yaml")));
+    }
+    for (k, v) in &params.set {
+        if params.set_secrets.contains_key(k) {
+            continue;
+        }
+        cmd.push("--set".to_string());
+        cmd.push(shell_quote(&format!("{k}={v}")));
+    }
+    for (k, v) in &params.set_string {
+        if params.set_secrets.contains_key(k) {
+            continue;
+        }
+        cmd.push("--set-string".to_string());
+        cmd.push(shell_quote(&format!("{k}={v}")));
+    }
+    if !params.set_secrets.is_empty() {
+        cmd.push("-f".to_string());
+        cmd.push(shell_quote(&format!("{secret_dir}/secrets-values.yaml")));
+    }
 }
 
 /// 构建临时 Secret / 临时目录中的文件条目（仅包含需要的敏感与内联文件）
@@ -392,10 +405,11 @@ fn build_secret_files(params: &HelmDeployParams) -> anyhow::Result<BTreeMap<Stri
     Ok(files)
 }
 
-/// 在 Kubernetes 集群中临时拉起指定版本的 Helm Pod 执行，并在结束时无条件清理 Pod 与临时 Secret
+/// 在 Kubernetes 集群中临时拉起指定版本的 Helm Pod 执行，支持响应取消并在结束时无条件清理 Pod 与临时 Secret
 pub async fn execute_in_kubernetes(
     kube: &KubeClient,
     params: &HelmDeployParams,
+    cancel_rx: Option<&tokio::sync::watch::Receiver<bool>>,
     log: &mut LogCapture,
 ) -> anyhow::Result<()> {
     let suffix = rand_suffix();
@@ -458,10 +472,43 @@ pub async fn execute_in_kubernetes(
         return Err(anyhow::anyhow!("Failed to create helm pod: {}", e));
     }
 
-    // Pod 等待超时比 helm --timeout 多留 60 秒以容纳镜像拉取与 atomic 回滚完成
-    let phase = kube
-        .wait_pod_completion(&params.build_namespace, &pod_name, params.timeout_secs + 60)
-        .await;
+    // Pod 等待超时比 helm --timeout 多留 60 秒以容纳镜像拉取与 atomic 回滚完成，并响应构建取消信号
+    let mut cancelled = false;
+    let phase = if let Some(rx) = cancel_rx {
+        if *rx.borrow() {
+            cancelled = true;
+            log.append("[helm_deploy] Build cancelled; cleaning up temporary Helm pod...\n");
+            Ok(PodPhase::Failed {
+                reason: "Cancelled".to_string(),
+                message: "build cancelled".to_string(),
+            })
+        } else {
+            let mut rx_clone = rx.clone();
+            tokio::select! {
+                res = kube.wait_pod_completion(&params.build_namespace, &pod_name, params.timeout_secs + 60) => res,
+                _ = async {
+                    loop {
+                        if rx_clone.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                        if *rx_clone.borrow() {
+                            break;
+                        }
+                    }
+                } => {
+                    cancelled = true;
+                    log.append("[helm_deploy] Build cancelled; cleaning up temporary Helm pod...\n");
+                    Ok(PodPhase::Failed {
+                        reason: "Cancelled".to_string(),
+                        message: "build cancelled".to_string(),
+                    })
+                }
+            }
+        }
+    } else {
+        kube.wait_pod_completion(&params.build_namespace, &pod_name, params.timeout_secs + 60)
+            .await
+    };
 
     match kube.get_pod_logs(&params.build_namespace, &pod_name).await {
         Ok(raw_logs) => {
@@ -492,6 +539,10 @@ pub async fn execute_in_kubernetes(
         }
     }
 
+    if cancelled {
+        return Err(anyhow::anyhow!("helm_deploy cancelled"));
+    }
+
     match phase {
         Ok(PodPhase::Succeeded) => {
             log.append("[helm_deploy] Completed successfully!\n");
@@ -510,13 +561,23 @@ pub async fn execute_in_kubernetes(
     }
 }
 
-/// 在本地或远程 Docker 中临时拉起指定版本的 Helm 容器执行
+/// 在本地 Docker 中临时拉起指定版本的 Helm 容器执行（远程 Docker 暂不支持本地临时凭据与工作区挂载）
 pub async fn execute_in_docker(
     choice: &RuntimeChoice,
     auth: Option<&DockerAuthContext>,
     params: &HelmDeployParams,
     log: &mut LogCapture,
 ) -> anyhow::Result<()> {
+    if let RuntimeChoice::RemoteDocker {
+        runtime_adapter, ..
+    } = choice
+    {
+        anyhow::bail!(
+            "helm_deploy 暂不支持远程 Docker 模式（{}，控制面临时凭据与工作区无法直接挂载到远端容器主机），请改用 Kubernetes 或 local_docker 执行环境",
+            runtime_adapter.as_str()
+        );
+    }
+
     let secret_files = build_secret_files(params)?;
     let redactions = collect_redaction_targets(params);
     let temp_dir = write_temp_secret_dir(params.build_id, &secret_files)?;
@@ -556,26 +617,7 @@ pub async fn execute_in_docker(
     args.push(script);
 
     let mut cmd = Command::new("docker");
-    if let RuntimeChoice::RemoteDocker {
-        docker_host,
-        runtime_adapter,
-        ..
-    } = choice
-    {
-        if runtime_adapter.is_ssh_cli() {
-            anyhow::bail!(
-                "helm_deploy 暂不支持 {} 模式（需要本地卷挂载临时凭据），请改用 Kubernetes 或 docker_socket 执行环境",
-                runtime_adapter.as_str()
-            );
-        }
-        log.append(&format!(
-            "[helm_deploy] DOCKER_HOST={}\n",
-            redact_docker_host(docker_host)
-        ));
-        cmd.env("DOCKER_HOST", docker_host);
-    } else {
-        cmd.env_remove("DOCKER_HOST");
-    }
+    cmd.env_remove("DOCKER_HOST");
     if let Some(ctx) = auth {
         ctx.apply_to_command(&mut cmd);
     }
@@ -700,7 +742,10 @@ mod tests {
 
     fn sample_params() -> HelmDeployParams {
         let mut set = BTreeMap::new();
-        set.insert("image.tag".to_string(), "v1.2.3".to_string());
+        set.insert("replicaCount".to_string(), "3".to_string());
+        set.insert("service.enabled".to_string(), "false".to_string());
+        let mut set_string = BTreeMap::new();
+        set_string.insert("image.tag".to_string(), "20261208".to_string());
         let mut set_secrets = BTreeMap::new();
         set_secrets.insert("db.password".to_string(), "SuperSecretPg17!".to_string());
         HelmDeployParams {
@@ -715,7 +760,9 @@ mod tests {
             values_files: vec!["deploy/helm/demo/values-prod.yaml".to_string()],
             values_inline: Some("replicaCount: 2\n".to_string()),
             set,
+            set_string,
             set_secrets,
+            dependency_update: false,
             kubeconfig: Some("apiVersion: v1\nusers:\n- user:\n    token: secret-k8s-token-999999\n".to_string()),
             registry_auth: None,
             service_account: None,
@@ -800,5 +847,58 @@ mod tests {
         assert!(!scrubbed.contains("SuperSecretPg17!"));
         assert!(!scrubbed.contains("secret-k8s-token-999999"));
         assert!(scrubbed.contains("***REDACTED***"));
+    }
+
+    #[test]
+    fn test_helm_set_vs_set_string_secret_precedence_and_http_stdin_and_dep_update() {
+        let mut params = sample_params();
+        // Same key in set/set_string must be suppressed when present in set_secrets
+        params.set.insert("db.password".to_string(), "wrong-plain".to_string());
+        params.set_string.insert("db.password".to_string(), "wrong-str".to_string());
+        params.dependency_update = true;
+
+        let script = build_helm_script(&params, POD_SECRET_DIR).unwrap();
+        assert!(script.contains("helm dependency update 'deploy/helm/demo'"), "{script}");
+        assert!(script.contains("--set 'replicaCount=3'"), "{script}");
+        assert!(script.contains("--set 'service.enabled=false'"), "{script}");
+        assert!(script.contains("--set-string 'image.tag=20261208'"), "{script}");
+        assert!(!script.contains("wrong-plain"), "{script}");
+        assert!(!script.contains("wrong-str"), "{script}");
+
+        // HTTP repo uses --password-stdin and skips dependency update
+        let mut http_params = sample_params();
+        http_params.chart = Some("my-chart".to_string());
+        http_params.repo_url = Some("https://charts.example.com".to_string());
+        http_params.registry_auth = Some((None, "repo-u".to_string(), "repo-p".to_string()));
+        http_params.dependency_update = true;
+        let http_script = build_helm_script(&http_params, POD_SECRET_DIR).unwrap();
+        assert!(http_script.contains("--password-stdin"), "{http_script}");
+        assert!(!http_script.contains("--password "), "{http_script}");
+        assert!(!http_script.contains("helm dependency update"), "{http_script}");
+        assert!(!http_script.contains("repo-p"), "{http_script}");
+    }
+
+    #[tokio::test]
+    async fn test_execute_in_docker_rejects_remote_docker_adapters() {
+        let params = sample_params();
+        let bus = crate::event::EventBus::new(4);
+        let mut log = LogCapture::new(params.build_id, "helm".to_string(), bus);
+
+        for adapter in [
+            crate::clients::docker::RuntimeAdapter::DockerSocket,
+            crate::clients::docker::RuntimeAdapter::SshCliPodman,
+        ] {
+            let remote = RuntimeChoice::RemoteDocker {
+                name: "113-docker".to_string(),
+                docker_host: "ssh://root@10.0.0.1".to_string(),
+                auth_mode: crate::clients::docker::DockerAuthMode::Ssh,
+                runtime_adapter: adapter,
+                credential_id: None,
+            };
+            let err = execute_in_docker(&remote, None, &params, &mut log)
+                .await
+                .expect_err("RemoteDocker should be rejected cleanly");
+            assert!(err.to_string().contains("暂不支持远程 Docker 模式"), "{err}");
+        }
     }
 }

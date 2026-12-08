@@ -539,12 +539,18 @@ pub enum StepDef {
         /// 内联 YAML values 内容
         #[serde(default)]
         values_inline: Option<String>,
-        /// 普通键值覆盖（--set-string）
+        /// 普通键值覆盖（--set，保留数值/布尔等原生类型）
         #[serde(default)]
         set: HashMap<String, String>,
+        /// 字符串键值覆盖（--set-string，专用于纯数字镜像 tag 或短 SHA）
+        #[serde(default)]
+        set_string: HashMap<String, String>,
         /// 敏感键值覆盖（支持 ${VAR} 或 cred:<凭证名>.<字段名>，挂载为临时 Secret 并日志脱敏）
         #[serde(default)]
         set_secrets: HashMap<String, String>,
+        /// 是否在本地 Chart 执行前运行 `helm dependency update`
+        #[serde(default)]
+        dependency_update: bool,
         /// 目标集群 kubeconfig 凭证名（支持跨命名空间/外部集群；留空走当前集群 ServiceAccount）
         #[serde(default)]
         kubeconfig_credential: Option<String>,
@@ -2177,7 +2183,11 @@ steps:
     atomic: true
     wait: true
     set:
-      image.tag: "${BRANCH}-${BUILD_NUMBER}"
+      replicaCount: "3"
+      service.enabled: "false"
+    set_string:
+      image.tag: "20261208"
+    dependency_update: true
     set_secrets:
       db.password: "cred:pg-secret.password"
     kubeconfig_credential: prod-cluster-kc
@@ -2191,6 +2201,20 @@ steps:
         let p = PipelineDef::from_yaml(yaml).unwrap();
         assert!(p.validate().is_ok());
         assert_eq!(p.steps[0].step_type(), "helm_deploy");
+        match &p.steps[0] {
+            StepDef::HelmDeploy { set_string, dependency_update, .. } => {
+                assert_eq!(set_string.get("image.tag").map(String::as_str), Some("20261208"));
+                assert!(*dependency_update);
+            }
+            other => panic!("expected HelmDeploy, got {other:?}"),
+        }
+        match &p.steps[1] {
+            StepDef::HelmDeploy { set_string, dependency_update, .. } => {
+                assert!(set_string.is_empty());
+                assert!(!*dependency_update);
+            }
+            other => panic!("expected HelmDeploy, got {other:?}"),
+        }
 
         let conflict = r#"
 name: bad-helm

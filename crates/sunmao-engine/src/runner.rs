@@ -2057,7 +2057,9 @@ impl PipelineRunner {
                 values_files,
                 values_inline,
                 set,
+                set_string,
                 set_secrets,
+                dependency_update,
                 kubeconfig_credential,
                 registry_credential,
                 service_account,
@@ -2141,6 +2143,11 @@ impl PipelineRunner {
                     sub_set.insert(substitute_env(k, env), substitute_env(v, env));
                 }
 
+                let mut sub_set_string = std::collections::BTreeMap::new();
+                for (k, v) in set_string {
+                    sub_set_string.insert(substitute_env(k, env), substitute_env(v, env));
+                }
+
                 let mut sub_set_secrets = std::collections::BTreeMap::new();
                 for (k, v) in set_secrets {
                     let key = substitute_env(k, env);
@@ -2196,7 +2203,9 @@ impl PipelineRunner {
                     values_files: sub_values_files,
                     values_inline: sub_values_inline,
                     set: sub_set,
+                    set_string: sub_set_string,
                     set_secrets: sub_set_secrets,
+                    dependency_update: *dependency_update,
                     kubeconfig,
                     registry_auth,
                     service_account,
@@ -2247,11 +2256,42 @@ impl PipelineRunner {
                     crate::clients::docker::select_runtime(requested, &registered, capabilities)
                         .map_err(|err| anyhow::anyhow!(err))?;
                 let mut params = params;
+                let mut env_ctx_opt: Option<EnvImageContext> = None;
+                let mut helm_res_opt: Option<StepImageResolution> = None;
                 if !matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
                     let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
                     let env_ctx = self
                         .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
                         .await?;
+                    // 若使用 oci:// Chart 且未填步骤显式凭证，回退按环境绑定镜像仓库继承鉴权信息
+                    if params.registry_auth.is_none() {
+                        if let Some(oci_path) = params
+                            .chart
+                            .as_deref()
+                            .map(str::trim)
+                            .and_then(|c| c.strip_prefix("oci://"))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let oci_ref = match params.version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                Some(ver) => format!("{}:{}", oci_path.trim_end_matches('/'), ver),
+                                None => oci_path.to_string(),
+                            };
+                            if let Ok(oci_res) = self
+                                .resolve_step_image(build_id, project_id, masker, &env_ctx, &oci_ref, None, None)
+                                .await
+                            {
+                                if let Some((reg_host, user, pass)) = oci_res.auth {
+                                    masker.register(&pass);
+                                    log.append(&format!(
+                                        "[helm_deploy] inherited OCI registry credentials from environment ({reg_host})\n"
+                                    ));
+                                    params.registry_auth = Some((Some(reg_host), user, pass));
+                                }
+                            }
+                        }
+                    }
+
                     let raw_helm_image = if helm_image_override
                         .as_deref()
                         .is_some_and(|s| !s.trim().is_empty())
@@ -2294,19 +2334,24 @@ impl PipelineRunner {
                         steps::helm_deploy::execute_in_docker(&choice, auth_ctx.as_ref(), &params, log).await?;
                         return Ok(None);
                     }
+                    env_ctx_opt = Some(env_ctx);
+                    helm_res_opt = Some(helm_res);
                 }
 
                 match &choice {
                     crate::clients::docker::RuntimeChoice::Kubernetes {
                         name,
                         credential_id,
-                        ..
+                        namespace,
                     } => {
                         if credential_id.is_some() && params.workspace_host_path.is_some() {
                             return Err(anyhow::anyhow!(
                                 "External Kubernetes environment '{}' cannot mount local workspace hostPath for helm_deploy",
                                 name.as_deref().unwrap_or("kubernetes")
                             ));
+                        }
+                        if let Some(ext_ns) = namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            params.build_namespace = ext_ns.to_string();
                         }
                         let ext_kube;
                         let kube = if let Some(ref cid) = credential_id {
@@ -2322,7 +2367,42 @@ impl PipelineRunner {
                                 anyhow::anyhow!("Kubernetes client not available for helm_deploy")
                             })?
                         };
-                        steps::helm_deploy::execute_in_kubernetes(kube, &params, log).await?;
+                        let mut ephemeral_pull_secret: Option<String> = None;
+                        if helm_res_opt.as_ref().is_some_and(|r| r.auth.is_some()) {
+                            let include_env = !matches!(
+                                env_ctx_opt.as_ref().map(|c| c.profile.image_auth_policy),
+                                Some(crate::clients::docker::ImageAuthPolicy::LocalOnly)
+                            );
+                            if let Some(sec) = self
+                                .create_ephemeral_registry_secret(
+                                    build_id,
+                                    project_id,
+                                    masker,
+                                    kube,
+                                    &params.build_namespace,
+                                    None,
+                                    name.as_deref().or(requested),
+                                    &params.helm_image,
+                                    include_env,
+                                )
+                                .await?
+                            {
+                                params.image_pull_secret = Some(sec.clone());
+                                ephemeral_pull_secret = Some(sec);
+                            }
+                        }
+                        let exec_res = steps::helm_deploy::execute_in_kubernetes(kube, &params, cancel_rx, log).await;
+                        if let Some(sec_name) = ephemeral_pull_secret.as_deref() {
+                            if let Err(e) = kube.delete_secret(&params.build_namespace, sec_name).await {
+                                tracing::warn!(
+                                    namespace = %params.build_namespace,
+                                    secret = %sec_name,
+                                    error = %e,
+                                    "Failed to cleanup ephemeral helm registry secret"
+                                );
+                            }
+                        }
+                        exec_res?;
                     }
                     crate::clients::docker::RuntimeChoice::LocalDocker
                     | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => unreachable!(),

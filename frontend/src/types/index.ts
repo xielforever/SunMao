@@ -203,7 +203,9 @@ export type StepDef =
         values_files?: string[];
         values_inline?: string;
         set?: Record<string, string>;
+        set_string?: Record<string, string>;
         set_secrets?: Record<string, string>;
+        dependency_update?: boolean;
         kubeconfig_credential?: string;
         registry_credential?: string;
         service_account?: string;

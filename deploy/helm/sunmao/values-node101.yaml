@@ -1,0 +1,91 @@
+# node101 Kubernetes 集群非敏感部署配置（命名空间 sunmao，外部 PG 17 + Nacos 3 全托管 + NodePort 自动分配 + 复用集群 harbor-pull）
+#
+# 配合本地敏感覆盖文件部署（均已被 .gitignore 忽略）：
+#   helm upgrade --install sunmao deploy/helm/sunmao -n sunmao --kubeconfig deploy/sunmao.kubeconfig \
+#     -f deploy/helm/sunmao/values-node101.yaml \
+#     -f deploy/helm/sunmao/values-node101.local.yaml
+#
+# 前置步骤：
+#   1. 在 Nacos 3 控制台（http://10.40.64.101:30881/）初始化管理员，创建 sunmao 命名空间（ID: sunmao）与账号；
+#   2. 将 deploy/nacos/sunmao-node101.local.toml 发布至 Nacos（Namespace=sunmao, Group=DEFAULT_GROUP, Data ID=sunmao.toml, 格式=TOML）；
+#   3. 镜像已推至 10.40.64.101:30002/sunmao/（业务镜像）与 library/（kaniko-executor）。
+
+imagePullSecrets:
+  - name: harbor-pull
+
+# 复用集群 sunmao 命名空间中已有的 secret/harbor-pull（不重复创建）
+swrPullSecret:
+  create: false
+  name: harbor-pull
+  registry: 10.40.64.101:30002
+
+postgres:
+  # 使用 infra-prd 命名空间统一运维的 PostgreSQL 17（连接串由 Nacos sunmao.toml 托管）
+  enabled: false
+
+server:
+  replicaCount: 1
+  image:
+    repository: 10.40.64.101:30002/sunmao/sunmao-server
+    # 构建推送时按实际镜像 Tag 覆盖
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+frontend:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: 10.40.64.101:30002/sunmao/sunmao-frontend
+    # 构建推送时按实际镜像 Tag 覆盖
+    tag: v0.2.0
+    pullPolicy: IfNotPresent
+
+config:
+  executor:
+    # 与 Nacos sunmao.toml 中 executor.build_namespace 保持一致
+    buildNamespace: sunmao
+    imagePullSecret: harbor-pull
+    kanikoImage: 10.40.64.101:30002/library/kaniko-executor:v1.23.2
+    gitImage: 10.40.64.101:30002/dockerhub/alpine/git:latest
+    helmImage: 10.40.64.101:30002/dockerhub/alpine/helm:3.17.3
+    defaultShellImage: 10.40.64.101:30002/dockerhub/library/alpine:3.19
+
+  swr:
+    region: ""
+    registry: 10.40.64.101:30002
+    organization: sunmao
+
+  nacos:
+    enabled: true
+    # Nacos 全量配置托管模式：K8s 侧仅保留 bootstrap 与 Nacos 连接凭据
+    manageAllConfig: true
+    serverAddr: nacos.infra-prd.svc.cluster.local:8848
+    namespace: sunmao
+    group: DEFAULT_GROUP
+    dataId: sunmao.toml
+    serviceName: sunmao-server
+    configEnabled: true
+    registerEnabled: true
+    failFast: true
+
+rbac:
+  create: true
+  serviceAccountName: sunmao-server
+  helmDeployNamespaces: []
+  # sunmao-admin 为命名空间级权限，不启用集群级 ClusterRole
+  clusterWideHelm: false
+
+service:
+  type: ClusterIP
+  external:
+    enabled: true
+    type: NodePort
+    # 30080 已被集群其他服务占用，由 K8s 自动分配空闲 NodePort；如需固定端口请在确认空闲后指定
+    nodePort: null

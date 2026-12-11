@@ -14,10 +14,25 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       labels:
         {{- include "sunmao.serverSelectorLabels" . | nindent 8 }}
     spec:
       serviceAccountName: {{ include "sunmao.serviceAccountName" . }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
@@ -118,6 +133,12 @@ spec:
                 secretKeyRef:
                   name: {{ include "sunmao.authSecretName" . }}
                   key: webhook-secret
+            - name: SUNMAO_GITHUB_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "sunmao.authSecretName" . }}
+                  key: github-webhook-secret
+                  optional: true
             {{- end }}
           volumeMounts:
             - name: config

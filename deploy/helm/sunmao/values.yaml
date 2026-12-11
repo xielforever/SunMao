@@ -7,6 +7,14 @@ fullnameOverride: ""
 
 imagePullSecrets: []
 
+# Pod 附加注解（server / frontend / postgres 共用）
+podAnnotations: {}
+
+# 节点调度亲和配置（server / frontend / postgres 共用）
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
 # 私有镜像仓库拉取 Secret 配置（按需开启）
 swrPullSecret:
   create: false
@@ -49,6 +57,11 @@ frontend:
       memory: 128Mi
 
 config:
+  server:
+    # 允许跨域访问的前端 Origin 白名单（留空则使用后端内置默认值 ["http://localhost:5173"]）
+    corsOrigins: []
+    # 外部可访问的控制台基础 URL（用于 Commit Status 回调链接，如 https://ci.example.com）
+    publicUrl: ""
   database:
     maxConnections: 10
     minConnections: 2
@@ -58,9 +71,22 @@ config:
     workspacePvcClaim: ""
     kanikoImage: gcr.io/kaniko-project/executor:v1.23.2
     gitImage: alpine/git:latest
-    # 留空时默认使用当前 Helm Release 所在的命名空间 (.Release.Namespace)
+    # 默认 Helm 执行镜像（未在流水线步骤指定 helm_image / helm_version 时使用）
+    helmImage: alpine/helm:3.17.3
+    # 多版本 Helm 执行镜像映射表（如 "3.14": <registry>/alpine-helm:3.14.4）
+    helmImages: {}
+    # 默认 Shell 执行镜像（当步骤、流水线和环境均未指定时回退）
+    defaultShellImage: alpine:3.19
+    # 留空时默认使用当前 Helm Release 所在的命名空间 (.Release.Namespace)；
+    # 若开启 Nacos 全量托管模式，请确保此处与 Nacos 中 executor.build_namespace 一致（Chart 依据此值授予跨命名空间 RBAC）
     buildNamespace: ""
     maxConcurrent: 3
+    # 部署超时时间（秒）
+    deployTimeoutSecs: 180
+    # SSE 事件总线容量（变更后需重启生效）
+    eventBusCapacity: 2048
+    # Host 档遇到显式 shell.image 时是否严格拦截（false 仅告警并继续）
+    strictImageRuntime: false
     imagePullSecret: ""
   gitee:
     apiBase: https://gitee.com/api/v5
@@ -71,6 +97,8 @@ config:
   auth:
     enabled: true
     tokenExpirySecs: 86400
+    # 初始管理员用户名
+    adminUsername: admin
     # 若使用已有 Secret，填写名称后不再由 Chart 创建 sunmao-auth-secret
     existingSecret: ""
     secretName: sunmao-auth-secret
@@ -80,6 +108,8 @@ config:
     # 64 字符 hex（32 字节 AES-256-GCM 密钥）
     encryptionKey: ""
     webhookSecret: ""
+    # GitHub Webhook HMAC-SHA256 校验密钥（留空时回退复用 webhookSecret）
+    githubWebhookSecret: ""
   nacos:
     enabled: false
     # true 时进入 Nacos 全量配置托管模式：ConfigMap 仅保留 Nacos bootstrap，
@@ -153,3 +183,21 @@ service:
     enabled: false
     type: NodePort
     nodePort: 30080
+
+# Ingress 入口配置（仅在 frontend.enabled=true 时创建）
+ingress:
+  enabled: false
+  className: ""
+  # 提示：SSE 日志流路由 /api/builds/ 需要关闭代理缓冲，例如使用 nginx-ingress 时建议配置：
+  #   nginx.ingress.kubernetes.io/proxy-buffering: "off"
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  annotations: {}
+  hosts:
+    - host: sunmao.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  # - secretName: sunmao-tls
+  #   hosts:
+  #     - sunmao.example.com

@@ -24,9 +24,16 @@ data:
     register_enabled = {{ .Values.config.nacos.registerEnabled }}
     fail_fast = {{ .Values.config.nacos.failFast }}
     {{- else }}
+    {{- $srvCfg := .Values.config.server | default dict }}
     [server]
     host = "0.0.0.0"
     port = {{ .Values.server.port }}
+    {{- with $srvCfg.corsOrigins }}
+    cors_origins = {{ toJson . }}
+    {{- end }}
+    {{- with $srvCfg.publicUrl }}
+    public_url = {{ . | quote }}
+    {{- end }}
 
     [database]
     max_connections = {{ .Values.config.database.maxConnections }}
@@ -36,9 +43,21 @@ data:
     work_dir = {{ .Values.config.executor.workDir | quote }}
     kaniko_image = {{ .Values.config.executor.kanikoImage | quote }}
     git_image = {{ .Values.config.executor.gitImage | quote }}
+    helm_image = {{ .Values.config.executor.helmImage | default "alpine/helm:3.17.3" | quote }}
+    default_shell_image = {{ .Values.config.executor.defaultShellImage | default "alpine:3.19" | quote }}
     build_namespace = {{ include "sunmao.buildNamespace" . | quote }}
     max_concurrent = {{ .Values.config.executor.maxConcurrent }}
+    deploy_timeout_secs = {{ .Values.config.executor.deployTimeoutSecs | default 180 }}
+    event_bus_capacity = {{ .Values.config.executor.eventBusCapacity | default 2048 }}
+    strict_image_runtime = {{ .Values.config.executor.strictImageRuntime | default false }}
     image_pull_secret = {{ .Values.config.executor.imagePullSecret | default "" | quote }}
+    {{- with .Values.config.executor.helmImages }}
+
+    [executor.helm_images]
+    {{- range $k, $v := . }}
+    {{ $k | quote }} = {{ $v | quote }}
+    {{- end }}
+    {{- end }}
 
     [gitee]
     api_base = {{ .Values.config.gitee.apiBase | quote }}
@@ -51,6 +70,7 @@ data:
     [auth]
     enabled = {{ .Values.config.auth.enabled }}
     token_expiry_secs = {{ .Values.config.auth.tokenExpirySecs }}
+    admin_username = {{ .Values.config.auth.adminUsername | default "admin" | quote }}
 
     [nacos]
     enabled = {{ .Values.config.nacos.enabled }}

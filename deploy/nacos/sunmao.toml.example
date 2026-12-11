@@ -1,69 +1,103 @@
-# SunMao Nacos 配置中心标准模板（CCE infra Nacos 3 + PostgreSQL 17）
+# SunMao Nacos 配置中心通用模板（TOML）
 #
-# Nacos 位置建议：
-#   Namespace: sunmao
+# Nacos 发布位置建议：
+#   Namespace: <NACOS_NAMESPACE_ID>   # 注意：Helm/Nacos bootstrap 中需填写命名空间 ID（"public" 对应空字符串 ""）
 #   Group:     DEFAULT_GROUP
 #   Data ID:   sunmao.toml
 #   格式:      TOML
 #
-# 热更新说明：
-#   [热更新] 标记的字段在 Nacos 发布后无需重启 Pod 即自动生效（含安全校验与失败回滚保护）。
-#   [需重启] 标记的字段变更后服务会保留现连接并在日志及 /readyz 的 pending_restart_fields 中提示滚动重启。
+# 重要说明：
+#   1. 远端配置中的 `[nacos]` 段会被后端显式忽略（Nacos 连接信息属于本地 bootstrap-only 配置）。
+#   2. `executor.build_namespace` 必须与 Helm values 中的 `config.executor.buildNamespace` 保持一致，
+#      Helm 会依据后者为构建命名空间授予跨命名空间 RBAC 权限。
+#   3. `executor.image_pull_secret` 必须与 Helm 创建或集群中预建的镜像拉取 Secret 同名。
+#   4. `auth.encryption_key` 上线后请保持固定，变更会导致数据库中已加密的凭证无法解密。
+#   5. 标注说明：[热更新] 发布后自动生效（含校验与回滚）；[需重启] 变更后需滚动重启 Pod（/readyz 的 pending_restart_fields 会提示）。
 #
 # 安全提醒：
-#   本文件仅包含占位符，切勿将真实密码/密钥提交至 Git；请在 Nacos 中为 `sunmao` 命名空间配置独立最小权限账号。
+#   本文件仅包含占位符，切勿将真实密码或密钥提交至 Git；请在 Nacos 中为该命名空间配置独立最小权限账号。
 
 [server]
-# [需重启] 监听地址与端口
+# [需重启] 可选，默认 "0.0.0.0"：服务监听地址
 host = "0.0.0.0"
+# [需重启] 可选，默认 8080：服务监听端口（须与 Helm server.port 一致）
 port = 8080
-# [热更新] 允许跨域访问的前端 Origin 白名单
-cors_origins = ["http://localhost:5173"]
+# [热更新] 可选，默认 ["http://localhost:5173"]：允许跨域访问的前端 Origin 白名单
+cors_origins = ["https://<SUNMAO_DOMAIN>"]
+# [热更新] 可选，默认 ""：外部可访问的控制台基础 URL（用于 Git Commit Status 回调链接）
+public_url = "https://<SUNMAO_DOMAIN>"
 
 [database]
-# [需重启] CCE infra 命名空间 PostgreSQL 17 连接串（全新空库，启动自动执行 migrations/0001-0009）
-# 若 PG 17 强制启用 TLS，请将 sslmode 改为 require
-url = "postgres://sunmao:<PG17_PASSWORD>@infra-core-postgres-headless.infra.svc.cluster.local:5432/sunmao?sslmode=disable"
-# [需重启] 连接池大小
+# [需重启] 必填：PostgreSQL 17 连接串（空库即可，启动自动执行 migrations）
+# 若 PG 强制启用 TLS，请将 sslmode 改为 require 或 verify-full；
+# 注意：口令中若包含 @ : / # % ? 等特殊字符，必须先做 URL 编码（例如 @ -> %40）。
+url = "postgres://<DB_USER>:<URL_ENCODED_DB_PASSWORD>@<PG_HOST>:5432/<DB_NAME>?sslmode=disable"
+# [需重启] 可选，默认 10：连接池最大连接数
 max_connections = 20
+# [需重启] 可选，默认 2：连接池最小连接数
 min_connections = 2
 
 [executor]
-# [热更新] 构建工作目录、构建镜像、命名空间、并发上限、部署超时与私有镜像拉取 Secret
+# [热更新] 可选，默认 "/tmp/sunmao-builds"：构建工作目录（须与 Helm config.executor.workDir 一致）
 work_dir = "/tmp/sunmao-builds"
-kaniko_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/kaniko-executor:v1.23.2"
-git_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-git:latest"
-# [热更新] 默认 Helm 执行镜像（未指定 helm_version / helm_image 时使用）
-helm_image = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3"
-build_namespace = "sunmao"
+# [热更新] 可选（离线/内网集群必填），默认 "gcr.io/kaniko-project/executor:v1.23.2"：Kaniko 镜像构建器镜像
+kaniko_image = "<REGISTRY>/<ORG>/kaniko-executor:v1.23.2"
+# [热更新] 可选（离线/内网集群必填），默认 "alpine/git:latest"：Git 检出 initContainer 镜像
+git_image = "<REGISTRY>/<ORG>/alpine-git:latest"
+# [热更新] 可选（离线/内网集群必填），默认 "alpine/helm:3.17.3"：默认 Helm 执行镜像
+helm_image = "<REGISTRY>/<ORG>/alpine-helm:3.17.3"
+# [热更新] 可选（离线/内网集群必填），默认 "alpine:3.19"：默认 Shell 执行镜像（步骤/流水线/环境均未指定时回退）
+default_shell_image = "<REGISTRY>/<ORG>/alpine:3.19"
+# [热更新] 可选，代码默认 "sunmao-builds"：构建 Pod 所在命名空间（须与 Helm config.executor.buildNamespace 一致）
+build_namespace = "<BUILD_NAMESPACE>"
+# [热更新] 可选，默认 3：最大并发构建数
 max_concurrent = 3
+# [热更新] 可选，默认 180：Helm/部署步骤超时时间（秒）
 deploy_timeout_secs = 180
-image_pull_secret = "swr-pull-secret"
-# [需重启] SSE 事件总线容量
+# [热更新] 可选，默认 ""：步骤 Pod 拉取私有镜像使用的 Secret 名称（须与 Helm 侧同名，留空表示不挂载）
+image_pull_secret = "<PULL_SECRET_NAME>"
+# [热更新] 可选，默认 false：Host 档遇到显式 shell.image 时是否严格拦截（false 仅记录告警并继续）
+strict_image_runtime = false
+# [需重启] 可选，默认 2048：SSE 日志事件总线容量
 event_bus_capacity = 2048
 
-# [热更新] 多版本 Helm 执行镜像映射表（Pipeline 步骤声明 helm_version 时按此表解析）
+# [热更新] 可选，默认空表：多版本 Helm 执行镜像映射表（Pipeline 步骤声明 helm_version 时按此表解析）
 [executor.helm_images]
-"3.14" = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.14.4"
-"3.17" = "swr.cn-east-2.myhuaweicloud.com/dx_x2era/alpine-helm:3.17.3"
+"3.14" = "<REGISTRY>/<ORG>/alpine-helm:3.14.4"
+"3.17" = "<REGISTRY>/<ORG>/alpine-helm:3.17.3"
 
 [gitee]
-# [热更新] Gitee OpenAPI 基址与 Webhook 校验密钥
+# [热更新] 可选，默认 "https://gitee.com/api/v5"：Gitee OpenAPI 基址（私有化 Gitee 需修改）
 api_base = "https://gitee.com/api/v5"
+# [热更新] 可选，默认 ""：Gitee Webhook 校验密钥
 webhook_secret = "<WEBHOOK_SECRET>"
 
+[github]
+# [热更新] 可选，默认 ""：GitHub Webhook HMAC-SHA256 校验密钥（留空时回退复用 gitee.webhook_secret）
+webhook_secret = "<GITHUB_WEBHOOK_SECRET>"
+
+[gitlab]
+# [热更新] 可选，默认 ""：GitLab Webhook X-Gitlab-Token 校验密钥（留空时回退复用 gitee.webhook_secret）
+webhook_secret = "<GITLAB_WEBHOOK_SECRET>"
+
 [swr]
-# [热更新] 华为云 SWR 默认区域、仓库地址与组织
-region = "cn-east-2"
-registry = "swr.cn-east-2.myhuaweicloud.com"
-organization = "dx_x2era"
+# [热更新] 可选，默认 ""：镜像推送仓库配置（非华为云 SWR 时可留空或按目标仓库约定填写）
+region = "<REGISTRY_REGION>"
+registry = "<REGISTRY_HOST>"
+organization = "<REGISTRY_ORG>"
 
 [auth]
-# [热更新] 登录认证开关、JWT 签名密钥、过期时间、管理员账号口令与凭证 AES-256-GCM 加密密钥
+# [热更新] 可选（生产环境必填 true），默认 false：是否启用登录认证与生产安全校验
 enabled = true
+# [热更新] auth.enabled=true 时必填：JWT 签名密钥（长度 >= 16 且不得为默认值，建议 >= 32 字符）
+# 生成示例：openssl rand -base64 48
 jwt_secret = "<JWT_SECRET_AT_LEAST_32_CHARS>"
+# [热更新] 可选，默认 86400：JWT Token 过期时间（秒）
 token_expiry_secs = 86400
+# [热更新] 可选，默认 "admin"：初始管理员用户名
 admin_username = "admin"
+# [热更新] auth.enabled=true 时必填：初始管理员密码（不得为默认值 admin123）
 admin_password = "<STRONG_ADMIN_PASSWORD>"
-# 64 字符 hex（32 字节），上线后请保持固定，变更前需评估存量加密凭证解密兼容性
+# [热更新] auth.enabled=true 时必填：凭证 AES-256-GCM 加密密钥（必须为 64 字符 hex / 32 字节，上线后不可更改）
+# 生成示例：openssl rand -hex 32
 encryption_key = "<64_HEX_ENCRYPTION_KEY>"

@@ -1,0 +1,168 @@
+# SunMao 新环境 Helm 非敏感配置模板（可安全提交至 Git）
+#
+# 使用说明：
+#   1. 复制本文件为 values-<env>.yaml，将所有 <...> 占位符替换为目标集群实际值；
+#   2. 敏感凭据（镜像仓库密码、数据库密码、JWT/加密密钥、Nacos 密码等）请基于
+#      values-secrets.example.yaml 复制为 values-<env>.local.yaml（已被 .gitignore 忽略）或通过 --set 传入；
+#   3. 镜像 tag 建议固定为发布版本号（如 v0.1.0 或 commit SHA），勿在生产环境使用 latest。
+#
+# 部署示例：
+#   helm upgrade --install sunmao deploy/helm/sunmao -n <NAMESPACE> --create-namespace \
+#     -f deploy/helm/sunmao/values-<env>.yaml \
+#     -f deploy/helm/sunmao/values-<env>.local.yaml
+
+# 镜像拉取 Secret 列表（如在集群预建了 Secret，直接填在此处；与 swrPullSecret.name 保持一致）
+imagePullSecrets:
+  - name: <PULL_SECRET_NAME>
+
+# 由 Chart 自动创建 dockerconfigjson Secret（若已在集群手动预建 Secret，请改为 create: false）
+swrPullSecret:
+  create: true
+  name: <PULL_SECRET_NAME>
+  registry: "<REGISTRY>"
+
+# 节点调度约束（按需填写）
+podAnnotations: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+server:
+  replicaCount: 1
+  image:
+    repository: "<REGISTRY>/<ORG>/sunmao-server"
+    # 生产环境请替换为具体版本 tag，勿长期使用 latest
+    tag: "<VERSION>"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 500m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+frontend:
+  enabled: true
+  replicaCount: 1
+  image:
+    repository: "<REGISTRY>/<ORG>/sunmao-frontend"
+    # 生产环境请替换为具体版本 tag，勿长期使用 latest
+    tag: "<VERSION>"
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 200m
+      memory: 128Mi
+
+# 数据库配置（二选一）：
+#   模式 A：内置 PostgreSQL 17（postgres.enabled: true，适合独立集群快速落地）
+#   模式 B：外部 PostgreSQL 17（postgres.enabled: false，填写 external.* 或由 Nacos 托管）
+postgres:
+  enabled: true
+  image:
+    repository: "<REGISTRY>/<ORG>/postgres"
+    tag: "17-alpine"
+  persistence:
+    enabled: true
+    storageClassName: "<STORAGE_CLASS>"
+    size: 20Gi
+  # --- 若改用外部 PostgreSQL，将上面 enabled 设为 false 并启用下面 external 配置 ---
+  # external:
+  #   host: "<PG_HOST>"
+  #   port: 5432
+  #   database: sunmao
+  #   username: sunmao
+  #   sslMode: disable
+
+config:
+  server:
+    corsOrigins:
+      - "https://<SUNMAO_DOMAIN>"
+    publicUrl: "https://<SUNMAO_DOMAIN>"
+
+  executor:
+    # 多节点集群若需跨节点共享构建目录，请填 RWX 模式的 PVC 名称；留空则使用 hostPath 单节点亲和
+    workspacePvcClaim: ""
+    kanikoImage: "<REGISTRY>/<ORG>/kaniko-executor:v1.23.2"
+    gitImage: "<REGISTRY>/<ORG>/alpine-git:latest"
+    helmImage: "<REGISTRY>/<ORG>/alpine-helm:3.17.3"
+    helmImages:
+      "3.14": "<REGISTRY>/<ORG>/alpine-helm:3.14.4"
+      "3.17": "<REGISTRY>/<ORG>/alpine-helm:3.17.3"
+    defaultShellImage: "<REGISTRY>/<ORG>/alpine:3.19"
+    # 留空默认使用 Release 所在命名空间；若开启 Nacos 全托管模式，须与 Nacos executor.build_namespace 一致
+    buildNamespace: ""
+    maxConcurrent: 3
+    deployTimeoutSecs: 180
+    eventBusCapacity: 2048
+    strictImageRuntime: false
+    imagePullSecret: "<PULL_SECRET_NAME>"
+
+  gitee:
+    apiBase: "https://gitee.com/api/v5"
+
+  # 镜像推送目标仓库配置（非华为云 SWR 环境可留空或按实际情况填写）
+  swr:
+    region: "<REGISTRY_REGION>"
+    registry: "<REGISTRY>"
+    organization: "<ORG>"
+
+  auth:
+    enabled: true
+    tokenExpirySecs: 86400
+    adminUsername: admin
+    # 若已在集群预建认证 Secret，可填写 existingSecret，由 Chart 跳过创建
+    existingSecret: ""
+
+  # Nacos 配置中心（默认关闭；如需开启 Nacos 全量托管，请先按 deploy/nacos/sunmao.toml.example 发布配置，
+  # 再将 enabled / manageAllConfig / failFast 设为 true，并填写 serverAddr 与 namespace ID）
+  nacos:
+    enabled: false
+    manageAllConfig: false
+    serverAddr: "<NACOS_HOST>:8848"
+    grpcPort: ""
+    namespace: "<NACOS_NAMESPACE_ID>"
+    group: DEFAULT_GROUP
+    dataId: sunmao.toml
+    serviceName: sunmao-server
+    configEnabled: true
+    registerEnabled: true
+    failFast: false
+    existingSecret: ""
+
+rbac:
+  create: true
+  serviceAccountName: sunmao-server
+  # 允许 SunMao 通过 Helm 部署到的同集群其他命名空间列表
+  helmDeployNamespaces: []
+  # 若需允许部署到任意命名空间（含 --create-namespace），请设为 true（需集群管理员授权）
+  clusterWideHelm: false
+
+service:
+  type: ClusterIP
+  webPort: 80
+  apiPort: 8080
+  external:
+    enabled: false
+    type: NodePort
+    nodePort: 30080
+
+ingress:
+  enabled: false
+  className: "<INGRESS_CLASS>"
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  hosts:
+    - host: "<SUNMAO_DOMAIN>"
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  # - secretName: sunmao-tls
+  #   hosts:
+  #     - "<SUNMAO_DOMAIN>"

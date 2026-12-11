@@ -3,7 +3,8 @@
 # Stage 2: 最小运行时镜像
 
 # === Build Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/rust:1.96-slim AS builder
+ARG BASE_REGISTRY=10.40.64.101:30002/dockerhub/library
+FROM ${BASE_REGISTRY}/rust:1.96-slim AS builder
 
 # 使用华为云镜像源加速 apt
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \
@@ -32,7 +33,7 @@ RUN sed -i 's/\r$//' migrations/*.sql
 RUN cargo build --release --package sunmao-server
 
 # === Runtime Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/debian:trixie-slim
+FROM ${BASE_REGISTRY}/debian:trixie-slim
 
 # 使用华为云镜像源加速 apt
 RUN sed -i 's|deb.debian.org|mirrors.huaweicloud.com|g' /etc/apt/sources.list.d/debian.sources 2>/dev/null || \

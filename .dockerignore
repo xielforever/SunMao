@@ -7,6 +7,10 @@ docs/
 examples/
 test-projects/
 *-kubeconfig*.yaml
+*.kubeconfig
+deploy/
+*.local
+*.local.*
 *.log
 *.md
 !README.md

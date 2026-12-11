@@ -6,6 +6,25 @@ SunMao 已通过 Helm 部署完成（前后端已拆分为独立 Deployment / Se
    生产环境请务必设置：--set postgres.persistence.enabled=true（或设置 postgres.enabled=false 接入外部 PostgreSQL 17）。
 {{- end }}
 
+{{- if and .Values.swrPullSecret.create (or (not .Values.swrPullSecret.username) (not .Values.swrPullSecret.password)) }}
+⚠️ [WARNING] swrPullSecret.create=true 但未传入 username 或 password，未创建 {{ .Values.swrPullSecret.name }}。
+   请确认该 Secret 已在命名空间 {{ .Release.Namespace }} 预先存在，否则 Pod 会因 ImagePullBackOff 无法启动。
+{{- end }}
+
+{{- if and .Values.ingress.enabled .Values.frontend.enabled }}
+🌐 Ingress 已启用，外部访问地址：
+   {{- $scheme := "http" }}
+   {{- if .Values.ingress.tls }}
+   {{- $scheme = "https" }}
+   {{- end }}
+   {{- range .Values.ingress.hosts }}
+   {{- $host := .host }}
+   {{- range .paths }}
+   - {{ $scheme }}://{{ $host }}{{ .path }}
+   {{- end }}
+   {{- end }}
+{{- end }}
+
 1. 查看 Pod 状态：
    kubectl get pods -n {{ .Release.Namespace }}
 

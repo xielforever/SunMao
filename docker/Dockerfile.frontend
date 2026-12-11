@@ -3,7 +3,8 @@
 # Stage 2: Nginx 静态服务
 
 # === Build Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/node:22-alpine AS builder
+ARG BASE_REGISTRY=10.40.64.101:30002/dockerhub/library
+FROM ${BASE_REGISTRY}/node:22-alpine AS builder
 
 WORKDIR /app
 
@@ -17,7 +18,7 @@ COPY frontend/ .
 RUN npm run build
 
 # === Runtime Stage ===
-FROM swr.cn-east-2.myhuaweicloud.com/dx_x2era/nginx:alpine
+FROM ${BASE_REGISTRY}/nginx:alpine
 
 # 复制自定义 Nginx 配置
 COPY frontend/nginx.conf /etc/nginx/conf.d/default.conf

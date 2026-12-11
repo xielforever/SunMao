@@ -123,186 +123,20 @@ fn expand_with_depth(
 }
 
 /// 给步骤名追加后缀（保持唯一性）。支持所有变体
-fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
-    match step {
-        StepDef::GitClone { mut name, url, branch, credential, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::GitClone { name, url, branch, credential, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::KanikoBuild { mut name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::KanikoBuild { name, dockerfile, context, destination, credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::Deploy { mut name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::Deploy { name, namespace, deployment, image_overrides, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::HealthCheck { mut name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::HealthCheck { name, namespace, deployment, kubeconfig_credential, http_url, timeout_secs, poll_interval_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::Notification { mut name, url, channel, title, message, secret, payload, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::Notification { name, url, channel, title, message, secret, payload, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::HttpRequest { mut name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::HttpRequest { name, url, method, headers, body, expect_status, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::Wait { mut name, duration_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::Wait { name, duration_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::Shell { mut name, script, image, kubeconfig_credential, registry_credential, env, credentials, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::Shell { name, script, image, kubeconfig_credential, registry_credential, env, credentials, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::ManualApproval { mut name, prompt, approvers, timeout_secs, notify_url, notify_channel, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::ManualApproval { name, prompt, approvers, timeout_secs, notify_url, notify_channel, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::SshDeploy { mut name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::SshDeploy { name, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::RenderTemplate { mut name, template, output, vars, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{}-{}", name, suffix);
-            StepDef::RenderTemplate { name, template, output, vars, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::ForEach { name, items, var, steps: inner, common } => {
-            // 嵌套 for_each 仍保留原始名（外层会再加后缀）
-            let _ = name;
-            StepDef::ForEach { name: format!("loop-{}", common_label(&common)), items, var, steps: inner, common }
-        }
-        StepDef::Print { mut name, message, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
-            name = format!("{name}-{suffix}");
-            StepDef::Print { name, message, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
-        }
-        StepDef::If { mut name, condition, then_steps, else_steps, common } => {
-            name = format!("{name}-{suffix}");
-            StepDef::If { name, condition, then_steps, else_steps, common }
-        }
-        StepDef::While { mut name, condition, steps, common } => {
-            name = format!("{name}-{suffix}");
-            StepDef::While { name, condition, steps, common }
-        }
-        StepDef::ContainerDeploy {
-            mut name,
-            image,
-            container_name,
-            ports,
-            env,
-            volumes,
-            network,
-            restart_policy,
-            pull_policy,
-            registry_credential,
-            extra_args,
-            health_check_secs,
-            when,
-            continue_on_error,
-            workspace,
-            parallel_group,
-            retries,
-            retry_delay_secs,
-        } => {
-            name = format!("{name}-{suffix}");
-            StepDef::ContainerDeploy {
-                name,
-                image,
-                container_name,
-                ports,
-                env,
-                volumes,
-                network,
-                restart_policy,
-                pull_policy,
-                registry_credential,
-                extra_args,
-                health_check_secs,
-                when,
-                continue_on_error,
-                workspace,
-                parallel_group,
-                retries,
-                retry_delay_secs,
-            }
-        }
-        StepDef::HelmDeploy {
-            mut name,
-            action,
-            release,
-            namespace,
-            chart,
-            chart_template,
-            repo_url,
-            version,
-            helm_version,
-            helm_image,
-            values_files,
-            values_inline,
-            set,
-            set_string,
-            set_secrets,
-            dependency_update,
-            kubeconfig_credential,
-            registry_credential,
-            service_account,
-            create_namespace,
-            atomic,
-            wait,
-            dry_run,
-            keep_history,
-            revision,
-            timeout_secs,
-            extra_args,
-            resources,
-            when,
-            continue_on_error,
-            workspace,
-            parallel_group,
-            retries,
-            retry_delay_secs,
-        } => {
-            name = format!("{name}-{suffix}");
-            StepDef::HelmDeploy {
-                name,
-                action,
-                release,
-                namespace,
-                chart,
-                chart_template,
-                repo_url,
-                version,
-                helm_version,
-                helm_image,
-                values_files,
-                values_inline,
-                set,
-                set_string,
-                set_secrets,
-                dependency_update,
-                kubeconfig_credential,
-                registry_credential,
-                service_account,
-                create_namespace,
-                atomic,
-                wait,
-                dry_run,
-                keep_history,
-                revision,
-                timeout_secs,
-                extra_args,
-                resources,
-                when,
-                continue_on_error,
-                workspace,
-                parallel_group,
-                retries,
-                retry_delay_secs,
-            }
-        }
+fn rename_step_suffix(mut step: StepDef, suffix: &str) -> StepDef {
+    if let StepDef::ForEach { name, items, var, steps: inner, common } = step {
+        let _ = name;
+        return StepDef::ForEach {
+            name: format!("loop-{}", common_label(&common)),
+            items,
+            var,
+            steps: inner,
+            common,
+        };
     }
+    let new_name = format!("{}-{suffix}", step.name());
+    step.set_name(new_name);
+    step
 }
 
 fn common_label(common: &sunmao_shared::pipeline::StepCommon) -> String {

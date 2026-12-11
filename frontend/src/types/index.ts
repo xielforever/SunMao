@@ -12,6 +12,10 @@ export interface Project {
   repo_url: string;
   default_branch: string;
   credential_id: string | null;
+  git_provider_id?: string | null;
+  git_provider_name?: string | null;
+  repo_full_name?: string | null;
+  has_webhook_secret?: boolean;
   inherit_global_permissions?: boolean;
   created_at: string;
   updated_at: string;
@@ -64,7 +68,9 @@ export interface PipelineDef {
   triggers?: TriggerConfig;
   params?: ParamDef[];
   env?: Record<string, string>;
-  /** 点名执行环境。留空则跟随 SunMao 自己的部署环境。 */
+  /** 点名构建执行集群。留空则跟随 SunMao 默认构建集群。 */
+  build_cluster?: string;
+  /** 兼容旧版 environment 字段别名 */
   environment?: string;
   /** 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换） */
   default_image?: string;
@@ -149,9 +155,9 @@ export interface ShellCredentialBinding {
 
 export type StepDef =
   | ({ type: 'git_clone'; name: string; url: string; branch?: string; credential?: string } & StepCommon)
-  | ({ type: 'kaniko_build' | 'image_build'; name: string; dockerfile: string; context: string; destination: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
-  | ({ type: 'deploy'; name: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
-  | ({ type: 'health_check'; name: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
+  | ({ type: 'kaniko_build' | 'image_build'; name: string; dockerfile: string; context: string; destination: string; registry?: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({ type: 'deploy'; name: string; target_cluster?: string; kubeconfig_credential?: string; namespace: string; deployment: string; image_overrides: { container: string; image: string }[] } & StepCommon)
+  | ({ type: 'health_check'; name: string; target_cluster?: string; namespace?: string; deployment?: string; kubeconfig_credential?: string; http_url?: string; timeout_secs?: number; poll_interval_secs?: number } & StepCommon)
   | ({
       type: 'notification';
       name: string;
@@ -185,7 +191,7 @@ export type StepDef =
       notify_url?: string;
       notify_channel?: NotificationChannel;
     } & StepCommon)
-  | ({ type: 'ssh_deploy'; name: string; credential: string; user: string; hosts: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon)
+  | ({ type: 'ssh_deploy'; name: string; host_group?: string; host_names?: string[]; credential?: string; user?: string; hosts?: string[] | string; strategy?: RollingStrategy; artifact: SshArtifact; hooks?: SshHooks; health_check?: SshHealthCheck; on_failure?: OnFailure; rollback?: RollbackDef } & StepCommon)
     // DSL: 模板渲染（取代 sed -i 变量替换）
     | ({ type: 'render_template'; name: string; template: string; output: string; vars?: Record<string, string> } & StepCommon)
     // DSL: 循环展开（for_each）
@@ -196,6 +202,7 @@ export type StepDef =
     | ({
         type: 'container_deploy';
         name: string;
+        target_cluster?: string;
         image: string;
         container_name?: string;
         ports?: string[];
@@ -204,6 +211,7 @@ export type StepDef =
         network?: string;
         restart_policy?: 'no' | 'on-failure' | 'always' | 'unless-stopped';
         pull_policy?: 'always' | 'if_not_present' | 'never';
+        registry?: string;
         registry_credential?: string;
         extra_args?: string[];
         health_check_secs?: number;
@@ -212,10 +220,12 @@ export type StepDef =
         type: 'helm_deploy';
         name: string;
         action?: 'upgrade' | 'rollback' | 'uninstall' | 'template';
+        target_cluster?: string;
         release: string;
         namespace: string;
         chart?: string;
         chart_template?: string;
+        helm_repo?: string;
         repo_url?: string;
         version?: string;
         helm_version?: string;
@@ -367,8 +377,25 @@ export interface CredentialReferences {
   credential_id: string;
   credential_name: string;
   projects: { id: string; name: string }[];
-  execution_environments: { id: string; name: string }[];
+  container_clusters: { id: string; name: string }[];
+  artifact_registries: { id: string; name: string }[];
+  git_providers: { id: string; name: string }[];
+  ssh_hosts: { id: string; name: string }[];
   pipelines: { id: string; name: string; project_id: string; project_name: string }[];
+}
+
+export interface AssetReferenceItem {
+  kind: string;
+  id: string;
+  name: string;
+  detail?: string | null;
+}
+
+export interface AssetReferencesResponse {
+  resource_type: string;
+  resource_id: string;
+  resource_name: string;
+  references: AssetReferenceItem[];
 }
 
 export interface GenerateSshKeyResponse {
@@ -392,23 +419,34 @@ export interface TestCredentialResult {
 
 export type TestRegistryResult = TestCredentialResult;
 
-export interface EnvRegistryBindingInput {
-  credential_id: string;
+export interface ClusterRegistryBindingInput {
+  registry_id: string;
   repo_prefix?: string;
   priority?: number;
 }
 
-export interface EnvRegistryBinding {
-  credential_id: string;
-  credential_name: string;
-  cred_type: string;
-  registry_host?: string | null;
+export interface ClusterRegistryBinding {
+  registry_id: string;
+  registry_name: string;
+  registry_kind: string;
+  endpoint: string;
+  has_credential: boolean;
+  credential_name?: string | null;
   repo_prefix: string;
   priority: number;
 }
 
-export type ExecutionEnvKind = 'local_docker' | 'remote_docker' | 'kubernetes';
-export type ExecutionEnvAuthMode = 'none' | 'tls' | 'ssh' | 'kubeconfig';
+export type ClusterKind = 'in_cluster_kubernetes' | 'kubernetes' | 'docker_host';
+export type ClusterAuthMode =
+  | 'service_account'
+  | 'kubeconfig'
+  | 'local'
+  | 'none'
+  | 'tls'
+  | 'ssh'
+  | 'ssh_host';
+export type ClusterRole = 'build_runner' | 'deploy_target';
+export type WorkspaceMode = 'local_hostpath' | 'kube_pvc' | 'object_store';
 export type ImageAuthPolicy = 'auto_by_domain' | 'public' | 'local_only' | 'explicit';
 export type ImagePullPolicy = 'if_not_present' | 'always' | 'never';
 export type RuntimeAdapter =
@@ -425,6 +463,7 @@ export interface ImageProfile {
   git_clone_image?: string;
   kaniko_image?: string;
   helm_image?: string;
+  helm_images?: Record<string, string>;
   default_build_image?: string;
   default_runtime_image?: string;
   image_aliases?: Record<string, string>;
@@ -465,20 +504,31 @@ export interface EnvDiagnostics {
   fix_commands?: EnvFixCommand[];
 }
 
-export interface ExecutionEnvironment {
+export interface ContainerCluster {
   id: string;
   name: string;
-  kind: ExecutionEnvKind;
+  kind: ClusterKind;
   description?: string;
   docker_host?: string | null;
-  auth_mode?: ExecutionEnvAuthMode;
+  auth_mode?: ClusterAuthMode;
   runtime_adapter?: RuntimeAdapter;
   detected_runtime?: string | null;
   credential_id?: string | null;
   credential_name?: string | null;
-  default_registry_credential_id?: string | null;
-  default_registry_credential_name?: string | null;
-  registries?: EnvRegistryBinding[];
+  ssh_host_id?: string | null;
+  ssh_host_name?: string | null;
+  default_registry_id?: string | null;
+  default_registry_name?: string | null;
+  registries?: ClusterRegistryBinding[];
+  roles: ClusterRole[];
+  env_tag: string;
+  labels?: Record<string, string>;
+  allowed_namespaces: string[];
+  scope: 'global' | 'project';
+  project_id?: string | null;
+  project_name?: string | null;
+  workspace_mode: WorkspaceMode;
+  workspace_config?: Record<string, unknown>;
   image_profile?: ImageProfile | null;
   k8s_namespace?: string | null;
   enabled?: boolean;
@@ -491,18 +541,236 @@ export interface ExecutionEnvironment {
   updated_at?: string;
 }
 
-export interface ExecutionCapabilities {
+export interface ClusterCapabilities {
   kubernetes: boolean;
   local_docker: boolean;
+  has_in_cluster_record: boolean;
   effective_default: string;
   default_tier_description: string;
 }
 
-export interface TestExecutionEnvResult {
+export interface TestContainerClusterResult {
   ok: boolean;
   message: string;
   version?: string | null;
   diagnostics?: EnvDiagnostics | null;
+}
+
+export interface ToolchainBaseline {
+  build_namespace?: string | null;
+  image_pull_secret?: string | null;
+  git_image?: string | null;
+  kaniko_image?: string | null;
+  helm_image?: string | null;
+  helm_images?: Record<string, string>;
+  default_shell_image?: string | null;
+  strict_image_runtime?: boolean | null;
+  global_registry_mirrors?: Record<string, string>;
+  global_image_aliases?: Record<string, string>;
+}
+
+export interface ToolchainFieldSource {
+  build_namespace: 'db' | 'nacos' | 'default' | string;
+  image_pull_secret: 'db' | 'nacos' | 'default' | string;
+  git_image: 'db' | 'nacos' | 'default' | string;
+  kaniko_image: 'db' | 'nacos' | 'default' | string;
+  helm_image: 'db' | 'nacos' | 'default' | string;
+  default_shell_image: 'db' | 'nacos' | 'default' | string;
+  strict_image_runtime: 'db' | 'nacos' | 'default' | string;
+}
+
+export interface ToolchainHelmVersionOption {
+  version: string;
+  image: string;
+  source: string;
+}
+
+export interface ToolchainResponse {
+  effective: ToolchainBaseline;
+  baseline: ToolchainBaseline;
+  nacos_defaults: ToolchainBaseline;
+  sources: ToolchainFieldSource;
+  helm_version_options: ToolchainHelmVersionOption[];
+  updated_by?: string | null;
+  updated_at?: string | null;
+}
+
+export type ArtifactRegistryKind = 'oci' | 'helm_http';
+
+export interface InlineRegistryCredentialInput {
+  name?: string;
+  username: string;
+  password: string;
+}
+
+export interface ArtifactRegistry {
+  id: string;
+  name: string;
+  kind: ArtifactRegistryKind;
+  endpoint: string;
+  default_namespace: string;
+  credential_id?: string | null;
+  credential_name?: string | null;
+  tls_verify: boolean;
+  has_ca_cert: boolean;
+  ca_cert?: string | null;
+  is_mirror_proxy: boolean;
+  mirror_for: string[];
+  scope: 'global' | 'project';
+  project_id?: string | null;
+  project_name?: string | null;
+  description: string;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  last_test_details?: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TestArtifactRegistryResult {
+  ok: boolean;
+  message: string;
+  kind: string;
+  endpoint: string;
+  status_code?: number | null;
+  latency_ms?: number | null;
+  chart_count?: number | null;
+}
+
+export interface HelmRepoChartSummary {
+  name: string;
+  versions: string[];
+  latest_version: string;
+  app_version?: string | null;
+  description?: string | null;
+}
+
+export type GitProviderType = 'gitlab' | 'github' | 'gitee' | 'generic';
+
+export interface GitProvider {
+  id: string;
+  name: string;
+  provider: GitProviderType;
+  base_url: string;
+  api_base_url: string;
+  credential_id?: string | null;
+  credential_name?: string | null;
+  has_webhook_secret: boolean;
+  webhook_url: string;
+  tls_verify: boolean;
+  has_ca_cert: boolean;
+  ca_cert?: string | null;
+  description: string;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  last_test_details?: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TestGitProviderResult {
+  ok: boolean;
+  message: string;
+  provider: string;
+  login?: string | null;
+  account_url?: string | null;
+  status_code?: number | null;
+  latency_ms?: number | null;
+}
+
+export interface GitRepoSummary {
+  full_name: string;
+  clone_url: string;
+  ssh_url?: string | null;
+  default_branch: string;
+  private: boolean;
+  description?: string | null;
+}
+
+export interface SshHost {
+  id: string;
+  name: string;
+  address: string;
+  port: number;
+  username: string;
+  credential_id: string;
+  credential_name?: string | null;
+  env_tag: string;
+  labels: Record<string, string>;
+  scope: 'global' | 'project';
+  project_id?: string | null;
+  project_name?: string | null;
+  description: string;
+  os_info?: string | null;
+  docker_detected: boolean;
+  detected_runtime?: string | null;
+  last_tested_at?: string | null;
+  last_test_ok?: boolean | null;
+  last_test_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TestSshHostResult {
+  ok: boolean;
+  message: string;
+  os_info?: string | null;
+  docker_detected: boolean;
+  detected_runtime?: string | null;
+  latency_ms?: number | null;
+}
+
+export interface SshHostGroupMember {
+  host_id: string;
+  host_name: string;
+  address: string;
+  port: number;
+  username: string;
+  sort_order: number;
+  last_test_ok?: boolean | null;
+}
+
+export interface SshHostGroup {
+  id: string;
+  name: string;
+  env_tag: string;
+  description: string;
+  scope: 'global' | 'project';
+  project_id?: string | null;
+  project_name?: string | null;
+  members: SshHostGroupMember[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TestSshHostGroupItem {
+  host_id: string;
+  host_name: string;
+  address: string;
+  ok: boolean;
+  message: string;
+  os_info?: string | null;
+}
+
+export interface TestSshHostGroupResult {
+  ok: boolean;
+  message: string;
+  total: number;
+  passed: number;
+  results: TestSshHostGroupItem[];
+}
+
+export interface HelmChartVersion {
+  id: string;
+  chart_id: string;
+  version: string;
+  files: Record<string, string>;
+  changelog: string;
+  created_by: string;
+  created_at: string;
+  is_active: boolean;
 }
 
 export interface PrepullImageItemResult {
@@ -586,8 +854,16 @@ export type GlobalPermission =
   | 'project.manage_all'
   | 'credential.read'
   | 'credential.manage'
-  | 'environment.read'
-  | 'environment.manage'
+  | 'toolchain.read'
+  | 'toolchain.manage'
+  | 'registry.read'
+  | 'registry.manage'
+  | 'git_provider.read'
+  | 'git_provider.manage'
+  | 'cluster.read'
+  | 'cluster.manage'
+  | 'host.read'
+  | 'host.manage'
   | 'template.read'
   | 'template.manage';
 

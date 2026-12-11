@@ -93,9 +93,9 @@ pub struct PipelineDef {
     /// 全局环境变量
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
-    /// 执行环境名称。为空时使用已登记的默认环境。
-    #[serde(default)]
-    pub environment: Option<String>,
+    /// 构建/执行集群名称（支持 `build_cluster` 与兼容别名 `environment`）。为空时使用已登记的默认构建集群。
+    #[serde(default, alias = "environment")]
+    pub build_cluster: Option<String>,
     /// 流水线默认容器镜像（供未显式设置 image 的 shell 步骤继承，支持 ${VAR} 变量替换）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_image: Option<String>,
@@ -212,6 +212,8 @@ pub enum StepDef {
         context: String,
         destination: String,
         #[serde(default)]
+        registry: Option<String>,
+        #[serde(default)]
         credential: Option<String>,
         #[serde(default)]
         resources: Option<ResourceDef>,
@@ -237,6 +239,10 @@ pub enum StepDef {
         deployment: String,
         image_overrides: Vec<ImageOverride>,
         #[serde(default)]
+        target_cluster: Option<String>,
+        #[serde(default)]
+        kubeconfig_credential: Option<String>,
+        #[serde(default)]
         when: Option<String>,
         #[serde(default)]
         continue_on_error: bool,
@@ -256,6 +262,8 @@ pub enum StepDef {
         namespace: Option<String>,
         #[serde(default)]
         deployment: Option<String>,
+        #[serde(default)]
+        target_cluster: Option<String>,
         #[serde(default)]
         kubeconfig_credential: Option<String>,
         #[serde(default)]
@@ -355,6 +363,8 @@ pub enum StepDef {
         #[serde(default)]
         kubeconfig_credential: Option<String>,
         #[serde(default)]
+        registry: Option<String>,
+        #[serde(default)]
         registry_credential: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         env: Option<HashMap<String, String>>,
@@ -403,12 +413,18 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// 非 K8s 服务器 SSH 滚动部署
+    /// 非 K8s 服务器 SSH 滚动部署（支持引用主机组/主机资产或兼容裸写 hosts + user + credential）
     SshDeploy {
         name: String,
-        credential: String,
-        user: String,
-        #[serde(deserialize_with = "string_or_vec")]
+        #[serde(default)]
+        host_group: Option<String>,
+        #[serde(default, deserialize_with = "string_or_vec")]
+        host_names: Vec<String>,
+        #[serde(default)]
+        credential: Option<String>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default, deserialize_with = "string_or_vec")]
         hosts: Vec<String>,
         #[serde(default)]
         strategy: RollingStrategy,
@@ -510,6 +526,8 @@ pub enum StepDef {
         name: String,
         image: String,
         #[serde(default)]
+        target_cluster: Option<String>,
+        #[serde(default)]
         container_name: Option<String>,
         #[serde(default)]
         ports: Vec<String>,
@@ -523,6 +541,8 @@ pub enum StepDef {
         restart_policy: Option<String>,
         #[serde(default)]
         pull_policy: Option<String>,
+        #[serde(default)]
+        registry: Option<String>,
         #[serde(default)]
         registry_credential: Option<String>,
         #[serde(default)]
@@ -549,6 +569,12 @@ pub enum StepDef {
         action: HelmAction,
         release: String,
         namespace: String,
+        /// 目标 K8s 容器集群名（留空时从 kubeconfig_credential / build_cluster / 当前集群解析）
+        #[serde(default)]
+        target_cluster: Option<String>,
+        /// 引用基础设施「制品与镜像仓库」名称（支持 http Helm Repo 与 OCI Repo）
+        #[serde(default)]
+        helm_repo: Option<String>,
         /// 代码仓 Chart 路径、HTTP Repo chart 名、oci://... 或 platform://<name>
         #[serde(default)]
         chart: Option<String>,
@@ -1076,6 +1102,14 @@ impl StepDef {
 }
 
 impl PipelineDef {
+    /// 获取顶层构建集群名称（已兼容 YAML 中 `build_cluster` 与别名 `environment`）
+    pub fn effective_build_cluster(&self) -> Option<&str> {
+        self.build_cluster
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     /// 从 YAML 字符串解析
     pub fn from_yaml(yaml: &str) -> Result<Self, serde_yaml::Error> {
         serde_yaml::from_str(yaml)
@@ -1434,8 +1468,191 @@ impl PipelineDef {
                     }
                 }
             }
+            // ssh_deploy 静态校验：支持主机组/主机资产模式或传统 hosts+user+credential 模式
+            if let StepDef::SshDeploy {
+                host_group,
+                host_names,
+                credential,
+                user,
+                hosts,
+                ..
+            } = step
+            {
+                let has_group = host_group.as_deref().map(str::trim).is_some_and(|s| !s.is_empty());
+                let has_host_names = host_names.iter().any(|h| !h.trim().is_empty());
+                let has_bare_hosts = hosts.iter().any(|h| !h.trim().is_empty());
+                if !has_group && !has_host_names && !has_bare_hosts {
+                    return Err(format!(
+                        "ssh_deploy step '{}' requires host_group, host_names, or hosts",
+                        step.name()
+                    ));
+                }
+                if has_bare_hosts {
+                    if credential.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        return Err(format!(
+                            "ssh_deploy step '{}' missing 'credential' for bare hosts",
+                            step.name()
+                        ));
+                    }
+                    if user.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                        return Err(format!(
+                            "ssh_deploy step '{}' missing 'user' for bare hosts",
+                            step.name()
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// 提取流水线静态引用的容器集群目标明细（含 build_cluster 与各步骤 target_cluster）
+    pub fn referenced_cluster_targets(&self) -> Vec<(String, &'static str, String, Option<String>)> {
+        let mut out = Vec::new();
+        if let Some(bc) = self.effective_build_cluster() {
+            if !bc.contains("${") {
+                out.push((bc.to_string(), "build_runner", "pipeline".to_string(), None));
+            }
+        }
+        Self::collect_step_cluster_targets(&self.steps, &mut out);
+        if let Some(post) = &self.post {
+            Self::collect_step_cluster_targets(&post.on_success, &mut out);
+            Self::collect_step_cluster_targets(&post.on_failure, &mut out);
+            Self::collect_step_cluster_targets(&post.always, &mut out);
+        }
+        out
+    }
+
+    /// 提取流水线静态引用的所有容器集群名称
+    pub fn referenced_cluster_names(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        for (name, _, _, _) in self.referenced_cluster_targets() {
+            set.insert(name);
+        }
+        set.into_iter().collect()
+    }
+
+    /// 提取流水线静态引用的所有制品仓库名称
+    pub fn referenced_registry_names(&self) -> Vec<String> {
+        let mut set = std::collections::BTreeSet::new();
+        Self::collect_step_asset_names(&self.steps, &mut set, &mut std::collections::BTreeSet::new(), &mut std::collections::BTreeSet::new());
+        if let Some(post) = &self.post {
+            Self::collect_step_asset_names(&post.on_success, &mut set, &mut std::collections::BTreeSet::new(), &mut std::collections::BTreeSet::new());
+            Self::collect_step_asset_names(&post.on_failure, &mut set, &mut std::collections::BTreeSet::new(), &mut std::collections::BTreeSet::new());
+            Self::collect_step_asset_names(&post.always, &mut set, &mut std::collections::BTreeSet::new(), &mut std::collections::BTreeSet::new());
+        }
+        set.into_iter().collect()
+    }
+
+    /// 提取流水线静态引用的 SSH 主机组名称与主机名称 `(host_groups, host_names)`
+    pub fn referenced_ssh_assets(&self) -> (Vec<String>, Vec<String>) {
+        let mut regs = std::collections::BTreeSet::new();
+        let mut groups = std::collections::BTreeSet::new();
+        let mut hosts = std::collections::BTreeSet::new();
+        Self::collect_step_asset_names(&self.steps, &mut regs, &mut groups, &mut hosts);
+        if let Some(post) = &self.post {
+            Self::collect_step_asset_names(&post.on_success, &mut regs, &mut groups, &mut hosts);
+            Self::collect_step_asset_names(&post.on_failure, &mut regs, &mut groups, &mut hosts);
+            Self::collect_step_asset_names(&post.always, &mut regs, &mut groups, &mut hosts);
+        }
+        (groups.into_iter().collect(), hosts.into_iter().collect())
+    }
+
+    fn collect_step_cluster_targets(
+        steps: &[StepDef],
+        out: &mut Vec<(String, &'static str, String, Option<String>)>,
+    ) {
+        for step in steps {
+            match step {
+                StepDef::Deploy { name, target_cluster: Some(tc), namespace, .. } => {
+                    let t = tc.trim();
+                    if !t.is_empty() && !t.contains("${") {
+                        let ns = namespace.trim();
+                        out.push((
+                            t.to_string(),
+                            "deploy_k8s",
+                            name.clone(),
+                            (!ns.is_empty() && !ns.contains("${")).then(|| ns.to_string()),
+                        ));
+                    }
+                }
+                StepDef::HelmDeploy { name, target_cluster: Some(tc), namespace, .. } => {
+                    let t = tc.trim();
+                    if !t.is_empty() && !t.contains("${") {
+                        let ns = namespace.trim();
+                        out.push((
+                            t.to_string(),
+                            "deploy_k8s",
+                            name.clone(),
+                            (!ns.is_empty() && !ns.contains("${")).then(|| ns.to_string()),
+                        ));
+                    }
+                }
+                StepDef::HealthCheck { name, target_cluster: Some(tc), namespace, .. } => {
+                    let t = tc.trim();
+                    if !t.is_empty() && !t.contains("${") {
+                        let ns = namespace
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && !s.contains("${"))
+                            .map(str::to_string);
+                        out.push((t.to_string(), "deploy_k8s", name.clone(), ns));
+                    }
+                }
+                StepDef::ContainerDeploy { name, target_cluster: Some(tc), .. } => {
+                    let t = tc.trim();
+                    if !t.is_empty() && !t.contains("${") {
+                        out.push((t.to_string(), "deploy_docker", name.clone(), None));
+                    }
+                }
+                StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
+                    Self::collect_step_cluster_targets(inner, out);
+                }
+                StepDef::If { then_steps, else_steps, .. } => {
+                    Self::collect_step_cluster_targets(then_steps, out);
+                    Self::collect_step_cluster_targets(else_steps, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_step_asset_names(
+        steps: &[StepDef],
+        registries: &mut std::collections::BTreeSet<String>,
+        host_groups: &mut std::collections::BTreeSet<String>,
+        host_names: &mut std::collections::BTreeSet<String>,
+    ) {
+        let push_non_var = |target: &mut std::collections::BTreeSet<String>, raw: &str| {
+            let t = raw.trim();
+            if !t.is_empty() && !t.contains("${") {
+                target.insert(t.to_string());
+            }
+        };
+        for step in steps {
+            match step {
+                StepDef::KanikoBuild { registry: Some(r), .. }
+                | StepDef::Shell { registry: Some(r), .. }
+                | StepDef::ContainerDeploy { registry: Some(r), .. }
+                | StepDef::HelmDeploy { helm_repo: Some(r), .. } => push_non_var(registries, r),
+                StepDef::SshDeploy { host_group, host_names: hn, .. } => {
+                    if let Some(g) = host_group {
+                        push_non_var(host_groups, g);
+                    }
+                    for h in hn {
+                        push_non_var(host_names, h);
+                    }
+                }
+                StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
+                    Self::collect_step_asset_names(inner, registries, host_groups, host_names);
+                }
+                StepDef::If { then_steps, else_steps, .. } => {
+                    Self::collect_step_asset_names(then_steps, registries, host_groups, host_names);
+                    Self::collect_step_asset_names(else_steps, registries, host_groups, host_names);
+                }
+                _ => {}
+            }
+        }
     }
 
     /// 提取流水线静态引用的完整凭证明细（名称 + 可选字段 + 可选要求能力）
@@ -1509,8 +1726,8 @@ impl PipelineDef {
                 StepDef::KanikoBuild { credential: Some(c), .. } => {
                     Self::push_cred_ref(out, c, None, Some("registry_auth"));
                 }
-                StepDef::SshDeploy { credential, .. } => {
-                    Self::push_cred_ref(out, credential, None, Some("ssh"));
+                StepDef::SshDeploy { credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("ssh"));
                 }
                 StepDef::Shell {
                     kubeconfig_credential,
@@ -1556,6 +1773,9 @@ impl PipelineDef {
                             Self::push_cred_ref(out, &binding.credential, None, cap);
                         }
                     }
+                }
+                StepDef::Deploy { kubeconfig_credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("kubeconfig"));
                 }
                 StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => {
                     Self::push_cred_ref(out, c, None, Some("kubeconfig"));

@@ -38,10 +38,6 @@ pub struct AppConfig {
     #[serde(default)]
     pub gitlab: GitlabConfig,
 
-    /// 华为云 SWR 配置
-    #[serde(default)]
-    pub swr: SwrConfig,
-
     /// 认证配置
     #[serde(default)]
     pub auth: AuthConfig,
@@ -184,7 +180,66 @@ pub struct ExecutorConfig {
     pub strict_image_runtime: bool,
 }
 
+/// 平台工具链基线覆盖（存储于 `platform_settings` 表 `toolchain_baseline`，由 UI 热更新管理）
+#[derive(Debug, Clone, Default, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolchainBaseline {
+    #[serde(default)]
+    pub build_namespace: Option<String>,
+    #[serde(default)]
+    pub image_pull_secret: Option<String>,
+    #[serde(default)]
+    pub git_image: Option<String>,
+    #[serde(default)]
+    pub kaniko_image: Option<String>,
+    #[serde(default)]
+    pub helm_image: Option<String>,
+    #[serde(default)]
+    pub helm_images: HashMap<String, String>,
+    #[serde(default)]
+    pub default_shell_image: Option<String>,
+    #[serde(default)]
+    pub strict_image_runtime: Option<bool>,
+    #[serde(default)]
+    pub global_registry_mirrors: HashMap<String, String>,
+    #[serde(default)]
+    pub global_image_aliases: HashMap<String, String>,
+}
+
 impl ExecutorConfig {
+    /// 结合数据库工具链基线合并生成当前生效的执行器配置（Map 字段按 Key 累加覆盖）。
+    pub fn apply_toolchain_baseline(&self, baseline: &ToolchainBaseline) -> Self {
+        let mut merged = self.clone();
+        if let Some(ns) = baseline.build_namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            merged.build_namespace = ns.to_string();
+        }
+        if let Some(ips) = baseline.image_pull_secret.as_deref() {
+            merged.image_pull_secret = ips.trim().to_string();
+        }
+        if let Some(img) = baseline.git_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            merged.git_image = img.to_string();
+        }
+        if let Some(img) = baseline.kaniko_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            merged.kaniko_image = img.to_string();
+        }
+        if let Some(img) = baseline.helm_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            merged.helm_image = img.to_string();
+        }
+        for (k, v) in &baseline.helm_images {
+            let kt = k.trim();
+            let vt = v.trim();
+            if !kt.is_empty() && !vt.is_empty() {
+                merged.helm_images.insert(kt.to_string(), vt.to_string());
+            }
+        }
+        if let Some(img) = baseline.default_shell_image.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            merged.default_shell_image = img.to_string();
+        }
+        if let Some(strict) = baseline.strict_image_runtime {
+            merged.strict_image_runtime = strict;
+        }
+        merged
+    }
+
     /// 按优先级解析 Helm 执行容器镜像：
     /// 1. 步骤显式指定的 `helm_image`
     /// 2. 步骤指定的 `helm_version`：先查 `helm_images` 精确匹配，再查前缀匹配（如 "3.14" -> "3.14.4"），
@@ -298,32 +353,6 @@ pub struct GitlabConfig {
     /// Webhook `X-Gitlab-Token` 验证密钥（留空时回退复用 gitee.webhook_secret）
     #[serde(default)]
     pub webhook_secret: String,
-}
-
-/// 容器仓库（兼容华为云 SWR 等扩展配置，默认留空）
-#[derive(Debug, Clone, Deserialize)]
-pub struct SwrConfig {
-    /// 仓库区域（可选）
-    #[serde(default)]
-    pub region: String,
-
-    /// 仓库地址（可选）
-    #[serde(default)]
-    pub registry: String,
-
-    /// 组织/命名空间名（可选）
-    #[serde(default)]
-    pub organization: String,
-}
-
-impl Default for SwrConfig {
-    fn default() -> Self {
-        Self {
-            region: String::new(),
-            registry: String::new(),
-            organization: String::new(),
-        }
-    }
 }
 
 /// 认证配置
@@ -807,7 +836,6 @@ impl Default for AppConfig {
             gitee: GiteeConfig::default(),
             github: GithubConfig::default(),
             gitlab: GitlabConfig::default(),
-            swr: SwrConfig::default(),
             auth: AuthConfig::default(),
             nacos: NacosConfig::default(),
         }
@@ -903,14 +931,14 @@ namespace = "other-ns"
         let remote_yaml = r#"
 database:
   max_connections: 30
-swr:
-  organization: custom_org
+executor:
+  helm_image: "custom.registry/helm:3.17.3"
 nacos:
   service_name: overridden-should-be-ignored
 "#;
         let cfg_yaml = AppConfig::load_with_remote_override(remote_yaml, "sunmao.yaml").unwrap();
         assert_eq!(cfg_yaml.database.max_connections, 30);
-        assert_eq!(cfg_yaml.swr.organization, "custom_org");
+        assert_eq!(cfg_yaml.executor.helm_image, "custom.registry/helm:3.17.3");
         assert_eq!(cfg_yaml.nacos.service_name, local_baseline.nacos.service_name);
     }
 

@@ -7,20 +7,28 @@ use std::collections::HashMap;
 pub mod image;
 pub use image::*;
 
-/// 执行环境种类。
+/// 容器集群种类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnvKind {
-    LocalDocker,
-    RemoteDocker,
+    InClusterKubernetes,
     Kubernetes,
+    DockerHost,
 }
 
-/// 远程 Docker 认证模式。
+/// 容器节点认证模式。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DockerAuthMode {
+    Local,
     None,
     Tls,
     Ssh,
+    SshHost,
+}
+
+impl DockerAuthMode {
+    pub fn is_ssh(self) -> bool {
+        matches!(self, Self::Ssh | Self::SshHost)
+    }
 }
 
 /// 容器主机执行传输适配器白名单。
@@ -71,12 +79,12 @@ impl RuntimeAdapter {
         auth_mode: DockerAuthMode,
     ) -> RuntimeAdapter {
         if configured != Self::Auto {
-            if configured.is_ssh_cli() && auth_mode != DockerAuthMode::Ssh {
+            if configured.is_ssh_cli() && !auth_mode.is_ssh() {
                 return Self::DockerSocket;
             }
             return configured;
         }
-        if auth_mode != DockerAuthMode::Ssh {
+        if !auth_mode.is_ssh() {
             return Self::DockerSocket;
         }
         match recommended {
@@ -101,7 +109,7 @@ pub fn parse_runtime_adapter(raw: &str) -> Result<RuntimeAdapter, String> {
     }
 }
 
-/// 已登记的执行环境。
+/// 已登记的容器集群 / 算力节点（规划输入）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecutionEnvironment {
     pub name: String,
@@ -111,9 +119,25 @@ pub struct ExecutionEnvironment {
     pub runtime_adapter: RuntimeAdapter,
     pub recommended_adapter: Option<RuntimeAdapter>,
     pub credential_id: Option<String>,
+    pub ssh_host_id: Option<String>,
     pub k8s_namespace: Option<String>,
+    pub roles: Vec<String>,
+    pub allowed_namespaces: Vec<String>,
+    pub workspace_mode: String,
     pub enabled: bool,
     pub is_default: bool,
+}
+
+pub type ContainerClusterPlan = ExecutionEnvironment;
+
+impl ExecutionEnvironment {
+    pub fn has_role(&self, role: &str) -> bool {
+        self.roles.is_empty() || self.roles.iter().any(|r| r == role)
+    }
+
+    pub fn is_k8s(&self) -> bool {
+        matches!(self.kind, EnvKind::InClusterKubernetes | EnvKind::Kubernetes)
+    }
 }
 
 /// 一次容器操作命令计划。`docker_host` 为 None 时使用本机 Docker。
@@ -127,20 +151,22 @@ pub struct DockerRunPlan {
 /// 解析数据库里的 kind 文本。
 pub fn parse_kind(kind: &str) -> Result<EnvKind, String> {
     match kind {
-        "local_docker" => Ok(EnvKind::LocalDocker),
-        "remote_docker" => Ok(EnvKind::RemoteDocker),
+        "in_cluster_kubernetes" => Ok(EnvKind::InClusterKubernetes),
         "kubernetes" => Ok(EnvKind::Kubernetes),
-        other => Err(format!("unknown execution environment kind: {other}")),
+        "docker_host" | "local_docker" | "remote_docker" => Ok(EnvKind::DockerHost),
+        other => Err(format!("unknown container cluster kind: {other}")),
     }
 }
 
 /// 解析数据库里的 auth_mode 文本。
 pub fn parse_auth_mode(mode: &str) -> Result<DockerAuthMode, String> {
     match mode {
-        "none" | "" | "kubeconfig" => Ok(DockerAuthMode::None),
+        "local" => Ok(DockerAuthMode::Local),
+        "none" | "" | "kubeconfig" | "service_account" => Ok(DockerAuthMode::None),
         "tls" => Ok(DockerAuthMode::Tls),
         "ssh" => Ok(DockerAuthMode::Ssh),
-        other => Err(format!("unknown execution environment auth_mode: {other}")),
+        "ssh_host" => Ok(DockerAuthMode::SshHost),
+        other => Err(format!("unknown container cluster auth_mode: {other}")),
     }
 }
 
@@ -170,7 +196,7 @@ pub enum RuntimeChoice {
     Host,
 }
 
-/// 按流水线点名和 SunMao 自身部署环境选出执行位置。
+/// 按流水线点名（build_cluster）和 SunMao 自身部署环境选出构建执行位置。
 pub fn select_runtime(
     requested: Option<&str>,
     environments: &[ExecutionEnvironment],
@@ -180,7 +206,12 @@ pub fn select_runtime(
     if let Some(name) = requested {
         if let Some(env) = environments.iter().find(|env| env.name == name) {
             if !env.enabled {
-                return Err(format!("execution environment '{name}' is disabled"));
+                return Err(format!("container cluster '{name}' is disabled"));
+            }
+            if !env.has_role("build_runner") {
+                return Err(format!(
+                    "container cluster '{name}' does not have 'build_runner' role"
+                ));
             }
             return runtime_from_registered(env);
         }
@@ -192,39 +223,54 @@ pub fn select_runtime(
             }),
             "host" => Ok(RuntimeChoice::Host),
             "local" | "local_docker" if capabilities.local_docker => Ok(RuntimeChoice::LocalDocker),
-            _ => Err(format!("execution environment '{name}' not found")),
+            _ => Err(format!("container cluster '{name}' not found")),
         };
     }
 
     if capabilities.kubernetes {
+        if let Some(default_k8s) = environments
+            .iter()
+            .find(|env| env.enabled && env.is_default && env.is_k8s() && env.has_role("build_runner"))
+        {
+            return runtime_from_registered(default_k8s);
+        }
+        if let Some(in_cluster) = environments.iter().find(|env| {
+            env.enabled && env.kind == EnvKind::InClusterKubernetes && env.has_role("build_runner")
+        }) {
+            return runtime_from_registered(in_cluster);
+        }
         return Ok(RuntimeChoice::Kubernetes {
             name: None,
             credential_id: None,
             namespace: None,
         });
     }
-    if let Some(default_k8s) = environments
-        .iter()
-        .find(|env| env.enabled && env.is_default && env.kind == EnvKind::Kubernetes)
-    {
+    if let Some(default_k8s) = environments.iter().find(|env| {
+        env.enabled
+            && env.is_default
+            && env.kind == EnvKind::Kubernetes
+            && env.has_role("build_runner")
+    }) {
         return runtime_from_registered(default_k8s);
-    }
-    if capabilities.local_docker {
-        return Ok(RuntimeChoice::LocalDocker);
     }
     if let Some(default_docker) = environments
         .iter()
-        .find(|env| env.enabled && env.is_default && env.kind != EnvKind::Kubernetes)
+        .find(|env| env.enabled && env.is_default && !env.is_k8s() && env.has_role("build_runner"))
     {
         return runtime_from_registered(default_docker);
+    }
+    if capabilities.local_docker {
+        return Ok(RuntimeChoice::LocalDocker);
     }
     Ok(RuntimeChoice::Host)
 }
 
 fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, String> {
     match env.kind {
-        EnvKind::LocalDocker => Ok(RuntimeChoice::LocalDocker),
-        EnvKind::RemoteDocker => {
+        EnvKind::DockerHost if env.auth_mode == DockerAuthMode::Local => {
+            Ok(RuntimeChoice::LocalDocker)
+        }
+        EnvKind::DockerHost => {
             let docker_host = env
                 .docker_host
                 .as_deref()
@@ -232,7 +278,7 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
                 .filter(|host| !host.is_empty())
                 .ok_or_else(|| {
                     format!(
-                        "remote execution environment '{}' has no docker_host",
+                        "docker_host cluster '{}' has no docker_host endpoint",
                         env.name
                     )
                 })?
@@ -250,6 +296,11 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
                 credential_id: env.credential_id.clone(),
             })
         }
+        EnvKind::InClusterKubernetes => Ok(RuntimeChoice::Kubernetes {
+            name: Some(env.name.clone()),
+            credential_id: None,
+            namespace: env.k8s_namespace.clone(),
+        }),
         EnvKind::Kubernetes => {
             let cred_id = env
                 .credential_id
@@ -258,7 +309,7 @@ fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, 
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
                     format!(
-                        "kubernetes execution environment '{}' has no kubeconfig credential",
+                        "kubernetes cluster '{}' has no kubeconfig credential",
                         env.name
                     )
                 })?
@@ -765,13 +816,17 @@ mod tests {
     fn local(name: &str, default: bool) -> ExecutionEnvironment {
         ExecutionEnvironment {
             name: name.to_string(),
-            kind: EnvKind::LocalDocker,
+            kind: EnvKind::DockerHost,
             docker_host: None,
-            auth_mode: DockerAuthMode::None,
+            auth_mode: DockerAuthMode::Local,
             runtime_adapter: RuntimeAdapter::Auto,
             recommended_adapter: None,
             credential_id: None,
+            ssh_host_id: None,
             k8s_namespace: None,
+            roles: vec!["build_runner".to_string(), "deploy_target".to_string()],
+            allowed_namespaces: Vec::new(),
+            workspace_mode: "local_hostpath".to_string(),
             enabled: true,
             is_default: default,
         }
@@ -780,13 +835,17 @@ mod tests {
     fn remote(name: &str) -> ExecutionEnvironment {
         ExecutionEnvironment {
             name: name.to_string(),
-            kind: EnvKind::RemoteDocker,
+            kind: EnvKind::DockerHost,
             docker_host: Some("tcp://10.0.0.8:2376".to_string()),
             auth_mode: DockerAuthMode::Tls,
             runtime_adapter: RuntimeAdapter::Auto,
             recommended_adapter: None,
             credential_id: Some("cred-tls".to_string()),
+            ssh_host_id: None,
             k8s_namespace: None,
+            roles: vec!["build_runner".to_string(), "deploy_target".to_string()],
+            allowed_namespaces: Vec::new(),
+            workspace_mode: "local_hostpath".to_string(),
             enabled: true,
             is_default: false,
         }
@@ -801,7 +860,11 @@ mod tests {
             runtime_adapter: RuntimeAdapter::Auto,
             recommended_adapter: None,
             credential_id: Some("cred-kube".to_string()),
+            ssh_host_id: None,
             k8s_namespace: Some("ext-ns".to_string()),
+            roles: vec!["build_runner".to_string(), "deploy_target".to_string()],
+            allowed_namespaces: Vec::new(),
+            workspace_mode: "local_hostpath".to_string(),
             enabled: true,
             is_default: default,
         }

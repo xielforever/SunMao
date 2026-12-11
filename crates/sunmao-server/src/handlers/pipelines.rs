@@ -19,12 +19,12 @@ use sunmao_engine::clients::docker::{
     RegistryBindingPlan,
 };
 use sunmao_shared::dto::{
-    CreatePipelineRequest, EnvRegistryBindingInput, LastBuildSummary, ListResponse,
+    ClusterRegistryBindingInput, CreatePipelineRequest, LastBuildSummary, ListResponse,
     PaginationParams, PipelineImageAnalysisItemResponse, PipelineResponse,
     PipelineValidateEnvSummary, PipelineValidateResponse, UpdatePipelineRequest,
 };
 use sunmao_shared::error::AppResult;
-use sunmao_shared::models::{ExecutionEnvironment, Pipeline};
+use sunmao_shared::models::{ContainerCluster, Pipeline};
 use sunmao_shared::pipeline::{PipelineDef, PipelineImageDefaults};
 
 /// GET /api/projects/:project_id/pipelines
@@ -123,6 +123,7 @@ pub async fn create(
     pipeline_def.validate()
         .map_err(sunmao_shared::AppError::Validation)?;
     validate_pipeline_credentials(&state.db, project_id, &pipeline_def).await?;
+    validate_pipeline_infra_assets(&state.db, Some(project_id), &pipeline_def).await?;
 
     let pipeline = sqlx::query_as::<_, Pipeline>(
         r#"INSERT INTO pipelines (project_id, name, definition)
@@ -176,6 +177,7 @@ pub async fn update(
             pipeline_def.validate()
                 .map_err(sunmao_shared::AppError::Validation)?;
             validate_pipeline_credentials(&state.db, project_id, &pipeline_def).await?;
+            validate_pipeline_infra_assets(&state.db, Some(project_id), &pipeline_def).await?;
             Some(def)
         }
         _ => None,
@@ -335,6 +337,7 @@ pub async fn validate(
     if let Some(pid) = project_id_opt {
         validate_pipeline_credentials(&state.db, pid, &parsed).await?;
     }
+    validate_pipeline_infra_assets(&state.db, project_id_opt, &parsed).await?;
 
     let empty_env = std::collections::HashMap::new();
     let expanded = sunmao_engine::dsl::expand::expand_for_each(parsed.steps.clone(), &empty_env)
@@ -354,6 +357,126 @@ pub async fn validate(
     }))
 }
 
+async fn validate_pipeline_infra_assets(
+    db: &sqlx::PgPool,
+    project_id: Option<Uuid>,
+    pipeline_def: &PipelineDef,
+) -> AppResult<()> {
+    for (cluster_name, required_role, context_label, target_ns) in
+        pipeline_def.referenced_cluster_targets()
+    {
+        if matches!(cluster_name.as_str(), "host" | "local_docker" | "kubernetes") {
+            let exists: Option<Vec<String>> = sqlx::query_scalar(
+                "SELECT roles FROM container_clusters WHERE name = $1 LIMIT 1",
+            )
+            .bind(&cluster_name)
+            .fetch_optional(db)
+            .await?;
+            if exists.is_none() {
+                continue;
+            }
+        }
+
+        let row: Option<(bool, Vec<String>, Vec<String>, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT enabled, roles, allowed_namespaces, scope, project_id \
+             FROM container_clusters WHERE name = $1 LIMIT 1",
+        )
+        .bind(&cluster_name)
+        .fetch_optional(db)
+        .await?;
+
+        let Some((enabled, roles, allowed_ns, scope, c_pid)) = row else {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "{context_label} 引用的容器集群 '{cluster_name}' 不存在"
+            )));
+        };
+        if !enabled {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "{context_label} 引用的容器集群 '{cluster_name}' 当前已停用"
+            )));
+        }
+        if scope == "project" && (project_id.is_none() || c_pid != project_id) {
+            return Err(sunmao_shared::AppError::Forbidden(format!(
+                "{context_label} 引用的容器集群 '{cluster_name}' 属于其他项目私有资源"
+            )));
+        }
+        if !roles.iter().any(|r| r == required_role) {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "{context_label} 选择的容器集群 '{cluster_name}' 未启用角色 '{required_role}'"
+            )));
+        }
+        if required_role == "deploy_target" {
+            if let Some(ns) = target_ns.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !ns.contains("${") && !allowed_ns.is_empty() && !allowed_ns.iter().any(|a| a == ns) {
+                    return Err(sunmao_shared::AppError::Validation(format!(
+                        "{context_label} 部署命名空间 '{ns}' 不在集群 '{cluster_name}' 允许白名单 {:?} 内",
+                        allowed_ns
+                    )));
+                }
+            }
+        }
+    }
+
+    for reg_name in pipeline_def.referenced_registry_names() {
+        let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT scope, project_id FROM artifact_registries WHERE name = $1 LIMIT 1",
+        )
+        .bind(&reg_name)
+        .fetch_optional(db)
+        .await?;
+        let Some((scope, r_pid)) = row else {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "流水线引用的制品仓库 '{reg_name}' 不存在"
+            )));
+        };
+        if scope == "project" && (project_id.is_none() || r_pid != project_id) {
+            return Err(sunmao_shared::AppError::Forbidden(format!(
+                "制品仓库 '{reg_name}' 属于其他项目私有资源"
+            )));
+        }
+    }
+
+    let (groups, hosts) = pipeline_def.referenced_ssh_assets();
+    for gname in groups {
+        let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT scope, project_id FROM ssh_host_groups WHERE name = $1 LIMIT 1",
+        )
+        .bind(&gname)
+        .fetch_optional(db)
+        .await?;
+        let Some((scope, g_pid)) = row else {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "流水线引用的主机组 '{gname}' 不存在"
+            )));
+        };
+        if scope == "project" && (project_id.is_none() || g_pid != project_id) {
+            return Err(sunmao_shared::AppError::Forbidden(format!(
+                "主机组 '{gname}' 属于其他项目私有资源"
+            )));
+        }
+    }
+    for hname in hosts {
+        let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT scope, project_id FROM ssh_hosts WHERE name = $1 LIMIT 1",
+        )
+        .bind(&hname)
+        .fetch_optional(db)
+        .await?;
+        let Some((scope, h_pid)) = row else {
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "流水线引用的主机 '{hname}' 不存在"
+            )));
+        };
+        if scope == "project" && (project_id.is_none() || h_pid != project_id) {
+            return Err(sunmao_shared::AppError::Forbidden(format!(
+                "主机 '{hname}' 属于其他项目私有资源"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 async fn analyze_pipeline_for_validate(
     state: &AppState,
     parsed: &PipelineDef,
@@ -370,26 +493,26 @@ async fn analyze_pipeline_for_validate(
         }
     };
 
-    let requested_env = parsed
-        .environment
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let requested_env = parsed.effective_build_cluster();
 
-    let env_cols = "id, name, kind, description, docker_host, auth_mode, runtime_adapter, detected_runtime, \
-        credential_id, default_registry_credential_id, image_profile, k8s_namespace, enabled, is_default, \
-        last_tested_at, last_test_ok, last_test_message, last_test_details, created_at, updated_at";
+    let cluster_cols = "id, name, kind, description, docker_host, auth_mode, credential_id, ssh_host_id, \
+        default_registry_id, roles, env_tag, labels, allowed_namespaces, scope, project_id, \
+        workspace_mode, workspace_config, image_profile, k8s_namespace, enabled, is_default, \
+        last_tested_at, last_test_ok, last_test_message, runtime_adapter, detected_runtime, \
+        last_test_details, created_at, updated_at";
 
-    let env_row: Option<ExecutionEnvironment> = if let Some(name) = requested_env {
+    let cluster_row: Option<ContainerCluster> = if let Some(name) = requested_env {
         sqlx::query_as(&format!(
-            "SELECT {env_cols} FROM execution_environments WHERE name = $1 LIMIT 1"
+            "SELECT {cluster_cols} FROM container_clusters WHERE name = $1 LIMIT 1"
         ))
         .bind(name)
         .fetch_optional(&state.db)
         .await?
     } else {
         sqlx::query_as(&format!(
-            "SELECT {env_cols} FROM execution_environments WHERE is_default = true AND enabled = true ORDER BY updated_at DESC LIMIT 1"
+            "SELECT {cluster_cols} FROM container_clusters \
+             WHERE is_default = true AND enabled = true AND 'build_runner' = ANY(roles) \
+             ORDER BY (kind = 'in_cluster_kubernetes') DESC, updated_at DESC LIMIT 1"
         ))
         .fetch_optional(&state.db)
         .await?
@@ -401,37 +524,37 @@ async fn analyze_pipeline_for_validate(
     let mut cached_status_map: HashMap<String, String> = HashMap::new();
     let mut env_summary: Option<PipelineValidateEnvSummary> = None;
 
-    if let Some(env_rec) = env_row {
-        if !env_rec.enabled {
-            push_warn(format!("目标执行环境「{}」当前已停用", env_rec.name));
+    if let Some(cluster_rec) = cluster_row {
+        if !cluster_rec.enabled {
+            push_warn(format!("目标构建集群「{}」当前已停用", cluster_rec.name));
         }
-        if env_rec.last_test_ok == Some(false) {
+        if cluster_rec.last_test_ok == Some(false) {
             push_warn(format!(
-                "目标执行环境「{}」最近连通性探测失败：{}",
-                env_rec.name,
-                env_rec
+                "目标构建集群「{}」最近连通性探测失败：{}",
+                cluster_rec.name,
+                cluster_rec
                     .last_test_message
                     .as_deref()
-                    .unwrap_or("请前往执行环境页面重新探测")
+                    .unwrap_or("请前往容器集群页面重新探测")
             ));
-        } else if env_rec.last_test_ok.is_none() {
+        } else if cluster_rec.last_test_ok.is_none() {
             push_warn(format!(
-                "目标执行环境「{}」尚未完成连通性与镜像预检",
-                env_rec.name
+                "目标构建集群「{}」尚未完成连通性与镜像预检",
+                cluster_rec.name
             ));
         }
 
-        let (_, parsed_profile) = parse_and_validate_image_profile(Some(&env_rec.image_profile))?;
+        let (_, parsed_profile) = parse_and_validate_image_profile(Some(&cluster_rec.image_profile))?;
         profile_plan = parsed_profile;
 
-        let reg_map = fetch_env_registries_map(&state.db, &[env_rec.id]).await?;
-        let reg_inputs: Vec<EnvRegistryBindingInput> = reg_map
-            .get(&env_rec.id)
+        let reg_map = fetch_env_registries_map(&state.db, &[cluster_rec.id]).await?;
+        let reg_inputs: Vec<ClusterRegistryBindingInput> = reg_map
+            .get(&cluster_rec.id)
             .map(|items| {
                 items
                     .iter()
-                    .map(|i| EnvRegistryBindingInput {
-                        credential_id: i.credential_id,
+                    .map(|i| ClusterRegistryBindingInput {
+                        registry_id: i.registry_id,
                         repo_prefix: i.repo_prefix.clone(),
                         priority: i.priority,
                     })
@@ -440,23 +563,23 @@ async fn analyze_pipeline_for_validate(
             .unwrap_or_default();
         let (plans, _) = load_env_registry_plans_and_creds(
             &state.db,
-            env_rec.default_registry_credential_id,
+            cluster_rec.default_registry_id,
             &reg_inputs,
         )
         .await?;
         binding_plans = plans;
 
         let (platform, _adapter, status_map) =
-            cached_image_status_map(env_rec.last_test_details.as_ref());
+            cached_image_status_map(cluster_rec.last_test_details.as_ref());
         cached_status_map = status_map;
 
         env_summary = Some(PipelineValidateEnvSummary {
-            id: Some(env_rec.id),
-            name: env_rec.name,
-            kind: env_rec.kind,
-            is_default: env_rec.is_default,
-            enabled: env_rec.enabled,
-            last_test_ok: env_rec.last_test_ok,
+            id: Some(cluster_rec.id),
+            name: cluster_rec.name,
+            kind: cluster_rec.kind,
+            is_default: cluster_rec.is_default,
+            enabled: cluster_rec.enabled,
+            last_test_ok: cluster_rec.last_test_ok,
             target_platform: platform,
             image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
             pull_policy: profile_plan.pull_policy.as_str().to_string(),
@@ -481,7 +604,7 @@ async fn analyze_pipeline_for_validate(
                 env_summary = Some(PipelineValidateEnvSummary {
                     id: None,
                     name: "local_docker".to_string(),
-                    kind: "local_docker".to_string(),
+                    kind: "docker_host".to_string(),
                     is_default: false,
                     enabled: true,
                     last_test_ok: None,
@@ -494,7 +617,7 @@ async fn analyze_pipeline_for_validate(
                 env_summary = Some(PipelineValidateEnvSummary {
                     id: None,
                     name: "kubernetes".to_string(),
-                    kind: "kubernetes".to_string(),
+                    kind: "in_cluster_kubernetes".to_string(),
                     is_default: false,
                     enabled: true,
                     last_test_ok: None,
@@ -504,14 +627,27 @@ async fn analyze_pipeline_for_validate(
                 });
             }
             other => {
-                push_warn(format!("流水线指定的执行环境「{other}」未在平台登记"));
+                push_warn(format!("流水线指定的构建集群「{other}」未在平台登记"));
             }
         }
     }
 
-    let defaults = PipelineImageDefaults::from(&state.config_manager.current().executor);
+    let toolchain_row: Option<serde_json::Value> = sqlx::query_scalar(
+        "SELECT value FROM platform_settings WHERE setting_key = 'toolchain_baseline'",
+    )
+    .fetch_optional(&state.db)
+    .await?;
+    let baseline: sunmao_shared::config::ToolchainBaseline = toolchain_row
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let effective_exec = state
+        .config_manager
+        .current()
+        .executor
+        .apply_toolchain_baseline(&baseline);
+    let defaults = PipelineImageDefaults::from(&effective_exec);
     let effective_strict_image_runtime = parsed.strict_image_runtime
-        || state.config_manager.current().executor.strict_image_runtime;
+        || effective_exec.strict_image_runtime;
     let specs = parsed.referenced_image_specs(&defaults);
     let (explicit_hosts, missing_creds) =
         load_explicit_cred_hosts(&state.db, project_id_opt, &specs).await?;

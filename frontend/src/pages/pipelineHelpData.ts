@@ -40,7 +40,7 @@ export const TOP_LEVEL_FIELDS: FieldDoc[] = [
   { name: 'triggers', type: 'TriggerConfig', required: false, desc: '声明式 Webhook 触发规则（branches / branches_ignore / tags / pull_request / paths / report_commit_status）；省略时仅触发默认分支 Push' },
   { name: 'params', type: 'ParamDef[]', required: false, desc: '构建参数声明，触发时校验并注入为环境变量' },
   { name: 'env', type: 'map<string,string>', required: false, desc: '全局环境变量，可在字段中用 ${KEY} 引用' },
-  { name: 'environment', type: 'string', required: false, desc: '点名执行环境。留空则跟随 SunMao 部署环境：有集群用当前集群，只有 Docker 用本机 Docker，都没有用主机。本地/远程 Docker 只在没有集群或点名时使用' },
+  { name: 'build_cluster', type: 'string', required: false, desc: '点名构建集群（必须具备 build_runner 角色）；兼容旧版 environment 字段别名。留空则跟随默认构建集群' },
   { name: 'default_image', type: 'string', required: false, desc: '流水线默认容器镜像（支持 ${VAR} 变量替换），未显式配置 image 的 shell 步骤优先继承该镜像' },
   { name: 'strict_image_runtime', type: 'bool', required: false, desc: '为 true 时，Host 执行档遇显式 shell.image 或 default_image 直接报错拦截（默认 false：日志告警并继续）', default: 'false' },
   { name: 'timeout_secs', type: 'integer', required: false, desc: '流水线主流程总超时秒数（>= 1）；超时后中止主步骤并触发 post.on_failure / post.always' },

@@ -17,7 +17,10 @@ import BuildHistory from './pages/BuildHistory';
 import Settings from './pages/Settings';
 import Registries from './pages/Registries';
 import Account from './pages/Account';
-import Environments from './pages/Environments';
+import Clusters from './pages/Clusters';
+import Hosts from './pages/Hosts';
+import GitProviders from './pages/GitProviders';
+import Toolchain from './pages/Toolchain';
 import Users from './pages/Users';
 import Login from './pages/Login';
 import AuditLogPage from './pages/AuditLog';
@@ -61,11 +64,14 @@ const App: React.FC = () => {
                     <Route path="/builds/:buildId" element={<BuildDetail />} />
                     <Route path="/approvals" element={<Approvals />} />
                     <Route path="/templates" element={<Templates />} />
+                    <Route path="/clusters" element={<Clusters />} />
+                    <Route path="/hosts" element={<Hosts />} />
                     <Route path="/registries" element={<Registries />} />
+                    <Route path="/git-providers" element={<GitProviders />} />
+                    <Route path="/toolchain" element={<Toolchain />} />
                     <Route path="/credentials" element={<Settings />} />
                     <Route path="/settings" element={<Settings />} />
                     <Route path="/account" element={<Account />} />
-                    <Route path="/environments" element={<Environments />} />
                     <Route path="/users" element={<Users />} />
                     <Route path="/audit" element={<AuditLogPage />} />
                     <Route path="/help/pipeline" element={<PipelineHelp />} />

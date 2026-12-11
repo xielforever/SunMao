@@ -16,6 +16,10 @@ pub struct Project {
     pub repo_url: String,
     pub default_branch: String,
     pub credential_id: Option<Uuid>,
+    pub git_provider_id: Option<Uuid>,
+    pub repo_full_name: Option<String>,
+    #[serde(skip_serializing)]
+    pub webhook_secret_enc: Option<String>,
     #[serde(default = "default_true")]
     pub inherit_global_permissions: bool,
     pub created_at: DateTime<Utc>,
@@ -204,9 +208,121 @@ impl std::fmt::Display for BuildStatus {
     }
 }
 
-/// 执行环境
+/// 平台级键值设置（P0: toolchain_baseline）
 #[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
-pub struct ExecutionEnvironment {
+pub struct PlatformSetting {
+    pub setting_key: String,
+    pub value: serde_json::Value,
+    pub updated_by: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 制品与镜像仓库资产（P1: OCI / HTTP Helm Repo）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ArtifactRegistry {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub default_namespace: String,
+    pub credential_id: Option<Uuid>,
+    pub tls_verify: bool,
+    pub ca_cert: Option<String>,
+    pub is_mirror_proxy: bool,
+    pub mirror_for: Vec<String>,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub description: String,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 代码托管源实例（P1: GitLab / GitHub / Gitee / Generic）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct GitProvider {
+    pub id: Uuid,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub api_base_url: String,
+    pub credential_id: Option<Uuid>,
+    #[serde(skip_serializing)]
+    pub webhook_secret_enc: Option<String>,
+    pub tls_verify: bool,
+    pub ca_cert: Option<String>,
+    pub description: String,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// SSH 主机资产（P2: ssh_deploy 与 docker_host SSH 复用）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct SshHost {
+    pub id: Uuid,
+    pub name: String,
+    pub address: String,
+    pub port: i32,
+    pub username: String,
+    pub credential_id: Uuid,
+    pub env_tag: String,
+    pub labels: serde_json::Value,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub description: String,
+    pub os_info: Option<String>,
+    pub docker_detected: bool,
+    pub detected_runtime: Option<String>,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// SSH 主机组（P2）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct SshHostGroup {
+    pub id: Uuid,
+    pub name: String,
+    pub env_tag: String,
+    pub description: String,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// SSH 主机组有序成员（P2）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct SshHostGroupMember {
+    pub group_id: Uuid,
+    pub host_id: Uuid,
+    pub sort_order: i32,
+}
+
+/// 平台托管 Helm Chart 版本历史（P2）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct HelmChartVersion {
+    pub id: Uuid,
+    pub chart_id: Uuid,
+    pub version: String,
+    pub files: serde_json::Value,
+    pub changelog: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 容器集群与算力节点（P2: 由 execution_environments 原地演进升级）
+#[derive(Debug, Clone, FromRow, Serialize, Deserialize)]
+pub struct ContainerCluster {
     pub id: Uuid,
     pub name: String,
     pub kind: String,
@@ -214,7 +330,16 @@ pub struct ExecutionEnvironment {
     pub docker_host: Option<String>,
     pub auth_mode: String,
     pub credential_id: Option<Uuid>,
-    pub default_registry_credential_id: Option<Uuid>,
+    pub ssh_host_id: Option<Uuid>,
+    pub default_registry_id: Option<Uuid>,
+    pub roles: Vec<String>,
+    pub env_tag: String,
+    pub labels: serde_json::Value,
+    pub allowed_namespaces: Vec<String>,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub workspace_mode: String,
+    pub workspace_config: serde_json::Value,
     #[serde(default)]
     pub image_profile: serde_json::Value,
     pub k8s_namespace: Option<String>,

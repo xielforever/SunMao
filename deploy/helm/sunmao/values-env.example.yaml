@@ -105,12 +105,6 @@ config:
   gitee:
     apiBase: "https://gitee.com/api/v5"
 
-  # 镜像推送目标仓库配置（非华为云 SWR 环境可留空或按实际情况填写）
-  swr:
-    region: "<REGISTRY_REGION>"
-    registry: "<REGISTRY>"
-    organization: "<ORG>"
-
   auth:
     enabled: true
     tokenExpirySecs: 86400

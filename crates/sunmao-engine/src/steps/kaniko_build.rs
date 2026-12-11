@@ -3,7 +3,9 @@
 //! 创建 Kaniko Pod 执行 daemonless 镜像构建并推送到镜像仓库。
 //! 降级路径：Kaniko → Buildah → 远程 Docker (bollard)
 
-use crate::clients::kubernetes::{attach_build_id_label, build_kaniko_pod, KubeClient, PodPhase};
+use crate::clients::kubernetes::{
+    apply_workspace_mount_to_pod, attach_build_id_label, build_kaniko_pod, KubeClient, PodPhase,
+};
 use crate::log_capture::LogCapture;
 use tracing::warn;
 use uuid::Uuid;
@@ -49,6 +51,10 @@ pub struct KanikoBuildParams {
     pub git_image: Option<String>,
     /// 共享工作区宿主机路径（无 git_repo 且启用 workspace 时挂载到 /workspace）
     pub workspace_host_path: Option<String>,
+    /// 统一工作区挂载后端（优先级高于 workspace_host_path）
+    pub workspace_mount: Option<crate::workspace::KubeWorkspaceMount>,
+    /// 附加 Kaniko 参数（如 `--skip-tls-verify` 等）
+    pub extra_args: Vec<String>,
     /// 指定调度节点名（确保与共享工作区 Pod 同节点）
     pub node_name: Option<String>,
 }
@@ -96,10 +102,11 @@ pub async fn execute(
     log.append(&format!("[kaniko] Destination: {}\n", params.destination));
 
     // Determine context & dockerfile
+    let has_shared_ws = params.workspace_mount.is_some() || params.workspace_host_path.is_some();
     let (context, dockerfile) = if params.git_repo.is_some() {
         log.append(&format!("[kaniko] Git repo: {}\n", params.git_repo.as_ref().unwrap()));
         ("dir:///workspace".to_string(), params.dockerfile.clone())
-    } else if params.workspace_host_path.is_some() {
+    } else if has_shared_ws {
         let ctx = resolve_workspace_context(&params.context);
         let df = resolve_workspace_dockerfile(&params.dockerfile);
         log.append(&format!("[kaniko] Shared workspace context: {}\n", ctx));
@@ -111,7 +118,7 @@ pub async fn execute(
     log.append(&format!("[kaniko] Dockerfile: {}\n", dockerfile));
 
     // 构建 Kaniko 参数
-    let args = vec![
+    let mut args = vec![
         format!("--dockerfile={}", dockerfile),
         format!("--destination={}", params.destination),
         format!("--context={}", context),
@@ -122,6 +129,32 @@ pub async fn execute(
         ),
         "--verbosity=info".to_string(),
     ];
+    for ea in &params.extra_args {
+        if !ea.trim().is_empty() {
+            args.push(ea.trim().to_string());
+        }
+    }
+
+    let mut sync_secret_name: Option<String> = None;
+    if let Some(crate::workspace::KubeWorkspaceMount::ObjectStoreInit {
+        presigned_url,
+        ca_cert,
+        secret_name: sname,
+        ..
+    }) = &params.workspace_mount
+    {
+        let mut entries = std::collections::BTreeMap::from([(
+            "url".to_string(),
+            presigned_url.as_bytes().to_vec(),
+        )]);
+        if let Some(ca) = ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            entries.insert("ca.crt".to_string(), ca.as_bytes().to_vec());
+        }
+        kube.create_opaque_secret_for_build(&params.namespace, sname, Some(params.build_id), entries)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to create kaniko workspace sync secret: {}", e))?;
+        sync_secret_name = Some(sname.clone());
+    }
 
     // 创建 Pod
     let mut pod = build_kaniko_pod(
@@ -138,14 +171,26 @@ pub async fn execute(
         Some(&params.branch),
         params.git_image.as_deref(),
         params.swr_secret_name.as_deref(),
-        params.workspace_host_path.as_deref(),
+        if params.workspace_mount.is_some() {
+            None
+        } else {
+            params.workspace_host_path.as_deref()
+        },
         params.node_name.as_deref(),
     );
+    if params.git_repo.is_none() {
+        if let Some(ref wm) = params.workspace_mount {
+            apply_workspace_mount_to_pod(&mut pod, wm);
+        }
+    }
     attach_build_id_label(&mut pod, params.build_id);
 
-    kube.create_pod(&params.namespace, &pod).await.map_err(|e| {
-        anyhow::anyhow!("Failed to create Kaniko pod: {}", e)
-    })?;
+    if let Err(e) = kube.create_pod(&params.namespace, &pod).await {
+        if let Some(ssec) = &sync_secret_name {
+            let _ = kube.delete_secret(&params.namespace, ssec).await;
+        }
+        return Err(anyhow::anyhow!("Failed to create Kaniko pod: {}", e));
+    }
 
     log.append("[kaniko] Pod created, waiting for build to complete...\n");
 
@@ -174,9 +219,14 @@ pub async fn execute(
         None
     };
 
-    // 清理 Pod
+    // 清理 Pod 与临时同步 Secret
     if let Err(e) = kube.delete_pod(&params.namespace, &pod_name).await {
         warn!("Failed to cleanup kaniko pod {}: {}", pod_name, e);
+    }
+    if let Some(ssec) = &sync_secret_name {
+        if let Err(e) = kube.delete_secret(&params.namespace, ssec).await {
+            warn!("Failed to cleanup kaniko workspace sync secret {}: {}", ssec, e);
+        }
     }
 
     // 检查结果

@@ -11,34 +11,38 @@ use sunmao_engine::clients::docker::{
     RegistryBindingPlan, ResolvedAuth, RuntimeAdapter,
 };
 use sunmao_shared::dto::{
-    EnvDiagnosticCheck, EnvDiagnostics, EnvFixCommand, EnvImageCheck, EnvRegistryBindingInput,
-    EnvRegistryBindingResponse, ImageProfile, TestExecutionEnvironmentResponse, TestRegistryResponse,
+    ClusterRegistryBindingInput, ClusterRegistryBindingResponse, EnvDiagnosticCheck, EnvDiagnostics,
+    EnvFixCommand, EnvImageCheck, ImageProfile, TestContainerClusterResponse, TestRegistryResponse,
 };
 use sunmao_shared::error::{AppError, AppResult};
 
 #[derive(sqlx::FromRow)]
-struct EnvRegistryJoinRow {
-    environment_id: Uuid,
-    credential_id: Uuid,
-    credential_name: String,
-    cred_type: String,
-    data: serde_json::Value,
+struct ClusterRegistryJoinRow {
+    cluster_id: Uuid,
+    registry_id: Uuid,
+    registry_name: String,
+    registry_kind: String,
+    endpoint: String,
+    credential_id: Option<Uuid>,
+    credential_name: Option<String>,
     repo_prefix: String,
     priority: i32,
 }
 
-/// 校验执行环境绑定的默认镜像仓与关联镜像仓列表（必须存在、为 global 作用域且具备 registry_auth 能力）
+/// 校验容器集群绑定的默认制品仓库与关联仓库列表（必须存在、`kind == 'oci'`、且与集群作用域兼容）
 pub async fn validate_registry_bindings(
     db: &sqlx::PgPool,
-    default_registry_credential_id: Option<Uuid>,
-    bindings: &[EnvRegistryBindingInput],
-) -> AppResult<Vec<EnvRegistryBindingInput>> {
-    let mut normalized: Vec<EnvRegistryBindingInput> = Vec::with_capacity(bindings.len());
+    cluster_scope: &str,
+    cluster_project_id: Option<Uuid>,
+    default_registry_id: Option<Uuid>,
+    bindings: &[ClusterRegistryBindingInput],
+) -> AppResult<Vec<ClusterRegistryBindingInput>> {
+    let mut normalized: Vec<ClusterRegistryBindingInput> = Vec::with_capacity(bindings.len());
     let mut seen_pairs: HashSet<(Uuid, String)> = HashSet::new();
     let mut all_ids: Vec<Uuid> = Vec::new();
 
-    if let Some(cid) = default_registry_credential_id {
-        all_ids.push(cid);
+    if let Some(rid) = default_registry_id {
+        all_ids.push(rid);
     }
     for b in bindings {
         let prefix = b.repo_prefix.trim().trim_matches('/').to_string();
@@ -48,10 +52,10 @@ pub async fn validate_registry_bindings(
                 b.repo_prefix
             )));
         }
-        if seen_pairs.insert((b.credential_id, prefix.clone())) {
-            all_ids.push(b.credential_id);
-            normalized.push(EnvRegistryBindingInput {
-                credential_id: b.credential_id,
+        if seen_pairs.insert((b.registry_id, prefix.clone())) {
+            all_ids.push(b.registry_id);
+            normalized.push(ClusterRegistryBindingInput {
+                registry_id: b.registry_id,
                 repo_prefix: prefix,
                 priority: b.priority,
             });
@@ -59,32 +63,31 @@ pub async fn validate_registry_bindings(
     }
 
     let mut checked: HashSet<Uuid> = HashSet::new();
-    for cid in all_ids {
-        if !checked.insert(cid) {
+    for rid in all_ids {
+        if !checked.insert(rid) {
             continue;
         }
-        let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
-            "SELECT c.cred_type, c.scope, ct.capabilities \
-             FROM credentials c \
-             JOIN credential_types ct ON ct.type_key = c.cred_type \
-             WHERE c.id = $1",
+        let row: Option<(String, String, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT name, kind, scope, project_id FROM artifact_registries WHERE id = $1",
         )
-        .bind(cid)
+        .bind(rid)
         .fetch_optional(db)
         .await?;
-        let Some((cred_type, scope, capabilities)) = row else {
+        let Some((reg_name, reg_kind, reg_scope, reg_pid)) = row else {
             return Err(AppError::Validation(format!(
-                "关联镜像仓库凭证 {cid} 不存在"
+                "关联制品仓库 {rid} 不存在"
             )));
         };
-        if scope != "global" {
-            return Err(AppError::Forbidden(
-                "执行环境只能绑定全局作用域（global）镜像仓库凭证".into(),
-            ));
-        }
-        if !capabilities.iter().any(|cap| cap == "registry_auth") {
+        if reg_kind != "oci" {
             return Err(AppError::Validation(format!(
-                "镜像仓库凭证类型不匹配：要求具备 registry_auth 能力，实际类型为 '{cred_type}'"
+                "制品仓库 '{reg_name}' 类型为 '{reg_kind}'，容器集群仅支持绑定 oci 镜像仓库"
+            )));
+        }
+        let scope_ok = reg_scope == "global"
+            || (cluster_scope == "project" && cluster_project_id.is_some() && reg_pid == cluster_project_id);
+        if !scope_ok {
+            return Err(AppError::Forbidden(format!(
+                "制品仓库 '{reg_name}' 属于其他项目或私有作用域，不能绑定到当前容器集群"
             )));
         }
     }
@@ -92,24 +95,24 @@ pub async fn validate_registry_bindings(
     Ok(normalized)
 }
 
-/// 在事务内同步 `execution_environment_registries` 关联表
+/// 在事务内同步 `container_cluster_registries` 关联表
 pub async fn sync_env_registries(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    env_id: Uuid,
-    bindings: &[EnvRegistryBindingInput],
+    cluster_id: Uuid,
+    bindings: &[ClusterRegistryBindingInput],
 ) -> AppResult<()> {
-    sqlx::query("DELETE FROM execution_environment_registries WHERE environment_id = $1")
-        .bind(env_id)
+    sqlx::query("DELETE FROM container_cluster_registries WHERE cluster_id = $1")
+        .bind(cluster_id)
         .execute(&mut **tx)
         .await?;
 
     for b in bindings {
         sqlx::query(
-            "INSERT INTO execution_environment_registries (environment_id, credential_id, repo_prefix, priority) \
+            "INSERT INTO container_cluster_registries (cluster_id, registry_id, repo_prefix, priority) \
              VALUES ($1, $2, $3, $4)",
         )
-        .bind(env_id)
-        .bind(b.credential_id)
+        .bind(cluster_id)
+        .bind(b.registry_id)
         .bind(&b.repo_prefix)
         .bind(b.priority)
         .execute(&mut **tx)
@@ -119,43 +122,39 @@ pub async fn sync_env_registries(
     Ok(())
 }
 
-/// 批量查询执行环境的关联镜像仓库列表（脱敏摘要）
+/// 批量查询容器集群关联的制品仓库列表（脱敏摘要）
 pub async fn fetch_env_registries_map(
     db: &sqlx::PgPool,
-    env_ids: &[Uuid],
-) -> AppResult<HashMap<Uuid, Vec<EnvRegistryBindingResponse>>> {
-    let mut map: HashMap<Uuid, Vec<EnvRegistryBindingResponse>> = HashMap::new();
-    if env_ids.is_empty() {
+    cluster_ids: &[Uuid],
+) -> AppResult<HashMap<Uuid, Vec<ClusterRegistryBindingResponse>>> {
+    let mut map: HashMap<Uuid, Vec<ClusterRegistryBindingResponse>> = HashMap::new();
+    if cluster_ids.is_empty() {
         return Ok(map);
     }
 
-    let rows: Vec<EnvRegistryJoinRow> = sqlx::query_as(
-        "SELECT r.environment_id, r.credential_id, c.name AS credential_name, c.cred_type, \
-                c.data, r.repo_prefix, r.priority \
-         FROM execution_environment_registries r \
-         JOIN credentials c ON c.id = r.credential_id \
-         WHERE r.environment_id = ANY($1) \
-         ORDER BY r.priority ASC, c.name ASC",
+    let rows: Vec<ClusterRegistryJoinRow> = sqlx::query_as(
+        "SELECT r.cluster_id, r.registry_id, ar.name AS registry_name, ar.kind AS registry_kind, \
+                ar.endpoint, ar.credential_id, c.name AS credential_name, r.repo_prefix, r.priority \
+         FROM container_cluster_registries r \
+         JOIN artifact_registries ar ON ar.id = r.registry_id \
+         LEFT JOIN credentials c ON c.id = ar.credential_id \
+         WHERE r.cluster_id = ANY($1) \
+         ORDER BY r.priority ASC, ar.name ASC",
     )
-    .bind(env_ids)
+    .bind(cluster_ids)
     .fetch_all(db)
     .await?;
 
     for r in rows {
-        let registry_host = r
-            .data
-            .get("registry")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        map.entry(r.environment_id)
+        map.entry(r.cluster_id)
             .or_default()
-            .push(EnvRegistryBindingResponse {
-                credential_id: r.credential_id,
+            .push(ClusterRegistryBindingResponse {
+                registry_id: r.registry_id,
+                registry_name: r.registry_name,
+                registry_kind: r.registry_kind,
+                endpoint: r.endpoint,
+                has_credential: r.credential_id.is_some(),
                 credential_name: r.credential_name,
-                cred_type: r.cred_type,
-                registry_host,
                 repo_prefix: r.repo_prefix,
                 priority: r.priority,
             });
@@ -164,33 +163,12 @@ pub async fn fetch_env_registries_map(
     Ok(map)
 }
 
-/// 检查凭证是否仍被任意执行环境（连接凭证、默认镜像仓或关联镜像仓）引用，若被引用返回引用环境名列表
-pub async fn find_referencing_environments(
-    db: &sqlx::PgPool,
-    cred_id: Uuid,
-) -> AppResult<Vec<String>> {
-    let rows: Vec<(String,)> = sqlx::query_as(
-        "SELECT DISTINCT e.name \
-         FROM execution_environments e \
-         LEFT JOIN execution_environment_registries r ON r.environment_id = e.id \
-         WHERE e.credential_id = $1 \
-            OR e.default_registry_credential_id = $1 \
-            OR r.credential_id = $1 \
-         ORDER BY e.name",
-    )
-    .bind(cred_id)
-    .fetch_all(db)
-    .await?;
-
-    Ok(rows.into_iter().map(|(name,)| name).collect())
-}
-
 /// 在宿主连通性探测通过后，追加关联镜像仓库的 `registry_login` 预检项
 pub async fn append_registry_login_checks(
     db: &sqlx::PgPool,
-    result: &mut TestExecutionEnvironmentResponse,
-    default_registry_credential_id: Option<Uuid>,
-    registry_credential_ids: &[Uuid],
+    result: &mut TestContainerClusterResponse,
+    default_registry_id: Option<Uuid>,
+    registry_ids: &[Uuid],
 ) {
     if !result.ok {
         return;
@@ -198,14 +176,14 @@ pub async fn append_registry_login_checks(
 
     let mut ordered_ids: Vec<Uuid> = Vec::new();
     let mut seen: HashSet<Uuid> = HashSet::new();
-    if let Some(cid) = default_registry_credential_id {
-        if seen.insert(cid) {
-            ordered_ids.push(cid);
+    if let Some(rid) = default_registry_id {
+        if seen.insert(rid) {
+            ordered_ids.push(rid);
         }
     }
-    for &cid in registry_credential_ids {
-        if seen.insert(cid) {
-            ordered_ids.push(cid);
+    for &rid in registry_ids {
+        if seen.insert(rid) {
+            ordered_ids.push(rid);
         }
     }
     if ordered_ids.is_empty() {
@@ -225,16 +203,16 @@ pub async fn append_registry_login_checks(
     });
 
     let mut any_failed = false;
-    for cid in ordered_ids {
-        match probe_registry_credential(db, cid).await {
+    for rid in ordered_ids {
+        match probe_artifact_registry_oci(db, rid).await {
             Ok(reg_res) => {
                 let reg_label = reg_res
                     .registry
                     .clone()
-                    .unwrap_or_else(|| cid.to_string());
+                    .unwrap_or_else(|| rid.to_string());
                 diag.checks.push(EnvDiagnosticCheck {
-                    key: format!("registry_login:{cid}"),
-                    label: format!("镜像仓库登录 ({reg_label})"),
+                    key: format!("registry_login:{rid}"),
+                    label: format!("镜像仓库连通与鉴权 ({reg_label})"),
                     status: if reg_res.ok { "ok" } else { "fail" }.to_string(),
                     detail: reg_res.message.clone(),
                 });
@@ -242,15 +220,18 @@ pub async fn append_registry_login_checks(
                     any_failed = true;
                     diag.fix_commands.push(EnvFixCommand {
                         title: format!("检查镜像仓库 '{reg_label}' 账号、密码与 TLS 证书"),
-                        command: format!("curl -vk https://{}/v2/", reg_label.trim_start_matches("https://").trim_start_matches("http://")),
+                        command: format!(
+                            "curl -vk https://{}/v2/",
+                            reg_label.trim_start_matches("https://").trim_start_matches("http://")
+                        ),
                     });
                 }
             }
             Err(err) => {
                 any_failed = true;
                 diag.checks.push(EnvDiagnosticCheck {
-                    key: format!("registry_login:{cid}"),
-                    label: "镜像仓库登录".to_string(),
+                    key: format!("registry_login:{rid}"),
+                    label: "镜像仓库连通与鉴权".to_string(),
                     status: "fail".to_string(),
                     detail: format!("探测异常：{err}"),
                 });
@@ -481,12 +462,22 @@ pub fn parse_and_validate_image_profile(
         }
     }
 
+    let mut clean_helm_images = HashMap::new();
+    for (k, v) in dto.helm_images {
+        let kt = k.trim().to_string();
+        let vt = v.trim().to_string();
+        if !kt.is_empty() && !vt.is_empty() {
+            clean_helm_images.insert(kt, vt);
+        }
+    }
+
     let mut plan = ImageProfilePlan {
         image_auth_policy: image_auth_policy_enum,
         pull_policy: pull_policy_enum,
         git_clone_image: clean_git,
         kaniko_image: clean_kaniko,
         helm_image: clean_helm,
+        helm_images: clean_helm_images,
         default_build_image: clean_build,
         default_runtime_image: clean_runtime,
         image_aliases: clean_aliases,
@@ -501,6 +492,7 @@ pub fn parse_and_validate_image_profile(
         git_clone_image: plan.git_clone_image.clone(),
         kaniko_image: plan.kaniko_image.clone(),
         helm_image: plan.helm_image.clone(),
+        helm_images: plan.helm_images.clone(),
         default_build_image: plan.default_build_image.clone(),
         default_runtime_image: plan.default_runtime_image.clone(),
         image_aliases: plan.image_aliases.clone(),
@@ -512,22 +504,22 @@ pub fn parse_and_validate_image_profile(
     Ok((json_val, plan))
 }
 
-/// 批量加载执行环境关联镜像仓库凭证与纯规划摘要（供诊断与预拉取复用，不回传明文给前端）
+/// 批量加载容器集群关联制品仓库与纯规划摘要（供诊断与预拉取复用，不回传明文给前端）
 pub(crate) async fn load_env_registry_plans_and_creds(
     db: &sqlx::PgPool,
-    default_registry_credential_id: Option<Uuid>,
-    bindings: &[EnvRegistryBindingInput],
+    default_registry_id: Option<Uuid>,
+    bindings: &[ClusterRegistryBindingInput],
 ) -> AppResult<(Vec<RegistryBindingPlan>, HashMap<String, LoadedRegistryCred>)> {
     let mut ordered: Vec<(Uuid, String, i32, bool)> = Vec::new();
     for b in bindings {
         ordered.push((
-            b.credential_id,
+            b.registry_id,
             b.repo_prefix.trim().trim_matches('/').to_string(),
             b.priority,
-            default_registry_credential_id == Some(b.credential_id),
+            default_registry_id == Some(b.registry_id),
         ));
     }
-    if let Some(def_id) = default_registry_credential_id {
+    if let Some(def_id) = default_registry_id {
         if !ordered.iter().any(|(id, _, _, _)| *id == def_id) {
             ordered.push((def_id, String::new(), 100, true));
         }
@@ -542,88 +534,105 @@ pub(crate) async fn load_env_registry_plans_and_creds(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
-    let rows: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT c.id, c.name, c.cred_type, c.data \
-         FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type \
-         WHERE c.id = ANY($1) AND 'registry_auth' = ANY(ct.capabilities)",
+
+    #[derive(sqlx::FromRow)]
+    struct RegWithCredRow {
+        id: Uuid,
+        name: String,
+        endpoint: String,
+        tls_verify: bool,
+        ca_cert: Option<String>,
+        credential_id: Option<Uuid>,
+        credential_name: Option<String>,
+        cred_data: Option<serde_json::Value>,
+    }
+
+    let rows: Vec<RegWithCredRow> = sqlx::query_as(
+        "SELECT ar.id, ar.name, ar.endpoint, ar.tls_verify, ar.ca_cert, \
+                ar.credential_id, c.name AS credential_name, c.data AS cred_data \
+         FROM artifact_registries ar \
+         LEFT JOIN credentials c ON c.id = ar.credential_id \
+         WHERE ar.id = ANY($1) AND ar.kind = 'oci'",
     )
     .bind(&ids)
     .fetch_all(db)
     .await?;
 
     let enc_key = sunmao_shared::crypto::load_encryption_key();
-    let mut by_id: HashMap<Uuid, (String, String, serde_json::Value)> = HashMap::new();
-    for (id, name, ctype, mut data) in rows {
+    let mut by_id: HashMap<Uuid, RegWithCredRow> = HashMap::new();
+    for mut row in rows {
         if let Some(ref key) = enc_key {
-            sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, key)
-                .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
+            if let Some(ref mut data) = row.cred_data {
+                sunmao_shared::crypto::decrypt_sensitive_fields(data, key)
+                    .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
+            }
         }
-        by_id.insert(id, (name, ctype, data));
+        by_id.insert(row.id, row);
     }
 
     let mut plans = Vec::new();
     let mut cred_map = HashMap::new();
-    for (cid, prefix, priority, is_default) in ordered {
-        let Some((cred_name, _ctype, data)) = by_id.get(&cid) else {
+    for (rid, prefix, priority, is_default) in ordered {
+        let Some(row) = by_id.get(&rid) else {
             continue;
         };
-        let registry = data
-            .get("registry")
-            .and_then(|v| v.as_str())
-            .map(docker::normalize_registry_host_token)
-            .unwrap_or_default();
+        let registry = docker::normalize_registry_host_token(&row.endpoint);
         if registry.is_empty() {
             continue;
         }
-        let auth_mode = data
-            .get("auth_mode")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("credentials")
-            .to_string();
-        let username = data
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let password = data
-            .get("password")
-            .or_else(|| data.get("token"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let tls_verify = data
-            .get("tls_verify")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let ca_cert = data
-            .get("ca_cert")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let (auth_mode, username, password) = if let Some(ref data) = row.cred_data {
+            let am = data
+                .get("auth_mode")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("credentials")
+                .to_string();
+            let u = data
+                .get("username")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("")
+                .to_string();
+            let p = data
+                .get("password")
+                .or_else(|| data.get("token"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            (am, u, p)
+        } else {
+            ("anonymous".to_string(), String::new(), String::new())
+        };
         let is_anonymous = auth_mode == "anonymous" || username.is_empty() || password.is_empty();
+        let label = row
+            .credential_name
+            .clone()
+            .unwrap_or_else(|| row.name.clone());
 
         plans.push(RegistryBindingPlan {
-            credential_id: cid.to_string(),
-            credential_name: cred_name.clone(),
+            credential_id: rid.to_string(),
+            credential_name: label.clone(),
             registry_host: registry.clone(),
             repo_prefix: prefix.clone(),
             priority,
             is_default,
             is_anonymous,
         });
-        cred_map.entry(cid.to_string()).or_insert_with(|| LoadedRegistryCred {
-            credential_id: cid,
-            credential_name: cred_name.clone(),
+        cred_map.entry(rid.to_string()).or_insert_with(|| LoadedRegistryCred {
+            credential_id: row.credential_id.unwrap_or(rid),
+            credential_name: label,
             registry,
             repo_prefix: prefix,
             auth_mode,
             username,
             password,
-            tls_verify,
-            ca_cert,
+            tls_verify: row.tls_verify,
+            ca_cert: row
+                .ca_cert
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         });
     }
 
@@ -997,13 +1006,13 @@ pub(crate) fn collect_preflight_images(profile: &ImageProfilePlan) -> Vec<String
 /// 在宿主机连通性与仓库凭据探测之后，追加 4 态镜像可用性预检（`READY` / `PULLABLE` / `ACTION_REQUIRED` / `SKIPPED`）
 pub async fn append_image_preflight_checks(
     db: &sqlx::PgPool,
-    result: &mut TestExecutionEnvironmentResponse,
+    result: &mut TestContainerClusterResponse,
     kind: &str,
     docker_host: Option<&str>,
     auth_ctx: Option<&DockerAuthContext>,
     runtime_adapter: &str,
-    default_registry_credential_id: Option<Uuid>,
-    bindings: &[EnvRegistryBindingInput],
+    default_registry_id: Option<Uuid>,
+    bindings: &[ClusterRegistryBindingInput],
     profile: &ImageProfilePlan,
 ) {
     let target_images = collect_preflight_images(profile);
@@ -1012,7 +1021,7 @@ pub async fn append_image_preflight_checks(
     }
 
     let (binding_plans, cred_map) =
-        match load_env_registry_plans_and_creds(db, default_registry_credential_id, bindings).await {
+        match load_env_registry_plans_and_creds(db, default_registry_id, bindings).await {
             Ok(v) => v,
             Err(e) => {
                 let diag = result.diagnostics.get_or_insert_with(|| EnvDiagnostics {
@@ -1093,7 +1102,7 @@ pub async fn append_image_preflight_checks(
     let is_offline = profile.pull_policy == ImagePullPolicy::Never
         || profile.image_auth_policy == ImageAuthPolicy::LocalOnly;
 
-    if kind == "kubernetes" {
+    if matches!(kind, "kubernetes" | "in_cluster_kubernetes") {
         for (raw, res) in resolved_items {
             let resolved = match res {
                 Ok(r) => r,
@@ -1291,6 +1300,76 @@ pub async fn append_image_preflight_checks(
     }
 }
 
+/// 探测单个 OCI 制品仓库的 `/v2/` 连通性与鉴权（零明文凭据外泄）
+pub async fn probe_artifact_registry_oci(
+    db: &sqlx::PgPool,
+    registry_id: Uuid,
+) -> AppResult<TestRegistryResponse> {
+    #[derive(sqlx::FromRow)]
+    struct RegProbeRow {
+        endpoint: String,
+        kind: String,
+        tls_verify: bool,
+        ca_cert: Option<String>,
+        cred_data: Option<serde_json::Value>,
+    }
+
+    let row: Option<RegProbeRow> = sqlx::query_as(
+        "SELECT ar.endpoint, ar.kind, ar.tls_verify, ar.ca_cert, c.data AS cred_data \
+         FROM artifact_registries ar \
+         LEFT JOIN credentials c ON c.id = ar.credential_id \
+         WHERE ar.id = $1",
+    )
+    .bind(registry_id)
+    .fetch_optional(db)
+    .await?;
+
+    let Some(mut row) = row else {
+        return Err(AppError::NotFound(format!("artifact_registry {registry_id} not found")));
+    };
+    if row.kind != "oci" {
+        return Err(AppError::Validation(format!(
+            "制品仓库类型为 '{}'，不支持 OCI /v2/ 探测",
+            row.kind
+        )));
+    }
+    if let Some(ref mut data) = row.cred_data {
+        if let Some(key) = sunmao_shared::crypto::load_encryption_key() {
+            sunmao_shared::crypto::decrypt_sensitive_fields(data, &key)
+                .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
+        }
+    }
+    let (auth_mode, username, password) = if let Some(ref data) = row.cred_data {
+        let am = data
+            .get("auth_mode")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("credentials");
+        let u = data
+            .get("username")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .unwrap_or("");
+        let p = data
+            .get("password")
+            .or_else(|| data.get("token"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        (am.to_string(), u.to_string(), p.to_string())
+    } else {
+        ("anonymous".to_string(), String::new(), String::new())
+    };
+    probe_oci_registry_endpoint(
+        &row.endpoint,
+        &auth_mode,
+        &username,
+        &password,
+        row.tls_verify,
+        row.ca_cert.as_deref(),
+    )
+    .await
+}
+
 /// 探测单个镜像仓库凭证的 `/v2/` 连通性与鉴权（零明文凭据外泄）
 pub async fn probe_registry_credential(
     db: &sqlx::PgPool,
@@ -1329,7 +1408,6 @@ pub async fn probe_registry_data(
     cred_name: &str,
     data: &serde_json::Value,
 ) -> AppResult<TestRegistryResponse> {
-
     let registry = data
         .get("registry")
         .and_then(|v| v.as_str())
@@ -1350,6 +1428,7 @@ pub async fn probe_registry_data(
         .unwrap_or("");
     let password = data
         .get("password")
+        .or_else(|| data.get("token"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let tls_verify = data
@@ -1362,29 +1441,34 @@ pub async fn probe_registry_data(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
-    if !tls_verify {
-        builder = builder.danger_accept_invalid_certs(true);
-    }
-    if let Some(pem) = ca_cert {
-        match reqwest::Certificate::from_pem(pem.as_bytes()) {
-            Ok(cert) => {
-                builder = builder.add_root_certificate(cert);
-            }
-            Err(e) => {
-                return Ok(TestRegistryResponse {
-                    ok: false,
-                    message: format!("自定义 CA 证书 PEM 解析失败: {e}"),
-                    registry: Some(registry),
-                    status_code: None,
-                });
-            }
-        }
+    probe_oci_registry_endpoint(&registry, auth_mode, username, password, tls_verify, ca_cert).await
+}
+
+/// 执行 Docker Registry v2 `/v2/` 握手与鉴权探测
+pub async fn probe_oci_registry_endpoint(
+    endpoint: &str,
+    auth_mode: &str,
+    username: &str,
+    password: &str,
+    tls_verify: bool,
+    ca_cert: Option<&str>,
+) -> AppResult<TestRegistryResponse> {
+    let registry = endpoint.trim().to_string();
+    if registry.is_empty() {
+        return Err(AppError::Validation("registry endpoint is required".into()));
     }
 
-    let client = builder
-        .build()
-        .map_err(|e| AppError::Internal(format!("Failed to build HTTP client: {e}")))?;
+    let client = match build_registry_http_client(tls_verify, ca_cert, 10) {
+        Ok(c) => c,
+        Err(msg) => {
+            return Ok(TestRegistryResponse {
+                ok: false,
+                message: msg,
+                registry: Some(registry),
+                status_code: None,
+            });
+        }
+    };
 
     let base_url = normalize_registry_base(&registry);
     let v2_url = format!("{base_url}/v2/");

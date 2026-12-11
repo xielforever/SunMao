@@ -10,7 +10,7 @@ import {
 import * as yaml from 'js-yaml';
 import { getPipeline, createPipeline, updatePipeline, validatePipelineYaml } from '../api/pipelines';
 import { getTemplates, createTemplate } from '../api/templates';
-import { getExecutionEnvironments } from '../api/environments';
+import { getClusters } from '../api/clusters';
 import { usePipelineEditor } from '../hooks/usePipelineEditor';
 import YamlEditor from '../components/YamlEditor';
 import PipelineCanvas from '../components/PipelineCanvas';
@@ -151,9 +151,9 @@ const PipelineEditor: React.FC = () => {
     enabled: isNew,
   });
 
-  const { data: registeredEnvs } = useQuery({
-    queryKey: ['execution-environments'],
-    queryFn: getExecutionEnvironments,
+  const { data: registeredClusters } = useQuery({
+    queryKey: ['clusters-build-runner'],
+    queryFn: () => getClusters({ role: 'build_runner' }),
     retry: false,
   });
 
@@ -166,24 +166,18 @@ const PipelineEditor: React.FC = () => {
         { value: 'host', label: 'host（宿主机直跑）' },
       ],
     },
-    ...(registeredEnvs && registeredEnvs.length > 0
+    ...(registeredClusters && registeredClusters.length > 0
       ? [
           {
-            label: '已登记执行环境',
-            options: registeredEnvs
+            label: '已登记构建集群 (build_runner)',
+            options: registeredClusters
               .filter((e) => e.enabled !== false)
               .map((e) => ({
                 value: e.name,
                 label: (
                   <Space size={6}>
                     <span>{e.name}</span>
-                    <Tag style={{ margin: 0, fontSize: 11 }}>
-                      {e.kind === 'kubernetes'
-                        ? 'K8s'
-                        : e.kind === 'remote_docker'
-                          ? `远程Docker(${e.auth_mode || 'none'})`
-                          : '本地Docker'}
-                    </Tag>
+                    <Tag style={{ margin: 0, fontSize: 11 }}>{e.kind}</Tag>
                     {e.last_test_ok === true && <Tag color="green" style={{ margin: 0, fontSize: 11 }}>连通</Tag>}
                     {e.last_test_ok === false && <Tag color="red" style={{ margin: 0, fontSize: 11 }}>异常</Tag>}
                   </Space>
@@ -401,9 +395,9 @@ const PipelineEditor: React.FC = () => {
             allowClear
             size="small"
             style={{ width: 460, maxWidth: '100%' }}
-            placeholder="执行环境：留空跟随 SunMao 部署环境，或选择/输入环境名"
+            placeholder="构建集群 (build_cluster)：留空跟随默认构建集群，或选择 build_runner"
             options={envOptions}
-            value={editor.pipelineDef.environment || ''}
+            value={editor.pipelineDef.build_cluster ?? editor.pipelineDef.environment ?? ''}
             filterOption={(input, option) =>
               Boolean(
                 option &&
@@ -411,7 +405,7 @@ const PipelineEditor: React.FC = () => {
                   String(option.value ?? '').toLowerCase().includes(input.toLowerCase()),
               )
             }
-            onChange={(val) => editor.updateMeta('environment', val?.trim() ? val : undefined)}
+            onChange={(val) => editor.updateMeta('build_cluster', val?.trim() ? val : undefined)}
           />
           <Input
             allowClear

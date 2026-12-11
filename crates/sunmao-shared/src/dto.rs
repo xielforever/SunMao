@@ -62,6 +62,12 @@ pub struct CreateProjectRequest {
     #[serde(default = "default_branch")]
     pub default_branch: String,
     pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub git_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub repo_full_name: Option<String>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
 }
 
 fn default_branch() -> String {
@@ -76,6 +82,15 @@ pub struct UpdateProjectRequest {
     pub repo_url: Option<String>,
     pub default_branch: Option<String>,
     pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_credential: bool,
+    pub git_provider_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_git_provider: bool,
+    pub repo_full_name: Option<String>,
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub clear_webhook_secret: bool,
 }
 
 /// 项目响应
@@ -87,6 +102,10 @@ pub struct ProjectResponse {
     pub repo_url: String,
     pub default_branch: String,
     pub credential_id: Option<Uuid>,
+    pub git_provider_id: Option<Uuid>,
+    pub git_provider_name: Option<String>,
+    pub repo_full_name: Option<String>,
+    pub has_webhook_secret: bool,
     pub inherit_global_permissions: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -94,6 +113,10 @@ pub struct ProjectResponse {
 
 impl From<crate::models::Project> for ProjectResponse {
     fn from(p: crate::models::Project) -> Self {
+        let has_webhook_secret = p
+            .webhook_secret_enc
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         Self {
             id: p.id,
             name: p.name,
@@ -101,6 +124,10 @@ impl From<crate::models::Project> for ProjectResponse {
             repo_url: p.repo_url,
             default_branch: p.default_branch,
             credential_id: p.credential_id,
+            git_provider_id: p.git_provider_id,
+            git_provider_name: None,
+            repo_full_name: p.repo_full_name,
+            has_webhook_secret,
             inherit_global_permissions: p.inherit_global_permissions,
             created_at: p.created_at,
             updated_at: p.updated_at,
@@ -651,8 +678,30 @@ pub struct CredentialReferencesResponse {
     pub credential_id: Uuid,
     pub credential_name: String,
     pub projects: Vec<CredentialRefItem>,
-    pub execution_environments: Vec<CredentialRefItem>,
+    pub container_clusters: Vec<CredentialRefItem>,
+    pub artifact_registries: Vec<CredentialRefItem>,
+    pub git_providers: Vec<CredentialRefItem>,
+    pub ssh_hosts: Vec<CredentialRefItem>,
     pub pipelines: Vec<CredentialPipelineRefItem>,
+}
+
+/// 通用基础设施资产引用项
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetReferenceItem {
+    pub kind: String,
+    pub id: Uuid,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 通用基础设施资产引用汇总响应
+#[derive(Debug, Clone, Serialize)]
+pub struct AssetReferencesResponse {
+    pub resource_type: String,
+    pub resource_id: Uuid,
+    pub resource_name: String,
+    pub references: Vec<AssetReferenceItem>,
 }
 
 /// 统一测试已保存凭证请求
@@ -727,10 +776,10 @@ pub struct TestRegistryResponse {
     pub status_code: Option<u16>,
 }
 
-/// 执行环境关联镜像仓库输入项
+/// 容器集群关联制品仓库输入项
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct EnvRegistryBindingInput {
-    pub credential_id: Uuid,
+pub struct ClusterRegistryBindingInput {
+    pub registry_id: Uuid,
     #[serde(default)]
     pub repo_prefix: String,
     #[serde(default = "default_registry_priority")]
@@ -741,20 +790,38 @@ fn default_registry_priority() -> i32 {
     100
 }
 
-/// 执行环境关联镜像仓库响应项（脱敏摘要）
+/// 容器集群关联制品仓库响应项（脱敏摘要）
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvRegistryBindingResponse {
-    pub credential_id: Uuid,
-    pub credential_name: String,
-    pub cred_type: String,
-    pub registry_host: Option<String>,
+pub struct ClusterRegistryBindingResponse {
+    pub registry_id: Uuid,
+    pub registry_name: String,
+    pub registry_kind: String,
+    pub endpoint: String,
+    pub has_credential: bool,
+    pub credential_name: Option<String>,
     pub repo_prefix: String,
     pub priority: i32,
 }
 
-/// 登记执行环境
+fn default_cluster_roles() -> Vec<String> {
+    vec!["build_runner".to_string(), "deploy_target".to_string()]
+}
+
+fn default_env_tag() -> String {
+    "dev".to_string()
+}
+
+fn default_scope() -> String {
+    "global".to_string()
+}
+
+fn default_workspace_mode() -> String {
+    "local_hostpath".to_string()
+}
+
+/// 登记容器集群 / 算力节点
 #[derive(Debug, Deserialize)]
-pub struct CreateExecutionEnvironmentRequest {
+pub struct CreateContainerClusterRequest {
     pub name: String,
     pub kind: String,
     #[serde(default)]
@@ -766,9 +833,27 @@ pub struct CreateExecutionEnvironmentRequest {
     pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
     #[serde(default)]
-    pub default_registry_credential_id: Option<Uuid>,
+    pub ssh_host_id: Option<Uuid>,
     #[serde(default)]
-    pub registries: Vec<EnvRegistryBindingInput>,
+    pub default_registry_id: Option<Uuid>,
+    #[serde(default)]
+    pub registries: Vec<ClusterRegistryBindingInput>,
+    #[serde(default = "default_cluster_roles")]
+    pub roles: Vec<String>,
+    #[serde(default = "default_env_tag")]
+    pub env_tag: String,
+    #[serde(default)]
+    pub labels: serde_json::Value,
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default = "default_workspace_mode")]
+    pub workspace_mode: String,
+    #[serde(default)]
+    pub workspace_config: Option<serde_json::Value>,
     #[serde(default)]
     pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
@@ -790,9 +875,9 @@ fn default_env_enabled() -> bool {
     true
 }
 
-/// 更新执行环境
+/// 更新容器集群 / 算力节点
 #[derive(Debug, Deserialize)]
-pub struct UpdateExecutionEnvironmentRequest {
+pub struct UpdateContainerClusterRequest {
     pub name: Option<String>,
     pub kind: Option<String>,
     pub description: Option<String>,
@@ -800,17 +885,30 @@ pub struct UpdateExecutionEnvironmentRequest {
     pub auth_mode: Option<String>,
     pub runtime_adapter: Option<String>,
     pub credential_id: Option<Uuid>,
-    pub default_registry_credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_credential: bool,
+    pub ssh_host_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_ssh_host: bool,
+    pub default_registry_id: Option<Uuid>,
     #[serde(default)]
     pub clear_default_registry: bool,
-    pub registries: Option<Vec<EnvRegistryBindingInput>>,
+    pub registries: Option<Vec<ClusterRegistryBindingInput>>,
+    pub roles: Option<Vec<String>>,
+    pub env_tag: Option<String>,
+    pub labels: Option<serde_json::Value>,
+    pub allowed_namespaces: Option<Vec<String>>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub workspace_mode: Option<String>,
+    pub workspace_config: Option<serde_json::Value>,
     pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
     pub enabled: Option<bool>,
     pub is_default: Option<bool>,
 }
 
-/// 执行环境镜像治理配置 (`image_profile` JSONB 结构)
+/// 容器集群镜像治理配置 (`image_profile` JSONB 结构)
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImageProfile {
     #[serde(default = "default_image_auth_policy")]
@@ -823,6 +921,8 @@ pub struct ImageProfile {
     pub kaniko_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub helm_image: Option<String>,
+    #[serde(default)]
+    pub helm_images: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_build_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -851,6 +951,7 @@ impl Default for ImageProfile {
             git_clone_image: None,
             kaniko_image: None,
             helm_image: None,
+            helm_images: HashMap::new(),
             default_build_image: None,
             default_runtime_image: None,
             image_aliases: HashMap::new(),
@@ -900,9 +1001,9 @@ pub struct PrepullImagesResponse {
     pub diagnostics: Option<EnvDiagnostics>,
 }
 
-/// 测试执行环境连通性请求（支持保存前草稿测试）
+/// 测试容器集群连通性请求（支持保存前草稿测试）
 #[derive(Debug, Deserialize)]
-pub struct TestExecutionEnvironmentRequest {
+pub struct TestContainerClusterRequest {
     pub kind: String,
     pub docker_host: Option<String>,
     #[serde(default = "default_auth_mode")]
@@ -911,9 +1012,17 @@ pub struct TestExecutionEnvironmentRequest {
     pub runtime_adapter: String,
     pub credential_id: Option<Uuid>,
     #[serde(default)]
-    pub default_registry_credential_id: Option<Uuid>,
+    pub ssh_host_id: Option<Uuid>,
     #[serde(default)]
-    pub registries: Vec<EnvRegistryBindingInput>,
+    pub default_registry_id: Option<Uuid>,
+    #[serde(default)]
+    pub registries: Vec<ClusterRegistryBindingInput>,
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+    #[serde(default = "default_workspace_mode")]
+    pub workspace_mode: String,
+    #[serde(default)]
+    pub workspace_config: Option<serde_json::Value>,
     #[serde(default)]
     pub image_profile: Option<serde_json::Value>,
     pub k8s_namespace: Option<String>,
@@ -955,9 +1064,9 @@ pub struct EnvDiagnostics {
     pub fix_commands: Vec<EnvFixCommand>,
 }
 
-/// 测试执行环境连通性响应
+/// 测试容器集群连通性响应
 #[derive(Debug, Serialize)]
-pub struct TestExecutionEnvironmentResponse {
+pub struct TestContainerClusterResponse {
     pub ok: bool,
     pub message: String,
     pub version: Option<String>,
@@ -967,16 +1076,17 @@ pub struct TestExecutionEnvironmentResponse {
 
 /// SunMao 当前宿主执行能力探测结果
 #[derive(Debug, Serialize)]
-pub struct ExecutionCapabilitiesResponse {
+pub struct ClusterCapabilitiesResponse {
     pub kubernetes: bool,
     pub local_docker: bool,
+    pub has_in_cluster_record: bool,
     pub effective_default: String,
     pub default_tier_description: String,
 }
 
-/// 执行环境响应
+/// 容器集群响应
 #[derive(Debug, Serialize)]
-pub struct ExecutionEnvironmentResponse {
+pub struct ContainerClusterResponse {
     pub id: Uuid,
     pub name: String,
     pub kind: String,
@@ -987,10 +1097,25 @@ pub struct ExecutionEnvironmentResponse {
     pub detected_runtime: Option<String>,
     pub credential_id: Option<Uuid>,
     pub credential_name: Option<String>,
-    pub default_registry_credential_id: Option<Uuid>,
-    pub default_registry_credential_name: Option<String>,
+    pub ssh_host_id: Option<Uuid>,
+    pub ssh_host_name: Option<String>,
+    pub default_registry_id: Option<Uuid>,
+    pub default_registry_name: Option<String>,
     #[serde(default)]
-    pub registries: Vec<EnvRegistryBindingResponse>,
+    pub registries: Vec<ClusterRegistryBindingResponse>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    pub env_tag: String,
+    #[serde(default)]
+    pub labels: serde_json::Value,
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub workspace_mode: String,
+    #[serde(default)]
+    pub workspace_config: serde_json::Value,
     #[serde(default)]
     pub image_profile: serde_json::Value,
     pub k8s_namespace: Option<String>,
@@ -1004,34 +1129,513 @@ pub struct ExecutionEnvironmentResponse {
     pub updated_at: DateTime<Utc>,
 }
 
-impl From<crate::models::ExecutionEnvironment> for ExecutionEnvironmentResponse {
-    fn from(row: crate::models::ExecutionEnvironment) -> Self {
-        Self {
-            id: row.id,
-            name: row.name,
-            kind: row.kind,
-            description: row.description,
-            docker_host: row.docker_host,
-            auth_mode: row.auth_mode,
-            runtime_adapter: row.runtime_adapter,
-            detected_runtime: row.detected_runtime,
-            credential_id: row.credential_id,
-            credential_name: None,
-            default_registry_credential_id: row.default_registry_credential_id,
-            default_registry_credential_name: None,
-            registries: Vec::new(),
-            image_profile: row.image_profile,
-            k8s_namespace: row.k8s_namespace,
-            enabled: row.enabled,
-            is_default: row.is_default,
-            last_tested_at: row.last_tested_at,
-            last_test_ok: row.last_test_ok,
-            last_test_message: row.last_test_message,
-            last_test_details: row.last_test_details,
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-        }
-    }
+// ─── P0 Toolchain Baseline ─────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolchainFieldSource {
+    pub build_namespace: String,
+    pub image_pull_secret: String,
+    pub git_image: String,
+    pub kaniko_image: String,
+    pub helm_image: String,
+    pub default_shell_image: String,
+    pub strict_image_runtime: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolchainHelmVersionOption {
+    pub version: String,
+    pub image: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ToolchainResponse {
+    pub effective: crate::config::ToolchainBaseline,
+    pub baseline: crate::config::ToolchainBaseline,
+    pub nacos_defaults: crate::config::ToolchainBaseline,
+    pub sources: ToolchainFieldSource,
+    pub helm_version_options: Vec<ToolchainHelmVersionOption>,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateToolchainRequest {
+    #[serde(default)]
+    pub build_namespace: Option<String>,
+    #[serde(default)]
+    pub image_pull_secret: Option<String>,
+    #[serde(default)]
+    pub git_image: Option<String>,
+    #[serde(default)]
+    pub kaniko_image: Option<String>,
+    #[serde(default)]
+    pub helm_image: Option<String>,
+    #[serde(default)]
+    pub helm_images: HashMap<String, String>,
+    #[serde(default)]
+    pub default_shell_image: Option<String>,
+    #[serde(default)]
+    pub strict_image_runtime: Option<bool>,
+    #[serde(default)]
+    pub global_registry_mirrors: HashMap<String, String>,
+    #[serde(default)]
+    pub global_image_aliases: HashMap<String, String>,
+}
+
+// ─── P1 Artifact Registries ────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct ArtifactRegistryQuery {
+    pub kind: Option<String>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub q: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InlineRegistryCredentialInput {
+    pub name: Option<String>,
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateArtifactRegistryRequest {
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub default_namespace: String,
+    #[serde(default)]
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub inline_credential: Option<InlineRegistryCredentialInput>,
+    #[serde(default = "default_env_enabled")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub is_mirror_proxy: bool,
+    #[serde(default)]
+    pub mirror_for: Vec<String>,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateArtifactRegistryRequest {
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub endpoint: Option<String>,
+    pub default_namespace: Option<String>,
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_credential: bool,
+    #[serde(default)]
+    pub inline_credential: Option<InlineRegistryCredentialInput>,
+    pub tls_verify: Option<bool>,
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub clear_ca_cert: bool,
+    pub is_mirror_proxy: Option<bool>,
+    pub mirror_for: Option<Vec<String>>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestArtifactRegistryRequest {
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(default)]
+    pub default_namespace: String,
+    #[serde(default)]
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub inline_credential: Option<InlineRegistryCredentialInput>,
+    #[serde(default = "default_env_enabled")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArtifactRegistryResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub default_namespace: String,
+    pub credential_id: Option<Uuid>,
+    pub credential_name: Option<String>,
+    pub tls_verify: bool,
+    pub has_ca_cert: bool,
+    pub ca_cert: Option<String>,
+    pub is_mirror_proxy: bool,
+    pub mirror_for: Vec<String>,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub description: String,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestArtifactRegistryResponse {
+    pub ok: bool,
+    pub message: String,
+    pub kind: String,
+    pub endpoint: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_count: Option<usize>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HelmRepoChartSummary {
+    pub name: String,
+    pub versions: Vec<String>,
+    pub latest_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+// ─── P1 Git Providers ──────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct CreateGitProviderRequest {
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub webhook_secret: Option<String>,
+    #[serde(default = "default_env_enabled")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateGitProviderRequest {
+    pub name: Option<String>,
+    pub provider: Option<String>,
+    pub base_url: Option<String>,
+    pub api_base_url: Option<String>,
+    pub credential_id: Option<Uuid>,
+    #[serde(default)]
+    pub clear_credential: bool,
+    pub webhook_secret: Option<String>,
+    #[serde(default)]
+    pub clear_webhook_secret: bool,
+    pub tls_verify: Option<bool>,
+    pub ca_cert: Option<String>,
+    #[serde(default)]
+    pub clear_ca_cert: bool,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestGitProviderRequest {
+    pub provider: String,
+    pub base_url: String,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub credential_id: Option<Uuid>,
+    #[serde(default = "default_env_enabled")]
+    pub tls_verify: bool,
+    #[serde(default)]
+    pub ca_cert: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitProviderResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub provider: String,
+    pub base_url: String,
+    pub api_base_url: String,
+    pub credential_id: Option<Uuid>,
+    pub credential_name: Option<String>,
+    pub has_webhook_secret: bool,
+    pub webhook_url: String,
+    pub tls_verify: bool,
+    pub has_ca_cert: bool,
+    pub ca_cert: Option<String>,
+    pub description: String,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub last_test_details: Option<serde_json::Value>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestGitProviderResponse {
+    pub ok: bool,
+    pub message: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GitRepoSummary {
+    pub full_name: String,
+    pub clone_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_url: Option<String>,
+    pub default_branch: String,
+    pub private: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+// ─── P2 SSH Hosts & Host Groups ────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct SshHostQuery {
+    pub env_tag: Option<String>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub q: Option<String>,
+}
+
+fn default_ssh_port() -> i32 {
+    22
+}
+
+fn default_ssh_username() -> String {
+    "root".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSshHostRequest {
+    pub name: String,
+    pub address: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: i32,
+    #[serde(default = "default_ssh_username")]
+    pub username: String,
+    pub credential_id: Uuid,
+    #[serde(default = "default_env_tag")]
+    pub env_tag: String,
+    #[serde(default)]
+    pub labels: serde_json::Value,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSshHostRequest {
+    pub name: Option<String>,
+    pub address: Option<String>,
+    pub port: Option<i32>,
+    pub username: Option<String>,
+    pub credential_id: Option<Uuid>,
+    pub env_tag: Option<String>,
+    pub labels: Option<serde_json::Value>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestSshHostRequest {
+    pub address: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: i32,
+    #[serde(default = "default_ssh_username")]
+    pub username: String,
+    pub credential_id: Uuid,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshHostResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub address: String,
+    pub port: i32,
+    pub username: String,
+    pub credential_id: Uuid,
+    pub credential_name: Option<String>,
+    pub env_tag: String,
+    pub labels: serde_json::Value,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub description: String,
+    pub os_info: Option<String>,
+    pub docker_detected: bool,
+    pub detected_runtime: Option<String>,
+    pub last_tested_at: Option<DateTime<Utc>>,
+    pub last_test_ok: Option<bool>,
+    pub last_test_message: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestSshHostResponse {
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_info: Option<String>,
+    pub docker_detected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detected_runtime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct PromoteDockerClusterRequest {
+    #[serde(default)]
+    pub cluster_name: Option<String>,
+    #[serde(default)]
+    pub roles: Option<Vec<String>>,
+    #[serde(default)]
+    pub runtime_adapter: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SshHostGroupMemberInput {
+    pub host_id: Uuid,
+    #[serde(default = "default_registry_priority")]
+    pub sort_order: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshHostGroupMemberResponse {
+    pub host_id: Uuid,
+    pub host_name: String,
+    pub address: String,
+    pub port: i32,
+    pub username: String,
+    pub sort_order: i32,
+    pub last_test_ok: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateSshHostGroupRequest {
+    pub name: String,
+    #[serde(default = "default_env_tag")]
+    pub env_tag: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_scope")]
+    pub scope: String,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub members: Vec<SshHostGroupMemberInput>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateSshHostGroupRequest {
+    pub name: Option<String>,
+    pub env_tag: Option<String>,
+    pub description: Option<String>,
+    pub scope: Option<String>,
+    pub project_id: Option<Uuid>,
+    pub members: Option<Vec<SshHostGroupMemberInput>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SshHostGroupResponse {
+    pub id: Uuid,
+    pub name: String,
+    pub env_tag: String,
+    pub description: String,
+    pub scope: String,
+    pub project_id: Option<Uuid>,
+    pub project_name: Option<String>,
+    pub members: Vec<SshHostGroupMemberResponse>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestSshHostGroupItem {
+    pub host_id: Uuid,
+    pub host_name: String,
+    pub address: String,
+    pub ok: bool,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub os_info: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TestSshHostGroupResponse {
+    pub ok: bool,
+    pub message: String,
+    pub total: usize,
+    pub passed: usize,
+    pub results: Vec<TestSshHostGroupItem>,
+}
+
+// ─── P2 Helm Chart Versions ────────────────────────────
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HelmChartVersionResponse {
+    pub id: Uuid,
+    pub chart_id: Uuid,
+    pub version: String,
+    pub files: std::collections::BTreeMap<String, String>,
+    pub changelog: String,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateHelmChartVersionRequest {
+    pub version: String,
+    pub files: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub changelog: String,
+    #[serde(default = "default_env_enabled")]
+    pub activate: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RollbackHelmChartRequest {
+    pub version: String,
 }
 
 // ─── Users & Permissions (Jenkins Matrix) ──────────────
@@ -1045,8 +1649,16 @@ pub const GLOBAL_PERMISSIONS: &[&str] = &[
     "project.manage_all",
     "credential.read",
     "credential.manage",
-    "environment.read",
-    "environment.manage",
+    "toolchain.read",
+    "toolchain.manage",
+    "registry.read",
+    "registry.manage",
+    "git_provider.read",
+    "git_provider.manage",
+    "cluster.read",
+    "cluster.manage",
+    "host.read",
+    "host.manage",
     "template.read",
     "template.manage",
 ];

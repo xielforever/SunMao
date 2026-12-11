@@ -52,6 +52,8 @@ export interface FormFieldDef {
   substruct?: string;
   /** 按凭证能力筛选下拉/补全候选（例如 git_clone / registry_auth / kubeconfig / ssh） */
   credCapability?: string;
+  /** 按基础设施资产筛选下拉/补全候选 */
+  assetKind?: 'deploy_cluster' | 'oci_registry' | 'helm_repo' | 'helm_version' | 'host_group' | 'ssh_hosts';
   /** 是否提供快捷插入 `cred:<凭证名>.<字段>` 按钮 */
   allowCredRef?: boolean;
 }
@@ -105,7 +107,8 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'dockerfile', label: 'Dockerfile 路径', control: 'input', required: true, placeholder: 'Dockerfile' },
       { name: 'context', label: '构建上下文', control: 'input', required: true, placeholder: '.' },
       { name: 'destination', label: '镜像目标地址', control: 'input', required: true, placeholder: 'registry/org/app:tag' },
-      { name: 'credential', label: '仓库凭证（可选）', control: 'input', credCapability: 'registry_auth', placeholder: '留空自动继承执行环境关联镜像仓' },
+      { name: 'registry', label: '目标制品仓库（可选）', control: 'input', assetKind: 'oci_registry', placeholder: '优先从制品仓库资产获取认证与域名' },
+      { name: 'credential', label: '仓库凭证（回退）', control: 'input', credCapability: 'registry_auth', placeholder: '留空自动继承目标仓库或集群关联镜像仓' },
       { name: 'resources', label: '资源限制', control: 'resourceDef', tooltip: 'CPU 和内存限制' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
     ],
@@ -120,6 +123,8 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     default: { name: 'deploy', namespace: '', deployment: '', image_overrides: [{ container: '', image: '' }] },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'deploy' },
+      { name: 'target_cluster', label: '目标部署集群（可选）', control: 'input', assetKind: 'deploy_cluster', placeholder: '选择具备 deploy_target 角色的 K8s 集群' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证（回退）', control: 'input', credCapability: 'kubeconfig', placeholder: '未选 target_cluster 时可直接指定 kubeconfig 凭证' },
       { name: 'namespace', label: '命名空间', control: 'input', required: true, placeholder: 'sunmao-system' },
       { name: 'deployment', label: 'Deployment 名称', control: 'input', required: true, placeholder: 'my-app' },
       { name: 'image_overrides', label: '镜像覆盖', control: 'imageOverrides', required: true },
@@ -135,6 +140,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     default: { name: 'verify', namespace: '', deployment: '', http_url: '' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'verify' },
+      { name: 'target_cluster', label: '目标检查集群（可选）', control: 'input', assetKind: 'deploy_cluster', placeholder: '选择具备 deploy_target 角色的 K8s 集群' },
       { name: 'namespace', label: '命名空间（可选）', control: 'input', placeholder: '仅检查 Deployment 时必填，如 dbhub' },
       { name: 'deployment', label: 'Deployment 名称（可选）', control: 'input', placeholder: '留空则仅执行 HTTP 轮询探活' },
       { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', credCapability: 'kubeconfig', placeholder: '跨集群/跨命名空间检查 Deployment 时填写' },
@@ -235,12 +241,14 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     summary: '面向 VM/裸机的批量滚动部署。',
     icon: <LockOutlined />,
     color: STEP_COLORS.red,
-    default: { name: 'rolling-deploy', credential: '', user: 'root', hosts: '', artifact: { src: '', dest: '' } },
+    default: { name: 'rolling-deploy', host_group: '', host_names: [], artifact: { src: '', dest: '' } },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'rolling-deploy' },
-      { name: 'credential', label: 'SSH 凭证', control: 'input', required: true, credCapability: 'ssh', placeholder: 'prod-ssh-key' },
-      { name: 'user', label: 'SSH 用户', control: 'input', required: true, placeholder: 'root' },
-      { name: 'hosts', label: '主机列表', control: 'textarea', required: true, placeholder: '10.0.0.1,10.0.0.2' },
+      { name: 'host_group', label: '目标主机组（推荐）', control: 'input', assetKind: 'host_group', placeholder: '选择已登记的 SSH 主机组（按成员顺序滚动发布）' },
+      { name: 'host_names', label: '目标主机名列表（可选）', control: 'tags', assetKind: 'ssh_hosts', placeholder: '选择一个或多个受管 SSH 主机名' },
+      { name: 'credential', label: 'SSH 凭证（裸主机回退）', control: 'input', credCapability: 'ssh', placeholder: '未用主机/主机组台账时填写' },
+      { name: 'user', label: 'SSH 用户（裸主机回退）', control: 'input', placeholder: 'root' },
+      { name: 'hosts', label: '裸 IP 主机列表（回退）', control: 'textarea', placeholder: '10.0.0.1,10.0.0.2' },
       { name: 'artifact', label: '产物 Artifact', control: 'substruct', substruct: 'artifact' },
       { name: 'strategy', label: '滚动策略', control: 'substruct', substruct: 'strategy' },
       { name: 'hooks', label: '部署钩子', control: 'substruct', substruct: 'hooks' },
@@ -391,6 +399,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'deploy-container' },
+      { name: 'target_cluster', label: '目标 Docker 集群（可选）', control: 'input', assetKind: 'deploy_cluster', placeholder: '选择具备 deploy_target 角色的 Docker 节点' },
       { name: 'image', label: '镜像', control: 'input', required: true, placeholder: 'registry/org/app:tag' },
       { name: 'container_name', label: '容器名', control: 'input', placeholder: '留空默认 sunmao-<步骤名>' },
       { name: 'ports', label: '端口映射', control: 'tags', placeholder: '输入后回车，如 8080:80' },
@@ -411,7 +420,8 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
         options: ['always', 'if_not_present', 'never'],
         defaultValue: 'always',
       },
-      { name: 'registry_credential', label: '私有镜像仓库凭证名', control: 'input', credCapability: 'registry_auth', placeholder: '可选，如 harbor-cred' },
+      { name: 'registry', label: '制品仓库（可选）', control: 'input', assetKind: 'oci_registry', placeholder: '从 OCI 制品仓库继承拉取认证' },
+      { name: 'registry_credential', label: '私有镜像仓库凭证名（回退）', control: 'input', credCapability: 'registry_auth', placeholder: '可选，如 harbor-cred' },
       { name: 'health_check_secs', label: '启动验活等待秒数', control: 'number', placeholder: '3 (0-120)', defaultValue: 3 },
     ],
   },
@@ -436,6 +446,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'helm-release' },
+      { name: 'target_cluster', label: '目标 K8s 集群（可选）', control: 'input', assetKind: 'deploy_cluster', placeholder: '选择具备 deploy_target 角色的 K8s 集群' },
       {
         name: 'action',
         label: 'Helm 动作',
@@ -457,9 +468,10 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
         control: 'input',
         placeholder: 'deploy/helm/app 或 oci://registry/org/chart 或 repo chart 名',
       },
-      { name: 'repo_url', label: 'HTTP Helm 仓库地址', control: 'input', placeholder: '可选，如 https://charts.example.com' },
+      { name: 'helm_repo', label: '关联制品仓库（可选）', control: 'input', assetKind: 'helm_repo', placeholder: '选择 HTTP Helm / OCI 仓库自动注入地址、认证与 CA' },
+      { name: 'repo_url', label: 'HTTP Helm 仓库地址（手填覆盖）', control: 'input', placeholder: '可选，如 https://charts.example.com' },
       { name: 'version', label: 'Chart 版本', control: 'input', placeholder: '远程或 OCI Chart 版本号，如 1.0.0' },
-      { name: 'helm_version', label: 'Helm 版本', control: 'input', placeholder: '如 3.14 / 3.17（按 Nacos helm_images 映射）' },
+      { name: 'helm_version', label: 'Helm 版本', control: 'input', assetKind: 'helm_version', placeholder: '如 3.14 / 3.17（按工具链基线 helm_images 映射）' },
       { name: 'helm_image', label: 'Helm 镜像覆盖', control: 'input', placeholder: '可选，直接指定完整 Helm 容器镜像' },
       { name: 'values_files', label: 'Values 文件列表', control: 'tags', placeholder: '输入相对工作区路径后回车，如 deploy/helm/values-prod.yaml' },
       { name: 'values_inline', label: '内联 Values (YAML)', control: 'textarea', placeholder: 'replicaCount: 2' },

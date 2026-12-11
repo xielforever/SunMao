@@ -100,11 +100,31 @@ async fn main() -> anyhow::Result<()> {
     )
     .with_in_flight(state.worker_in_flight.clone());
 
-    // 尝试初始化 K8s 客户端（集群内环境可能不可用）
+    // 尝试初始化 K8s 客户端（集群内环境可能不可用），成功时自动幂等登记 in_cluster_kubernetes 一等公民
     match KubeClient::new().await {
         Ok(kube) => {
             build_worker = build_worker.with_kube(kube);
             info!("Kubernetes client initialized");
+            let eff_build_ns = {
+                let row: Option<serde_json::Value> = sqlx::query_scalar(
+                    "SELECT value FROM platform_settings WHERE setting_key = 'toolchain_baseline'",
+                )
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+                row.and_then(|v| serde_json::from_value::<sunmao_shared::config::ToolchainBaseline>(v).ok())
+                    .map(|b| current_cfg.executor.apply_toolchain_baseline(&b).build_namespace)
+                    .unwrap_or_else(|| current_cfg.executor.build_namespace.clone())
+            };
+            if let Err(e) = sunmao_server::handlers::clusters::ensure_in_cluster_bootstrap(
+                &state.db,
+                &eff_build_ns,
+            )
+            .await
+            {
+                warn!("Failed to bootstrap in_cluster_kubernetes cluster record: {}", e);
+            }
         }
         Err(e) => {
             warn!("Kubernetes client not available ({}), Kaniko builds will be disabled", e);

@@ -14,6 +14,7 @@ pub mod event;
 pub mod log_capture;
 pub mod runner;
 pub mod steps;
+pub mod workspace;
 
 /// 引擎版本信息
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

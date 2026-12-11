@@ -9,7 +9,7 @@ data:
   production.toml: |
     {{- if eq (include "sunmao.nacosManagedConfig" .) "true" }}
     # Nacos 全量配置托管模式（Bootstrap-Only）：
-    # SunMao 平台元数据（server/database/executor/gitee/swr/auth 及加密密钥）统一由 Nacos {{ .Values.config.nacos.dataId }} 托管并支持运行期热更新。
+    # SunMao 平台元数据（server/database/executor/gitee/auth 及加密密钥）统一由 Nacos {{ .Values.config.nacos.dataId }} 托管并支持运行期热更新。
     [nacos]
     enabled = true
     server_addr = {{ .Values.config.nacos.serverAddr | quote }}
@@ -61,11 +61,6 @@ data:
 
     [gitee]
     api_base = {{ .Values.config.gitee.apiBase | quote }}
-
-    [swr]
-    region = {{ .Values.config.swr.region | quote }}
-    registry = {{ .Values.config.swr.registry | quote }}
-    organization = {{ .Values.config.swr.organization | quote }}
 
     [auth]
     enabled = {{ .Values.config.auth.enabled }}

@@ -536,10 +536,10 @@ pub async fn update(
         };
         let (ns, npid) = normalize_scope(Some(target_scope), target_pid)?;
         if existing.scope == "global" && ns == "project" {
-            let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
+            let refs = find_blocking_credential_references(&state.db, id, npid).await?;
             if !refs.is_empty() {
                 return Err(AppError::Conflict(format!(
-                    "该凭证正被执行环境（{}）引用，无法降级为项目私有",
+                    "该凭证正被资产（{}）引用，无法降级为项目私有",
                     refs.join("、")
                 )));
             }
@@ -691,11 +691,11 @@ pub async fn update_scope(
     let (scope, project_id) = normalize_scope(Some(&req.scope), req.project_id)?;
 
     if scope == "project" {
-        let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
-        if !refs.is_empty() {
+        let blocking = find_blocking_credential_references(&state.db, id, project_id).await?;
+        if !blocking.is_empty() {
             return Err(AppError::Conflict(format!(
-                "该凭证正被执行环境（{}）引用，无法降级为项目私有",
-                refs.join("、")
+                "该凭证正被资产（{}）引用，无法降级为项目私有",
+                blocking.join("、")
             )));
         }
     }
@@ -780,29 +780,62 @@ pub async fn references(
     };
     require_credential_read_access(&state.db, auth.as_ref().map(|e| &e.0), &scope, project_id).await?;
 
-    let project_rows: Vec<(Uuid, String)> =
+    let proj_rows: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT id, name FROM projects WHERE credential_id = $1 ORDER BY name")
             .bind(id)
             .fetch_all(&state.db)
             .await?;
-    let projects = project_rows
+    let projects: Vec<CredentialRefItem> = proj_rows
         .into_iter()
         .map(|(pid, pname)| CredentialRefItem { id: pid, name: pname })
         .collect();
 
-    let env_rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT DISTINCT e.id, e.name \
-         FROM execution_environments e \
-         LEFT JOIN execution_environment_registries r ON r.environment_id = e.id \
-         WHERE e.credential_id = $1 OR e.default_registry_credential_id = $1 OR r.credential_id = $1 \
-         ORDER BY e.name",
+    let cluster_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT c.id, c.name \
+         FROM container_clusters c \
+         LEFT JOIN container_cluster_registries r ON r.cluster_id = c.id \
+         LEFT JOIN artifact_registries ar ON ar.id = r.registry_id \
+         WHERE c.credential_id = $1 OR ar.credential_id = $1 \
+         ORDER BY c.name",
     )
     .bind(id)
     .fetch_all(&state.db)
     .await?;
-    let execution_environments = env_rows
+    let container_clusters: Vec<CredentialRefItem> = cluster_rows
         .into_iter()
-        .map(|(eid, ename)| CredentialRefItem { id: eid, name: ename })
+        .map(|(cid, cname)| CredentialRefItem { id: cid, name: cname })
+        .collect();
+
+    let reg_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, name FROM artifact_registries WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    let artifact_registries: Vec<CredentialRefItem> = reg_rows
+        .into_iter()
+        .map(|(rid, rname)| CredentialRefItem { id: rid, name: rname })
+        .collect();
+
+    let gp_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, name FROM git_providers WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    let git_providers: Vec<CredentialRefItem> = gp_rows
+        .into_iter()
+        .map(|(gid, gname)| CredentialRefItem { id: gid, name: gname })
+        .collect();
+
+    let host_rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM ssh_hosts WHERE credential_id = $1 ORDER BY name")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
+    let ssh_hosts: Vec<CredentialRefItem> = host_rows
+        .into_iter()
+        .map(|(hid, hname)| CredentialRefItem { id: hid, name: hname })
         .collect();
 
     let pipeline_rows: Vec<(Uuid, String, Uuid, String, serde_json::Value)> = if let Some(pid) = project_id {
@@ -842,7 +875,10 @@ pub async fn references(
         credential_id: id,
         credential_name: cred_name,
         projects,
-        execution_environments,
+        container_clusters,
+        artifact_registries,
+        git_providers,
+        ssh_hosts,
         pipelines,
     }))
 }
@@ -975,6 +1011,76 @@ pub async fn test_draft(
     Ok(Json(res))
 }
 
+async fn find_blocking_credential_references(
+    db: &sqlx::PgPool,
+    cred_id: Uuid,
+    target_project_id: Option<Uuid>,
+) -> AppResult<Vec<String>> {
+    let mut labels = Vec::new();
+
+    let project_rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM projects WHERE credential_id = $1 ORDER BY name")
+            .bind(cred_id)
+            .fetch_all(db)
+            .await?;
+    for (pid, name) in project_rows {
+        if target_project_id.is_none_or(|tp| tp != pid) {
+            labels.push(format!("项目:{name}"));
+        }
+    }
+
+    let cluster_rows: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT name, scope, project_id FROM container_clusters WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(cred_id)
+    .fetch_all(db)
+    .await?;
+    for (name, scope, pid) in cluster_rows {
+        let same_project = scope == "project" && target_project_id.is_some() && pid == target_project_id;
+        if target_project_id.is_none() || !same_project {
+            labels.push(format!("容器集群:{name}"));
+        }
+    }
+
+    let reg_rows: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT name, scope, project_id FROM artifact_registries WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(cred_id)
+    .fetch_all(db)
+    .await?;
+    for (name, scope, pid) in reg_rows {
+        let same_project = scope == "project" && target_project_id.is_some() && pid == target_project_id;
+        if target_project_id.is_none() || !same_project {
+            labels.push(format!("制品仓库:{name}"));
+        }
+    }
+
+    let gp_rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT name FROM git_providers WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(cred_id)
+    .fetch_all(db)
+    .await?;
+    for (name,) in gp_rows {
+        labels.push(format!("代码托管源:{name}"));
+    }
+
+    let host_rows: Vec<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "SELECT name, scope, project_id FROM ssh_hosts WHERE credential_id = $1 ORDER BY name",
+    )
+    .bind(cred_id)
+    .fetch_all(db)
+    .await?;
+    for (name, scope, pid) in host_rows {
+        let same_project = scope == "project" && target_project_id.is_some() && pid == target_project_id;
+        if target_project_id.is_none() || !same_project {
+            labels.push(format!("主机:{name}"));
+        }
+    }
+
+    Ok(labels)
+}
+
 /// DELETE /api/credentials/:id
 pub async fn remove(
     State(state): State<AppState>,
@@ -998,10 +1104,10 @@ pub async fn remove(
         require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
     }
 
-    let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
+    let refs = find_blocking_credential_references(&state.db, id, None).await?;
     if !refs.is_empty() {
         return Err(AppError::Conflict(format!(
-            "该凭证正被执行环境（{}）引用，无法删除",
+            "该凭证正被资产（{}）引用，无法删除",
             refs.join("、")
         )));
     }

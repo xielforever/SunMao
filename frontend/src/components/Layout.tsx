@@ -31,6 +31,9 @@ import {
   TeamOutlined,
   KeyOutlined,
   SafetyCertificateOutlined,
+  BranchesOutlined,
+  DesktopOutlined,
+  ToolOutlined,
 } from '@ant-design/icons';
 import { useNavigate, useLocation, Outlet, Link } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
@@ -59,8 +62,11 @@ const segmentLabels: Record<string, string> = {
   edit: '编辑',
   settings: '凭据管理',
   credentials: '凭据管理',
-  registries: '镜像仓库',
-  environments: '执行环境',
+  registries: '制品仓库',
+  clusters: '容器集群',
+  hosts: '主机资产',
+  'git-providers': '代码托管源',
+  toolchain: '工具链基线',
   users: '用户与权限',
   audit: '审计日志',
   approvals: '审批中心',
@@ -166,8 +172,11 @@ const AppLayout: React.FC = () => {
     if (p.startsWith('/projects') || p.startsWith('/pipelines') || p.startsWith('/builds')) return '/projects';
     if (p.startsWith('/approvals')) return '/approvals';
     if (p.startsWith('/templates')) return '/templates';
-    if (p.startsWith('/environments')) return '/environments';
+    if (p.startsWith('/clusters')) return '/clusters';
+    if (p.startsWith('/hosts')) return '/hosts';
     if (p.startsWith('/registries')) return '/registries';
+    if (p.startsWith('/git-providers')) return '/git-providers';
+    if (p.startsWith('/toolchain')) return '/toolchain';
     if (p.startsWith('/credentials') || p.startsWith('/settings')) return '/credentials';
     if (p.startsWith('/users')) return '/users';
     if (p.startsWith('/audit')) return '/audit';
@@ -201,14 +210,23 @@ const AppLayout: React.FC = () => {
     ];
 
     const infraItems: NavItem[] = [
-      ...(hasGlobalPerm('environment.read')
-        ? [{ key: '/environments', icon: <ClusterOutlined />, label: '执行环境' }]
+      ...(hasGlobalPerm('cluster.read')
+        ? [{ key: '/clusters', icon: <ClusterOutlined />, label: '容器集群' }]
+        : []),
+      ...(hasGlobalPerm('host.read')
+        ? [{ key: '/hosts', icon: <DesktopOutlined />, label: '主机资产' }]
+        : []),
+      ...(hasGlobalPerm('registry.read')
+        ? [{ key: '/registries', icon: <CloudServerOutlined />, label: '制品仓库' }]
+        : []),
+      ...(hasGlobalPerm('git_provider.read')
+        ? [{ key: '/git-providers', icon: <BranchesOutlined />, label: '代码托管源' }]
+        : []),
+      ...(hasGlobalPerm('toolchain.read')
+        ? [{ key: '/toolchain', icon: <ToolOutlined />, label: '工具链基线' }]
         : []),
       ...(hasGlobalPerm('credential.read')
-        ? [
-            { key: '/registries', icon: <CloudServerOutlined />, label: '镜像仓库' },
-            { key: '/credentials', icon: <KeyOutlined />, label: '凭据管理' },
-          ]
+        ? [{ key: '/credentials', icon: <KeyOutlined />, label: '凭据管理' }]
         : []),
     ];
 

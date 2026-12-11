@@ -13,8 +13,8 @@ use crate::log_capture::LogCapture;
 use std::collections::HashMap;
 use tokio::process::Command;
 
-/// Git 克隆凭证（从 credentials 表解密后构造）
-#[derive(Debug, Clone, Default)]
+/// Git 克隆凭证（从 credentials 与关联 git_provider 构造）
+#[derive(Debug, Clone)]
 pub struct GitCredential {
     /// 用户名（HTTPS 场景，可选；缺省用 "oauth2"）
     pub username: Option<String>,
@@ -22,6 +22,22 @@ pub struct GitCredential {
     pub token: Option<String>,
     /// SSH 私钥内容（PEM）
     pub private_key: Option<String>,
+    /// 私有 Git 实例自定义根证书（PEM）
+    pub ca_cert: Option<String>,
+    /// 是否校验证书（默认 true）
+    pub tls_verify: bool,
+}
+
+impl Default for GitCredential {
+    fn default() -> Self {
+        Self {
+            username: None,
+            token: None,
+            private_key: None,
+            ca_cert: None,
+            tls_verify: true,
+        }
+    }
 }
 
 impl GitCredential {
@@ -176,6 +192,13 @@ pub async fn execute(
             guard.push(key_path);
             log.append("[git_clone] Using SSH key authentication.\n");
         }
+        if !cred.tls_verify {
+            envs.insert("GIT_SSL_NO_VERIFY".to_string(), "true".to_string());
+        } else if let Some(ca_pem) = cred.ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let ca_path = write_temp_file("sunmao-git-ca", ca_pem).await?;
+            envs.insert("GIT_SSL_CAINFO".to_string(), ca_path.to_string_lossy().to_string());
+            guard.push(ca_path);
+        }
     }
 
     // 执行 git clone
@@ -320,6 +343,8 @@ mod tests {
             username: None,
             token: Some("supersecret".into()),
             private_key: None,
+            ca_cert: None,
+            tls_verify: true,
         };
         let red = redact("fatal: auth failed for supersecret\n", Some(&cred));
         assert!(!red.contains("supersecret"));
@@ -390,6 +415,8 @@ mod tests {
             username: Some("oauth2".into()),
             token: Some(token.into()),
             private_key: None,
+            ca_cert: None,
+            tls_verify: true,
         };
         let mut log = LogCapture::new(
             uuid::Uuid::new_v4(),

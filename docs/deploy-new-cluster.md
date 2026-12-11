@@ -107,19 +107,12 @@
 | 目标部署命名空间列表 | 跨命名空间部署必填 | | SunMao 流水线 `helm_deploy` / K8s 部署要操作的其他命名空间（`rbac.helmDeployNamespaces`） |
 | 是否需要集群级部署权限 | 可选 | | 是否开启 `rbac.clusterWideHelm`（支持流水线 `--create-namespace` 部署任意命名空间） |
 
-### G. 镜像推送仓库（`[swr]` 配置段）
+### G. 代码平台集成（Gitee / GitHub / GitLab）
 | 项 | 是否必填（按模式） | 填写值 | 说明 |
 | --- | --- | --- | --- |
-| `swr.region` | 使用内置 SWR 推送时填写 | | 例如 `cn-east-2`；非华为云环境可留空 |
-| `swr.registry` | 使用内置 SWR 推送时填写 | | 例如 `swr.cn-east-2.myhuaweicloud.com` |
-| `swr.organization` | 使用内置 SWR 推送时填写 | | 目标命名空间 / 组织名 |
+| `gitee.api_base` | 私有化 Gitee 时修改 | | 默认 `https://gitee.com/api/v5`（后续亦可在「代码托管源」页面统一登记多实例） |
 
-### H. 代码平台集成（Gitee / GitHub）
-| 项 | 是否必填（按模式） | 填写值 | 说明 |
-| --- | --- | --- | --- |
-| `gitee.api_base` | 私有化 Gitee 时修改 | | 默认 `https://gitee.com/api/v5` |
-
-### I. Nacos 3（仅 `config.nacos.enabled=true` 时填写）
+### H. Nacos 3（仅 `config.nacos.enabled=true` 时填写）
 | 项 | 是否必填（按模式） | 填写值 | 说明 |
 | --- | --- | --- | --- |
 | `serverAddr` | 启用 Nacos 必填 | | HTTP 地址，如 `nacos.infra.svc.cluster.local:8848` |

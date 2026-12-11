@@ -10,7 +10,8 @@ use crate::log_capture::{LogCapture, SecretMasker};
 use crate::steps;
 use sqlx::PgPool;
 use std::collections::{BTreeMap, HashMap};
-use sunmao_shared::config::ExecutorConfig;
+use std::sync::{Arc, Mutex};
+use sunmao_shared::config::{ExecutorConfig, ToolchainBaseline};
 use sunmao_shared::models::BuildStatus;
 use sunmao_shared::pipeline::{NotificationChannel, PipelineDef, StepDef};
 use tokio::sync::watch;
@@ -35,6 +36,10 @@ struct PipelineRunSettings {
     environment: Option<String>,
     strict_image_runtime: bool,
     default_image: Option<String>,
+    executor_config: ExecutorConfig,
+    toolchain_baseline: ToolchainBaseline,
+    cleanup_pvcs: Arc<Mutex<Vec<(String, String)>>>,
+    cleanup_s3_keys: Arc<Mutex<Vec<(crate::workspace::ObjectStoreWorkspaceConfig, String)>>>,
 }
 
 fn resolve_shell_raw_image(
@@ -313,10 +318,17 @@ impl PipelineRunner {
             }));
         }
 
+        let (effective_executor_config, toolchain_baseline) =
+            self.load_effective_toolchain().await;
+
         let run_settings = PipelineRunSettings {
-            environment: pipeline_def.environment.clone(),
+            environment: pipeline_def.effective_build_cluster().map(str::to_string),
             strict_image_runtime: pipeline_def.strict_image_runtime,
             default_image: pipeline_def.default_image.clone(),
+            executor_config: effective_executor_config,
+            toolchain_baseline,
+            cleanup_pvcs: Arc::new(Mutex::new(Vec::new())),
+            cleanup_s3_keys: Arc::new(Mutex::new(Vec::new())),
         };
 
         // 执行主步骤（带可选硬性超时保护，避免忽略 cancel_rx 的步骤永久阻塞）
@@ -434,6 +446,14 @@ impl PipelineRunner {
         } else {
             BuildStatus::Failed
         };
+        self.cleanup_build_remote_workspaces(
+            build_id,
+            Some(project_id),
+            &masker,
+            main_success,
+            &run_settings,
+        )
+        .await;
         self.update_build_status(build_id, final_status).await?;
         self.event_bus.publish(PipelineEvent::BuildFinished { build_id, success: main_success });
 
@@ -1117,19 +1137,28 @@ impl PipelineRunner {
     ) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
         match step {
             StepDef::GitClone { name: _, url, branch: step_branch, credential, .. } => {
-                let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
-                // url 也走变量替换，支持 ${REPO_URL} 等
+                let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
                 let mut url = substitute_env(url, env);
-                // YAML 中未指定 branch 时 fallback 到构建记录的分支
                 let effective_branch = step_branch.clone().unwrap_or_else(|| branch.to_string());
                 let effective_branch = substitute_env(&effective_branch, env);
-                // 加载并解密私有仓库凭证（如声明）
-                let cred = match credential {
+                let provider_tls = self.load_project_git_provider_tls(build_id).await?;
+                let mut cred = match credential {
                     Some(c) if !c.trim().is_empty() => {
                         Some(self.load_git_credential(build_id, project_id, masker, &substitute_env(c, env)).await?)
                     }
                     _ => self.load_project_git_credential(build_id, project_id, masker).await?,
                 };
+                if let Some((ca_cert, tls_verify)) = provider_tls {
+                    let target = cred.get_or_insert_with(steps::git_clone::GitCredential::default);
+                    if target.ca_cert.is_none() {
+                        target.ca_cert = ca_cert;
+                    }
+                    if !tls_verify {
+                        target.tls_verify = false;
+                    }
+                } else if cred.as_ref().is_some_and(|c| c.ca_cert.is_none()) {
+                    // 无关联 git_provider 时使用默认 tls_verify=true
+                }
                 if url.trim().is_empty() {
                     if let Some(repo_url) = self.load_project_repo_url(build_id).await? {
                         url = repo_url;
@@ -1145,10 +1174,15 @@ impl PipelineRunner {
                 .await?;
                 Ok(commit_info)
             }
-            StepDef::KanikoBuild { name: _, dockerfile, context, destination, credential, resources, timeout_secs, workspace, .. } => {
+            StepDef::KanikoBuild { name: _, dockerfile, context, destination, registry, credential, resources, timeout_secs, workspace, .. } => {
                 let dockerfile = substitute_env(dockerfile, env);
                 let context = substitute_env(context, env);
                 let destination = substitute_env(destination, env);
+                let explicit_registry = registry
+                    .as_deref()
+                    .map(|r| substitute_env(r, env))
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty());
                 let explicit_cred = credential
                     .as_deref()
                     .map(|c| substitute_env(c, env))
@@ -1163,9 +1197,15 @@ impl PipelineRunner {
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
                 let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                let tier = if matches!(choice, crate::clients::docker::RuntimeChoice::Kubernetes { .. }) { "k8s" } else { "docker" };
                 let env_ctx = self
-                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .load_env_image_context(build_id, project_id, masker, tier, env_name_for_img.as_deref(), &run_settings.toolchain_baseline)
                     .await?;
+                let explicit_reg_res = if let Some(ref reg_name) = explicit_registry {
+                    Some(self.resolve_artifact_registry(build_id, project_id, masker, reg_name).await?)
+                } else {
+                    None
+                };
                 let dest_res = self
                     .resolve_step_image(
                         build_id,
@@ -1173,6 +1213,7 @@ impl PipelineRunner {
                         masker,
                         &env_ctx,
                         &destination,
+                        explicit_reg_res.as_ref(),
                         explicit_cred.as_deref(),
                         None,
                     )
@@ -1188,7 +1229,7 @@ impl PipelineRunner {
                     let auth_ctx = self
                         .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
                         .await?;
-                    let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+                    let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
                     } else {
@@ -1248,7 +1289,7 @@ impl PipelineRunner {
                 let ext_kube;
                 let kube = if let Some(ref cid) = ext_cred_id {
                     log.append(&format!(
-                        "[kaniko] execution environment: external kubernetes {}\n",
+                        "[kaniko] execution cluster: external kubernetes {}\n",
                         env_name.as_deref().unwrap_or(cid)
                     ));
                     ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
@@ -1261,9 +1302,8 @@ impl PipelineRunner {
 
                 let target_namespace = ext_namespace
                     .clone()
-                    .unwrap_or_else(|| self.executor_config.build_namespace.clone());
+                    .unwrap_or_else(|| run_settings.executor_config.build_namespace.clone());
 
-                // 按环境 image_auth_policy 决定是否在目标命名空间创建 dockerconfigjson Secret
                 let swr_secret = if env_ctx.profile.image_auth_policy
                     == crate::clients::docker::ImageAuthPolicy::LocalOnly
                 {
@@ -1275,12 +1315,13 @@ impl PipelineRunner {
                             | crate::clients::docker::ImageAuthPolicy::Public
                     );
                     match self
-                        .create_merged_registry_secret(
+                        .create_merged_registry_secret_with_reg(
                             build_id,
                             project_id,
                             masker,
                             kube,
                             &target_namespace,
+                            explicit_reg_res.as_ref(),
                             explicit_cred.as_deref(),
                             env_name.as_deref().or(requested),
                             &effective_dest,
@@ -1290,7 +1331,7 @@ impl PipelineRunner {
                     {
                         Ok(Some(secret_name)) => Some(secret_name),
                         Ok(None) => {
-                            let fallback = self.executor_config.image_pull_secret.trim();
+                            let fallback = run_settings.executor_config.image_pull_secret.trim();
                             if !fallback.is_empty() && include_env_bindings {
                                 log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
                                 Some(fallback.to_string())
@@ -1299,7 +1340,7 @@ impl PipelineRunner {
                             }
                         }
                         Err(e) => {
-                            let fallback = self.executor_config.image_pull_secret.trim();
+                            let fallback = run_settings.executor_config.image_pull_secret.trim();
                             if !fallback.is_empty() && include_env_bindings {
                                 log.append(&format!("[kaniko] using fallback registry secret: {}\n", fallback));
                                 Some(fallback.to_string())
@@ -1311,7 +1352,6 @@ impl PipelineRunner {
                     }
                 };
 
-                // Extract git repo from context if it's a git URL
                 let git_repo = if context.starts_with("git://")
                     || (context.starts_with("https://") && context.ends_with(".git"))
                     || (context.starts_with("http://") && context.ends_with(".git"))
@@ -1321,30 +1361,51 @@ impl PipelineRunner {
                     None
                 };
 
-                let workspace_host_path = if *workspace && git_repo.is_none() {
-                    if ext_cred_id.is_some() {
-                        return Err(anyhow::anyhow!(
-                            "External Kubernetes environment '{}' cannot mount local workspace hostPath; disable workspace:true or use a git URL context",
-                            env_name.as_deref().unwrap_or("kubernetes")
-                        ));
+                let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
+                let (workspace_mount, workspace_host_path) = if *workspace && git_repo.is_none() {
+                    let wm = self
+                        .resolve_build_workspace_mount(
+                            build_id,
+                            project_id,
+                            masker,
+                            kube,
+                            &target_namespace,
+                            env_name.as_deref().or(requested),
+                            &work_dir,
+                            ext_cred_id.is_some(),
+                            &run_settings,
+                            log,
+                        )
+                        .await?;
+                    let hp = match &wm {
+                        Some(crate::workspace::KubeWorkspaceMount::HostPath { host_path, .. }) => Some(host_path.clone()),
+                        _ => None,
+                    };
+                    (wm, hp)
+                } else {
+                    (None, None)
+                };
+                let node_name = match &workspace_mount {
+                    Some(crate::workspace::KubeWorkspaceMount::HostPath { node_name, .. }) => node_name.clone(),
+                    _ => if workspace_host_path.is_some() { pod_node_name() } else { None },
+                };
+
+                let mut kaniko_extra_args = Vec::new();
+                if let Some(ref reg_res) = explicit_reg_res {
+                    if !reg_res.tls_verify {
+                        kaniko_extra_args.push("--skip-tls-verify".to_string());
                     }
-                    Some(format!("{}/{}", self.executor_config.work_dir, build_id))
-                } else {
-                    None
-                };
-                let node_name = if workspace_host_path.is_some() {
-                    pod_node_name()
-                } else {
-                    None
-                };
+                } else if env_ctx.registries.iter().any(|r| !r.tls_verify) {
+                    kaniko_extra_args.push("--skip-tls-verify".to_string());
+                }
 
                 let raw_kaniko = env_ctx
                     .profile
                     .kaniko_image
                     .as_deref()
-                    .unwrap_or(&self.executor_config.kaniko_image);
+                    .unwrap_or(&run_settings.executor_config.kaniko_image);
                 let kaniko_res = self
-                    .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_kaniko, None, None)
+                    .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_kaniko, None, None, None)
                     .await?;
                 log.append(&format!("[kaniko] {}\n", kaniko_res.resolved.log_line()));
 
@@ -1353,14 +1414,14 @@ impl PipelineRunner {
                         .profile
                         .git_clone_image
                         .as_deref()
-                        .unwrap_or(&self.executor_config.git_image);
+                        .unwrap_or(&run_settings.executor_config.git_image);
                     let git_res = self
-                        .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_git, None, None)
+                        .resolve_step_image(build_id, project_id, masker, &env_ctx, raw_git, None, None, None)
                         .await?;
                     log.append(&format!("[kaniko-git] {}\n", git_res.resolved.log_line()));
                     Some(git_res.resolved.effective_image)
                 } else {
-                    Some(self.executor_config.git_image.clone())
+                    Some(run_settings.executor_config.git_image.clone())
                 };
                 log.append(&format!("[kaniko-dest] {}\n", dest_res.resolved.log_line()));
 
@@ -1381,6 +1442,8 @@ impl PipelineRunner {
                     git_repo,
                     git_image: resolved_git_image,
                     workspace_host_path,
+                    workspace_mount,
+                    extra_args: kaniko_extra_args,
                     node_name,
                 };
 
@@ -1394,7 +1457,6 @@ impl PipelineRunner {
                     let fallback_auth = self
                         .load_docker_auth_context(build_id, project_id, masker, &fallback)
                         .await?;
-                    let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                     let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
                         dockerfile.clone()
                     } else {
@@ -1510,6 +1572,7 @@ impl PipelineRunner {
             StepDef::ContainerDeploy {
                 name,
                 image,
+                target_cluster,
                 container_name,
                 ports,
                 env: container_env,
@@ -1517,6 +1580,7 @@ impl PipelineRunner {
                 network,
                 restart_policy,
                 pull_policy,
+                registry,
                 registry_credential,
                 extra_args,
                 health_check_secs,
@@ -1551,17 +1615,38 @@ impl PipelineRunner {
                 let sub_extra_args: Vec<String> = extra_args.iter().map(|a| substitute_env(a, env)).collect();
 
                 let registered = self.load_execution_environments().await?;
-                let requested = run_settings.environment.as_deref().map(str::trim).filter(|value| !value.is_empty());
-                let capabilities = crate::clients::docker::DeploymentCapabilities {
-                    kubernetes: false,
-                    local_docker: crate::clients::docker::local_docker_available().await,
+                let req_target = target_cluster
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let requested = req_target
+                    .as_deref()
+                    .or_else(|| run_settings.environment.as_deref().map(str::trim).filter(|value| !value.is_empty()));
+                let mut choice = if let Some(tc) = req_target.as_deref() {
+                    self.resolve_target_docker_cluster(tc, &registered)?
+                } else {
+                    let capabilities = crate::clients::docker::DeploymentCapabilities {
+                        kubernetes: false,
+                        local_docker: crate::clients::docker::local_docker_available().await,
+                    };
+                    crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                        .map_err(|err| anyhow::anyhow!(err))?
                 };
-                let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
-                    .map_err(|err| anyhow::anyhow!(err))?;
                 let auth_ctx = self
                     .prepare_docker_runtime(build_id, project_id, masker, &registered, &mut choice, log)
                     .await?;
 
+                let explicit_deploy_reg = if let Some(rname) = registry
+                    .as_deref()
+                    .map(|r| substitute_env(r, env))
+                    .map(|r| r.trim().to_string())
+                    .filter(|r| !r.is_empty())
+                {
+                    Some(self.resolve_artifact_registry(build_id, project_id, masker, &rname).await?)
+                } else {
+                    None
+                };
                 let explicit_deploy_cred = registry_credential
                     .as_deref()
                     .map(|c| substitute_env(c, env))
@@ -1569,9 +1654,8 @@ impl PipelineRunner {
                     .filter(|c| !c.is_empty());
                 let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
                 let env_ctx = self
-                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .load_env_image_context(build_id, project_id, masker, "docker", env_name_for_img.as_deref(), &run_settings.toolchain_baseline)
                     .await?;
-                // Preserve historic ContainerDeploy default ("always") when neither step nor environment image_profile explicitly set pull_policy
                 let compat_pull = explicit_step_pull.as_deref().or_else(|| {
                     if !env_ctx.has_explicit_pull_policy
                         && env_ctx.profile.image_auth_policy != crate::clients::docker::ImageAuthPolicy::LocalOnly
@@ -1588,6 +1672,7 @@ impl PipelineRunner {
                         masker,
                         &env_ctx,
                         &image,
+                        explicit_deploy_reg.as_ref(),
                         explicit_deploy_cred.as_deref(),
                         compat_pull,
                     )
@@ -1659,13 +1744,33 @@ impl PipelineRunner {
                 log.append(&format!("[container_deploy] container '{container_name}' is running ({insp_stdout})\n"));
                 Ok(None)
             }
-            StepDef::Deploy { name: _, namespace, deployment, image_overrides, .. } => {
-                let kube = self.kube.as_ref().ok_or_else(|| {
+            StepDef::Deploy { name: _, namespace, deployment, image_overrides, target_cluster, kubeconfig_credential, .. } => {
+                let namespace = substitute_env(namespace, env);
+                let deployment = substitute_env(deployment, env);
+                let tc = target_cluster
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let kc = kubeconfig_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let (custom_kube, _resolved_cluster_ns) = self
+                    .resolve_target_k8s_client(
+                        build_id,
+                        project_id,
+                        masker,
+                        tc.as_deref(),
+                        kc.as_deref(),
+                        run_settings.environment.as_deref(),
+                        Some(&namespace),
+                        log,
+                    )
+                    .await?;
+                let kube = custom_kube.as_ref().or(self.kube.as_ref()).ok_or_else(|| {
                     anyhow::anyhow!("Kubernetes client not available for deploy")
                 })?;
 
-                let namespace = substitute_env(namespace, env);
-                let deployment = substitute_env(deployment, env);
                 let image_overrides: Vec<_> = image_overrides.iter().map(|io| {
                     sunmao_shared::pipeline::ImageOverride {
                         container: io.container.clone(),
@@ -1673,13 +1778,14 @@ impl PipelineRunner {
                     }
                 }).collect();
 
-                steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, self.executor_config.deploy_timeout_secs, log).await?;
+                steps::deploy::execute(kube, &namespace, &deployment, &image_overrides, run_settings.executor_config.deploy_timeout_secs, log).await?;
                 Ok(None)
             }
             StepDef::HealthCheck {
                 name: _,
                 namespace,
                 deployment,
+                target_cluster,
                 kubeconfig_credential,
                 http_url,
                 timeout_secs,
@@ -1698,26 +1804,29 @@ impl PipelineRunner {
                     .as_deref()
                     .map(|u| substitute_env(u, env))
                     .filter(|s| !s.trim().is_empty());
+                let tc = target_cluster
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let kc = kubeconfig_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
 
-                // 仅在需要检查 Deployment 时解析 kube 客户端（优先 kubeconfig_credential，支持跨命名空间/跨集群）
-                let custom_kube = if deployment.is_some() {
-                    match kubeconfig_credential
-                        .as_deref()
-                        .map(|s| substitute_env(s, env))
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        Some(cred_name) => {
-                            let kc_yaml = self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?;
-                            log.append(&format!(
-                                "[health_check] Using kubeconfig credential '{}'\n",
-                                cred_name
-                            ));
-                            Some(KubeClient::from_kubeconfig_yaml(&kc_yaml).await?)
-                        }
-                        None => None,
-                    }
+                let (custom_kube, _) = if deployment.is_some() {
+                    self.resolve_target_k8s_client(
+                        build_id,
+                        project_id,
+                        masker,
+                        tc.as_deref(),
+                        kc.as_deref(),
+                        run_settings.environment.as_deref(),
+                        namespace.as_deref(),
+                        log,
+                    )
+                    .await?
                 } else {
-                    None
+                    (None, None)
                 };
                 let target_kube = custom_kube.as_ref().or(self.kube.as_ref());
 
@@ -1795,6 +1904,7 @@ impl PipelineRunner {
                 script,
                 image,
                 kubeconfig_credential,
+                registry,
                 registry_credential,
                 env: step_env,
                 credentials: step_credentials,
@@ -1813,7 +1923,6 @@ impl PipelineRunner {
                         step_credentials,
                     )
                     .await?;
-                // 仅用非敏感环境变量渲染脚本文本，严禁把密码直接拼接进脚本源码或命令行参数
                 let script = substitute_env(script, &plain_global_env);
                 let step_image = image
                     .as_deref()
@@ -1834,13 +1943,24 @@ impl PipelineRunner {
                     Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
                     None => None,
                 };
+                let explicit_registry_opt = if let Some(rname) = registry
+                    .as_deref()
+                    .map(|s| substitute_env(s, &plain_global_env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(self.resolve_artifact_registry(build_id, project_id, masker, &rname).await?)
+                } else {
+                    None
+                };
                 let explicit_reg_cred = registry_credential
                     .as_deref()
                     .map(|s| substitute_env(s, &plain_global_env))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
+                let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
                 let workspace_host_path = if *workspace {
-                    Some(format!("{}/{}", self.executor_config.work_dir, build_id))
+                    Some(work_dir.clone())
                 } else {
                     None
                 };
@@ -1857,7 +1977,7 @@ impl PipelineRunner {
                 let mut choice = crate::clients::docker::select_runtime(requested, &registered, capabilities)
                     .map_err(|err| anyhow::anyhow!(err))?;
                 if matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
-                    let effective_strict = run_settings.strict_image_runtime || self.executor_config.strict_image_runtime;
+                    let effective_strict = run_settings.strict_image_runtime || run_settings.executor_config.strict_image_runtime;
                     let explicit_host_img = step_image.as_deref().or(pipeline_default_image.as_deref());
                     match evaluate_host_shell_image(explicit_host_img, effective_strict) {
                         Ok(Some(warn_line)) => log.append(&warn_line),
@@ -1907,15 +2027,16 @@ impl PipelineRunner {
                 };
 
                 let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                let tier = if matches!(choice, crate::clients::docker::RuntimeChoice::Kubernetes { .. }) { "k8s" } else { "docker" };
                 let env_ctx = self
-                    .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                    .load_env_image_context(build_id, project_id, masker, tier, env_name_for_img.as_deref(), &run_settings.toolchain_baseline)
                     .await?;
                 let (raw_image, image_source) = resolve_shell_raw_image(
                     step_image.as_deref(),
                     pipeline_default_image.as_deref(),
                     env_ctx.profile.default_runtime_image.as_deref(),
                     env_ctx.profile.default_build_image.as_deref(),
-                    &self.executor_config.default_shell_image,
+                    &run_settings.executor_config.default_shell_image,
                 );
                 let img_res = self
                     .resolve_step_image(
@@ -1924,6 +2045,7 @@ impl PipelineRunner {
                         masker,
                         &env_ctx,
                         &raw_image,
+                        explicit_registry_opt.as_ref(),
                         explicit_reg_cred.as_deref(),
                         None,
                     )
@@ -2018,12 +2140,6 @@ impl PipelineRunner {
                     }
                     crate::clients::docker::RuntimeChoice::Host => unreachable!(),
                 };
-                if ext_cred_id.is_some() && workspace_host_path.is_some() {
-                    return Err(anyhow::anyhow!(
-                        "External Kubernetes environment '{}' cannot mount local workspace hostPath; disable workspace:true",
-                        env_name.as_deref().unwrap_or("kubernetes")
-                    ));
-                }
                 let ext_kube;
                 let kube = if let Some(ref cid) = ext_cred_id {
                     ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
@@ -2033,18 +2149,46 @@ impl PipelineRunner {
                         anyhow::anyhow!("Kubernetes was selected, but the client is not available")
                     })?
                 };
-                let shell_namespace = ext_namespace.unwrap_or_else(|| self.executor_config.build_namespace.clone());
+                let shell_namespace = ext_namespace.unwrap_or_else(|| run_settings.executor_config.build_namespace.clone());
+                let (shell_ws_mount, shell_ws_host_path) = if *workspace {
+                    let wm = self
+                        .resolve_build_workspace_mount(
+                            build_id,
+                            project_id,
+                            masker,
+                            kube,
+                            &shell_namespace,
+                            env_name.as_deref().or(requested),
+                            &work_dir,
+                            ext_cred_id.is_some(),
+                            &run_settings,
+                            log,
+                        )
+                        .await?;
+                    let hp = match &wm {
+                        Some(crate::workspace::KubeWorkspaceMount::HostPath { host_path, .. }) => Some(host_path.clone()),
+                        _ => None,
+                    };
+                    (wm, hp)
+                } else {
+                    (None, None)
+                };
+                let shell_node_name = match &shell_ws_mount {
+                    Some(crate::workspace::KubeWorkspaceMount::HostPath { node_name, .. }) => node_name.clone(),
+                    _ => if shell_ws_host_path.is_some() { pod_node_name() } else { None },
+                };
                 let global_secret = {
-                    let name = self.executor_config.image_pull_secret.trim();
+                    let name = run_settings.executor_config.image_pull_secret.trim();
                     if name.is_empty() { None } else { Some(name.to_string()) }
                 };
-                let ephemeral_pull_secret = if img_res.auth.is_some() {
-                    self.create_ephemeral_registry_secret(
+                let ephemeral_pull_secret = if img_res.auth.is_some() || explicit_registry_opt.as_ref().is_some_and(|r| r.auth.is_some()) {
+                    self.create_ephemeral_registry_secret_with_reg(
                         build_id,
                         project_id,
                         masker,
                         kube,
                         &shell_namespace,
+                        explicit_registry_opt.as_ref(),
                         explicit_reg_cred.as_deref(),
                         env_name.as_deref().or(requested),
                         &img_res.resolved.effective_image,
@@ -2068,10 +2212,11 @@ impl PipelineRunner {
                     requests_cpu: resources.as_ref().and_then(|r| r.requests_cpu.clone()),
                     requests_memory: resources.as_ref().and_then(|r| r.requests_memory.clone()),
                     timeout_secs: timeout_secs.unwrap_or(600),
-                    workspace_host_path: workspace_host_path.clone(),
+                    workspace_host_path: shell_ws_host_path,
+                    workspace_mount: shell_ws_mount,
                     kubeconfig,
                     image_pull_secret,
-                    node_name: if workspace_host_path.is_some() { pod_node_name() } else { None },
+                    node_name: shell_node_name,
                     plain_env: resolved_shell.plain_env.clone(),
                     secret_env: resolved_shell.secret_env.clone(),
                     mounted_files: resolved_shell.mounted_files.clone(),
@@ -2112,14 +2257,59 @@ impl PipelineRunner {
                 kube_result?;
                 Ok(None)
             }
-            StepDef::SshDeploy { name: _, credential, user, hosts, strategy, artifact, hooks, health_check, on_failure, rollback, .. } => {
-                let credential = substitute_env(credential, env);
-                let private_key = self.load_ssh_private_key(build_id, project_id, masker, &credential).await?;
-                let user = substitute_env(user, env);
-                let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+            StepDef::SshDeploy {
+                name: _,
+                host_group,
+                host_names,
+                credential,
+                user,
+                hosts,
+                strategy,
+                artifact,
+                hooks,
+                health_check,
+                on_failure,
+                rollback,
+                ..
+            } => {
+                let hgroup = host_group
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let sub_host_names: Vec<String> = host_names
+                    .iter()
+                    .map(|h| substitute_env(h, env))
+                    .filter(|s| !s.trim().is_empty())
+                    .collect();
+                let bare_cred = credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let bare_user = user
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let targets = self
+                    .resolve_ssh_deploy_targets(
+                        build_id,
+                        project_id,
+                        masker,
+                        hgroup.as_deref(),
+                        &sub_host_names,
+                        bare_cred.as_deref(),
+                        bare_user.as_deref(),
+                        hosts,
+                        env,
+                    )
+                    .await?;
+                let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
                 let params = steps::ssh_deploy::SshDeployParams {
-                    private_key,
-                    user,
+                    targets,
+                    private_key: String::new(),
+                    user: bare_user.unwrap_or_default(),
                     hosts: hosts.clone(),
                     strategy: strategy.clone(),
                     artifact: artifact.clone(),
@@ -2142,6 +2332,8 @@ impl PipelineRunner {
                 action,
                 release,
                 namespace,
+                target_cluster,
+                helm_repo,
                 chart,
                 chart_template,
                 repo_url,
@@ -2171,18 +2363,56 @@ impl PipelineRunner {
             } => {
                 let release = substitute_env(release, env);
                 let namespace = substitute_env(namespace, env);
-                let repo_url = repo_url.as_deref().map(|s| substitute_env(s, env));
-                let version = version.as_deref().map(|s| substitute_env(s, env));
+                let mut eff_repo_url = repo_url.as_deref().map(|s| substitute_env(s, env)).filter(|s| !s.trim().is_empty());
+                let version = version.as_deref().map(|s| substitute_env(s, env)).filter(|s| !s.trim().is_empty());
                 let helm_version = helm_version.as_deref().map(|s| substitute_env(s, env));
                 let helm_image_override = helm_image.as_deref().map(|s| substitute_env(s, env));
-                let resolved_helm_image = self.executor_config.resolve_helm_image(
+                let resolved_helm_image = run_settings.executor_config.resolve_helm_image(
                     helm_image_override.as_deref(),
                     helm_version.as_deref(),
                 );
-                let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
+                let work_dir = format!("{}/{}", run_settings.executor_config.work_dir, build_id);
 
-                // 解析 Chart 来源：平台托管模板（chart_template 或 chart="platform://<name>"）或代码仓/Repo/OCI
-                let raw_chart = chart.as_deref().map(|s| substitute_env(s, env));
+                let helm_repo_res = if let Some(rname) = helm_repo
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(self.resolve_artifact_registry(build_id, project_id, masker, &rname).await?)
+                } else {
+                    None
+                };
+
+                let mut raw_chart = chart.as_deref().map(|s| substitute_env(s, env));
+                let mut helm_ca_cert: Option<String> = None;
+                let mut helm_tls_verify = true;
+                let mut repo_reg_auth: Option<(Option<String>, String, String)> = None;
+
+                if let Some(ref reg_res) = helm_repo_res {
+                    helm_tls_verify = reg_res.tls_verify;
+                    helm_ca_cert = reg_res.ca_cert.clone();
+                    if let Some((h, u, p)) = &reg_res.auth {
+                        repo_reg_auth = Some((Some(h.clone()), u.clone(), p.clone()));
+                    }
+                    if reg_res.kind == "helm_http" {
+                        if eff_repo_url.is_none() {
+                            eff_repo_url = Some(reg_res.endpoint.clone());
+                        }
+                    } else if reg_res.kind == "oci" {
+                        if let Some(ch) = raw_chart.as_deref().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("oci://") && !s.starts_with("platform://")) {
+                            let base_ep = reg_res.endpoint.trim_end_matches('/');
+                            let ns_part = reg_res.default_namespace.trim_matches('/');
+                            let full_oci = if ns_part.is_empty() {
+                                format!("oci://{base_ep}/{}", ch.trim_start_matches('/'))
+                            } else {
+                                format!("oci://{base_ep}/{ns_part}/{}", ch.trim_start_matches('/'))
+                            };
+                            raw_chart = Some(full_oci);
+                        }
+                    }
+                }
+
                 let raw_tpl = chart_template.as_deref().map(|s| substitute_env(s, env));
                 let platform_chart_name = raw_tpl
                     .as_deref()
@@ -2199,19 +2429,21 @@ impl PipelineRunner {
                     });
 
                 let mut needs_workspace = *workspace;
+                let mut platform_chart_files: Option<BTreeMap<String, String>> = None;
                 let effective_chart = if let Some(tpl_name) = platform_chart_name {
-                    let files = self.load_helm_chart_files(&tpl_name).await?;
-                    let rel_dir = materialize_helm_chart(&work_dir, &tpl_name, &files)?;
+                    let (files, used_ver) = self
+                        .load_helm_chart_files(&tpl_name, version.as_deref())
+                        .await?;
                     log.append(&format!(
-                        "[helm_deploy] Materialized platform chart '{}' ({} files) to workspace/{}\n",
+                        "[helm_deploy] Loaded platform chart '{}' (version={}, {} files)\n",
                         tpl_name,
+                        used_ver.as_deref().unwrap_or("active"),
                         files.len(),
-                        rel_dir
                     ));
-                    needs_workspace = true;
-                    Some(rel_dir)
+                    platform_chart_files = Some(files);
+                    Some(tpl_name)
                 } else {
-                    if is_local_chart_path(raw_chart.as_deref(), repo_url.as_deref()) {
+                    if is_local_chart_path(raw_chart.as_deref(), eff_repo_url.as_deref()) {
                         if !needs_workspace {
                             log.append(&format!(
                                 "[helm_deploy] Detected local chart path '{}', automatically mounting workspace\n",
@@ -2252,16 +2484,28 @@ impl PipelineRunner {
                     sub_set_secrets.insert(key, resolved_val);
                 }
 
-                let kubeconfig = match kubeconfig_credential
+                let tc_helm = target_cluster
                     .as_deref()
                     .map(|s| substitute_env(s, env))
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
-                    None => None,
-                };
+                    .filter(|s| !s.trim().is_empty());
+                let kc_helm = kubeconfig_credential
+                    .as_deref()
+                    .map(|s| substitute_env(s, env))
+                    .filter(|s| !s.trim().is_empty());
+                let kubeconfig = self
+                    .resolve_target_kubeconfig_yaml(
+                        build_id,
+                        project_id,
+                        masker,
+                        tc_helm.as_deref(),
+                        kc_helm.as_deref(),
+                        run_settings.environment.as_deref(),
+                        Some(&namespace),
+                        log,
+                    )
+                    .await?;
 
-                let registry_auth = match registry_credential
+                let explicit_cred_auth = match registry_credential
                     .as_deref()
                     .map(|s| substitute_env(s, env))
                     .filter(|s| !s.trim().is_empty())
@@ -2269,6 +2513,7 @@ impl PipelineRunner {
                     Some(cred_name) => self.load_registry_login_with_host(build_id, project_id, masker, &cred_name).await?,
                     None => None,
                 };
+                let registry_auth = repo_reg_auth.or(explicit_cred_auth);
 
                 let service_account = service_account
                     .as_deref()
@@ -2280,20 +2525,28 @@ impl PipelineRunner {
                     .map(|a| substitute_env(a, env))
                     .collect();
 
-                let workspace_host_path = if needs_workspace {
-                    Some(work_dir.clone())
-                } else {
-                    None
+                let registered = self.load_execution_environments().await?;
+                let requested = run_settings
+                    .environment
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty());
+                let capabilities = crate::clients::docker::DeploymentCapabilities {
+                    kubernetes: self.kube.is_some(),
+                    local_docker: crate::clients::docker::local_docker_available().await,
                 };
+                let mut choice =
+                    crate::clients::docker::select_runtime(requested, &registered, capabilities)
+                        .map_err(|err| anyhow::anyhow!(err))?;
 
-                let params = steps::helm_deploy::HelmDeployParams {
+                let mut params = steps::helm_deploy::HelmDeployParams {
                     build_id,
                     action: *action,
                     release,
                     namespace,
                     chart: effective_chart,
-                    repo_url,
-                    version,
+                    repo_url: eff_repo_url,
+                    version: if platform_chart_files.is_some() { None } else { version },
                     helm_image: resolved_helm_image,
                     values_files: sub_values_files,
                     values_inline: sub_values_inline,
@@ -2320,45 +2573,31 @@ impl PipelineRunner {
                         .as_ref()
                         .map(|r| r.memory.clone())
                         .unwrap_or_else(|| "512Mi".to_string()),
-                    build_namespace: self.executor_config.build_namespace.clone(),
-                    workspace_host_path: workspace_host_path.clone(),
+                    build_namespace: run_settings.executor_config.build_namespace.clone(),
+                    workspace_host_path: if needs_workspace { Some(work_dir.clone()) } else { None },
+                    workspace_mount: None,
+                    chart_files: platform_chart_files.clone(),
+                    ca_cert: helm_ca_cert,
+                    tls_verify: helm_tls_verify,
                     image_pull_secret: {
-                        let name = self.executor_config.image_pull_secret.trim();
+                        let name = run_settings.executor_config.image_pull_secret.trim();
                         if name.is_empty() {
                             None
                         } else {
                             Some(name.to_string())
                         }
                     },
-                    node_name: if workspace_host_path.is_some() {
-                        pod_node_name()
-                    } else {
-                        None
-                    },
+                    node_name: None,
                 };
 
-                let registered = self.load_execution_environments().await?;
-                let requested = run_settings
-                    .environment
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|name| !name.is_empty());
-                let capabilities = crate::clients::docker::DeploymentCapabilities {
-                    kubernetes: self.kube.is_some(),
-                    local_docker: crate::clients::docker::local_docker_available().await,
-                };
-                let mut choice =
-                    crate::clients::docker::select_runtime(requested, &registered, capabilities)
-                        .map_err(|err| anyhow::anyhow!(err))?;
-                let mut params = params;
                 let mut env_ctx_opt: Option<EnvImageContext> = None;
                 let mut helm_res_opt: Option<StepImageResolution> = None;
                 if !matches!(choice, crate::clients::docker::RuntimeChoice::Host) {
                     let env_name_for_img = chosen_env_name(&choice, requested).map(str::to_string);
+                    let tier = if matches!(choice, crate::clients::docker::RuntimeChoice::Kubernetes { .. }) { "k8s" } else { "docker" };
                     let env_ctx = self
-                        .load_env_image_context(build_id, project_id, masker, env_name_for_img.as_deref())
+                        .load_env_image_context(build_id, project_id, masker, tier, env_name_for_img.as_deref(), &run_settings.toolchain_baseline)
                         .await?;
-                    // 若使用 oci:// Chart 且未填步骤显式凭证，回退按环境绑定镜像仓库继承鉴权信息
                     if params.registry_auth.is_none() {
                         if let Some(oci_path) = params
                             .chart
@@ -2373,13 +2612,13 @@ impl PipelineRunner {
                                 None => oci_path.to_string(),
                             };
                             if let Ok(oci_res) = self
-                                .resolve_step_image(build_id, project_id, masker, &env_ctx, &oci_ref, None, None)
+                                .resolve_step_image(build_id, project_id, masker, &env_ctx, &oci_ref, None, None, None)
                                 .await
                             {
                                 if let Some((reg_host, user, pass)) = oci_res.auth {
                                     masker.register(&pass);
                                     log.append(&format!(
-                                        "[helm_deploy] inherited OCI registry credentials from environment ({reg_host})\n"
+                                        "[helm_deploy] inherited OCI registry credentials from cluster ({reg_host})\n"
                                     ));
                                     params.registry_auth = Some((Some(reg_host), user, pass));
                                 }
@@ -2394,7 +2633,20 @@ impl PipelineRunner {
                             .as_deref()
                             .is_some_and(|s| !s.trim().is_empty())
                     {
-                        params.helm_image.clone()
+                        if let Some(hv) = helm_version.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            if helm_image_override.as_deref().is_none_or(|s| s.trim().is_empty()) {
+                                sunmao_shared::pipeline::resolve_helm_image_with_map(
+                                    env_ctx.profile.helm_image.as_deref().unwrap_or(&run_settings.executor_config.helm_image),
+                                    &env_ctx.profile.helm_images,
+                                    None,
+                                    Some(hv),
+                                )
+                            } else {
+                                params.helm_image.clone()
+                            }
+                        } else {
+                            params.helm_image.clone()
+                        }
                     } else if let Some(ref prof_helm) = env_ctx.profile.helm_image {
                         prof_helm.clone()
                     } else {
@@ -2407,6 +2659,7 @@ impl PipelineRunner {
                             masker,
                             &env_ctx,
                             &raw_helm_image,
+                            None,
                             None,
                             None,
                         )
@@ -2439,29 +2692,48 @@ impl PipelineRunner {
                         credential_id,
                         namespace,
                     } => {
-                        if credential_id.is_some() && params.workspace_host_path.is_some() {
-                            return Err(anyhow::anyhow!(
-                                "External Kubernetes environment '{}' cannot mount local workspace hostPath for helm_deploy",
-                                name.as_deref().unwrap_or("kubernetes")
-                            ));
-                        }
                         if let Some(ext_ns) = namespace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                             params.build_namespace = ext_ns.to_string();
                         }
                         let ext_kube;
                         let kube = if let Some(ref cid) = credential_id {
                             log.append(&format!(
-                                "[helm_deploy] execution environment: external kubernetes {}\n",
+                                "[helm_deploy] execution cluster: external kubernetes {}\n",
                                 name.as_deref().unwrap_or(cid)
                             ));
                             ext_kube = self.load_kube_client_by_credential_id(build_id, project_id, masker, cid).await?;
                             &ext_kube
                         } else {
-                            log.append("[helm_deploy] execution environment: temporary kubernetes pod\n");
+                            log.append("[helm_deploy] execution cluster: temporary kubernetes pod\n");
                             self.kube.as_ref().ok_or_else(|| {
                                 anyhow::anyhow!("Kubernetes client not available for helm_deploy")
                             })?
                         };
+                        if needs_workspace {
+                            let wm = self
+                                .resolve_build_workspace_mount(
+                                    build_id,
+                                    project_id,
+                                    masker,
+                                    kube,
+                                    &params.build_namespace,
+                                    name.as_deref().or(requested),
+                                    &work_dir,
+                                    credential_id.is_some(),
+                                    &run_settings,
+                                    log,
+                                )
+                                .await?;
+                            params.node_name = match &wm {
+                                Some(crate::workspace::KubeWorkspaceMount::HostPath { node_name, .. }) => node_name.clone(),
+                                _ => None,
+                            };
+                            params.workspace_host_path = match &wm {
+                                Some(crate::workspace::KubeWorkspaceMount::HostPath { host_path, .. }) => Some(host_path.clone()),
+                                _ => None,
+                            };
+                            params.workspace_mount = wm;
+                        }
                         let mut ephemeral_pull_secret: Option<String> = None;
                         if helm_res_opt.as_ref().is_some_and(|r| r.auth.is_some()) {
                             let include_env = !matches!(
@@ -2469,12 +2741,13 @@ impl PipelineRunner {
                                 Some(crate::clients::docker::ImageAuthPolicy::LocalOnly)
                             );
                             if let Some(sec) = self
-                                .create_ephemeral_registry_secret(
+                                .create_ephemeral_registry_secret_with_reg(
                                     build_id,
                                     project_id,
                                     masker,
                                     kube,
                                     &params.build_namespace,
+                                    None,
                                     None,
                                     name.as_deref().or(requested),
                                     &params.helm_image,
@@ -2502,6 +2775,12 @@ impl PipelineRunner {
                     crate::clients::docker::RuntimeChoice::LocalDocker
                     | crate::clients::docker::RuntimeChoice::RemoteDocker { .. } => unreachable!(),
                     crate::clients::docker::RuntimeChoice::Host => {
+                        if let Some(ref files) = platform_chart_files {
+                            let rel = materialize_helm_chart(&work_dir, params.chart.as_deref().unwrap_or("chart"), files)?;
+                            params.chart = Some(rel);
+                            params.chart_files = None;
+                            params.workspace_host_path = Some(work_dir);
+                        }
                         log.append("[helm_deploy] execution environment: host helm cli\n");
                         steps::helm_deploy::execute_on_host(&params, log).await?;
                     }
@@ -2804,93 +3083,225 @@ impl PipelineRunner {
         Ok((name, cred_type, data))
     }
 
-    /// 加载执行环境的 `image_profile` 与关联镜像仓库（含默认仓库及多仓关联表），复用同一查询避免重复解密
+    /// 加载平台工具链基线（DB `platform_settings`）并与 `self.executor_config` 合并
+    async fn load_effective_toolchain(&self) -> (ExecutorConfig, ToolchainBaseline) {
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT value FROM platform_settings WHERE setting_key = 'toolchain_baseline'",
+        )
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        let baseline: ToolchainBaseline = row
+            .and_then(|(v,)| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        let effective = self.executor_config.apply_toolchain_baseline(&baseline);
+        (effective, baseline)
+    }
+
+    async fn cleanup_build_remote_workspaces(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        build_success: bool,
+        run_settings: &PipelineRunSettings,
+    ) {
+        let pvcs: Vec<(String, String)> = run_settings
+            .cleanup_pvcs
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for (ns, pvc_name) in pvcs {
+            if let Some(ref kube) = self.kube {
+                let _ = kube.delete_pvc(&ns, &pvc_name).await;
+            }
+        }
+        let s3_items: Vec<(crate::workspace::ObjectStoreWorkspaceConfig, String)> = run_settings
+            .cleanup_s3_keys
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default();
+        for (cfg, obj_key) in s3_items {
+            if !build_success && cfg.retain_on_failure_hours > 0 {
+                continue;
+            }
+            if let Ok(client) = self
+                .build_s3_client_from_cfg(build_id, project_id, masker, &cfg)
+                .await
+            {
+                let _ = client.delete_object(&obj_key).await;
+            }
+        }
+    }
+
+    async fn build_s3_client_from_cfg(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        cfg: &crate::workspace::ObjectStoreWorkspaceConfig,
+    ) -> anyhow::Result<crate::workspace::S3Client> {
+        let cid = cfg
+            .credential_id
+            .ok_or_else(|| anyhow::anyhow!("object_store workspace_config missing credential_id"))?;
+        let (_name, _ctype, data) = self
+            .resolve_credential_by_id(build_id, project_id, cid, masker)
+            .await?;
+        let access_key = data["access_key"]
+            .as_str()
+            .or_else(|| data["username"].as_str())
+            .or_else(|| data["ACCESS_KEY"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("object_store credential missing access_key"))?
+            .to_string();
+        let secret_key = data["secret_key"]
+            .as_str()
+            .or_else(|| data["password"].as_str())
+            .or_else(|| data["SECRET_KEY"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("object_store credential missing secret_key"))?
+            .to_string();
+        crate::workspace::S3Client::new(crate::workspace::S3ClientConfig {
+            endpoint: cfg.endpoint.clone(),
+            region: cfg.region.clone(),
+            bucket: cfg.bucket.clone(),
+            access_key,
+            secret_key,
+            force_path_style: cfg.force_path_style,
+            tls_verify: cfg.tls_verify,
+            ca_cert: (!cfg.ca_cert.trim().is_empty()).then(|| cfg.ca_cert.clone()),
+        })
+    }
+
+    /// 加载容器集群的 `image_profile` 与关联制品仓库（按 tier 严格筛选，支持匿名仓并合并全局工具链基线）
     async fn load_env_image_context(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
+        tier: &str,
         env_name: Option<&str>,
+        baseline: &ToolchainBaseline,
     ) -> anyhow::Result<EnvImageContext> {
         let env_row: Option<(Uuid, Option<Uuid>, serde_json::Value)> = if let Some(name) = env_name.map(str::trim).filter(|s| !s.is_empty()) {
             sqlx::query_as(
-                "SELECT id, default_registry_credential_id, image_profile FROM execution_environments WHERE name = $1 LIMIT 1",
+                "SELECT id, default_registry_id, image_profile FROM container_clusters WHERE name = $1 LIMIT 1",
             )
             .bind(name)
             .fetch_optional(&self.db)
             .await?
+        } else if tier == "k8s" {
+            sqlx::query_as(
+                "SELECT id, default_registry_id, image_profile FROM container_clusters \
+                 WHERE kind IN ('in_cluster_kubernetes', 'kubernetes') AND is_default = true AND enabled = true \
+                   AND 'build_runner' = ANY(roles) \
+                 ORDER BY (kind = 'in_cluster_kubernetes') DESC LIMIT 1",
+            )
+            .fetch_optional(&self.db)
+            .await?
         } else {
             sqlx::query_as(
-                "SELECT id, default_registry_credential_id, image_profile FROM execution_environments WHERE is_default = true AND enabled = true LIMIT 1",
+                "SELECT id, default_registry_id, image_profile FROM container_clusters \
+                 WHERE kind = 'docker_host' AND is_default = true AND enabled = true \
+                   AND 'build_runner' = ANY(roles) \
+                 LIMIT 1",
             )
             .fetch_optional(&self.db)
             .await?
         };
-        let Some((env_id, default_reg_id, raw_profile)) = env_row else {
-            return Ok(EnvImageContext::default());
+        let (mut profile, has_explicit_pull_policy, cluster_id, default_reg_id) = match env_row {
+            Some((id, def_reg, raw_prof)) => {
+                let (p, exp) = image_profile_to_plan(&raw_prof);
+                (p, exp, Some(id), def_reg)
+            }
+            None => (crate::clients::docker::ImageProfilePlan::default(), false, None, None),
         };
-
-        let (profile, has_explicit_pull_policy) = image_profile_to_plan(&raw_profile);
-        let bound_rows: Vec<(Uuid, Option<String>, i32)> = sqlx::query_as(
-            "SELECT credential_id, NULLIF(repo_prefix, ''), priority FROM execution_environment_registries WHERE environment_id = $1 ORDER BY priority ASC, created_at ASC",
-        )
-        .bind(env_id)
-        .fetch_all(&self.db)
-        .await?;
-
-        let mut ordered_ids: Vec<(Uuid, Option<String>, i32, bool)> = Vec::new();
-        for (cid, row_prefix, prio) in bound_rows {
-            let is_def = default_reg_id == Some(cid);
-            if !ordered_ids.iter().any(|(id, _, _, _)| *id == cid) {
-                ordered_ids.push((cid, row_prefix, prio, is_def));
-            }
-        }
-        if let Some(def_id) = default_reg_id {
-            if !ordered_ids.iter().any(|(id, _, _, _)| *id == def_id) {
-                ordered_ids.push((def_id, None, 100, true));
-            }
-        }
+        profile.merge_global_baseline(
+            &baseline.global_registry_mirrors,
+            &baseline.global_image_aliases,
+            &baseline.helm_images,
+        );
 
         let mut registries = Vec::new();
-        for (cid, row_prefix, priority, is_default) in ordered_ids {
-            let Ok((cred_name, _ctype, data)) = self
-                .resolve_credential_by_id(build_id, project_id, cid, masker)
-                .await
-            else {
-                continue;
-            };
-            let Some(registry) = data["registry"]
-                .as_str()
-                .map(crate::clients::docker::normalize_registry_host_token)
-                .filter(|s| !s.is_empty())
-            else {
-                continue;
-            };
-            let repo_prefix = row_prefix
-                .map(|s| s.trim_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    data["repo_prefix"]
+        if let Some(cid) = cluster_id {
+            let bound_rows: Vec<(Uuid, Option<String>, i32)> = sqlx::query_as(
+                "SELECT registry_id, NULLIF(repo_prefix, ''), priority FROM container_cluster_registries WHERE cluster_id = $1 ORDER BY priority ASC, created_at ASC",
+            )
+            .bind(cid)
+            .fetch_all(&self.db)
+            .await?;
+
+            let mut ordered_ids: Vec<(Uuid, Option<String>, i32, bool)> = Vec::new();
+            for (rid, row_prefix, prio) in bound_rows {
+                let is_def = default_reg_id == Some(rid);
+                if !ordered_ids.iter().any(|(id, _, _, _)| *id == rid) {
+                    ordered_ids.push((rid, row_prefix, prio, is_def));
+                }
+            }
+            if let Some(def_id) = default_reg_id {
+                if !ordered_ids.iter().any(|(id, _, _, _)| *id == def_id) {
+                    ordered_ids.push((def_id, None, 100, true));
+                }
+            }
+
+            for (rid, row_prefix, priority, is_default) in ordered_ids {
+                let row: Option<(String, String, String, Option<Uuid>, bool, Option<String>, String, Option<Uuid>)> = sqlx::query_as(
+                    "SELECT name, kind, endpoint, credential_id, tls_verify, ca_cert, scope, project_id \
+                     FROM artifact_registries WHERE id = $1",
+                )
+                .bind(rid)
+                .fetch_optional(&self.db)
+                .await?;
+                let Some((reg_name, reg_kind, endpoint, cred_id_opt, tls_verify, ca_cert, reg_scope, reg_proj_id)) = row else {
+                    continue;
+                };
+                if reg_kind != "oci" {
+                    continue;
+                }
+                if reg_scope != "global" && (project_id.is_none() || reg_proj_id != project_id) {
+                    continue;
+                }
+                let registry = crate::clients::docker::normalize_registry_host_token(&endpoint);
+                if registry.is_empty() {
+                    continue;
+                }
+                let (username, password, cred_name) = if let Some(cred_id) = cred_id_opt {
+                    let Ok((cname, _ctype, data)) = self
+                        .resolve_credential_by_id(build_id, project_id, cred_id, masker)
+                        .await
+                    else {
+                        continue;
+                    };
+                    let u = data["username"].as_str().unwrap_or("").trim().to_string();
+                    let p = data["password"]
                         .as_str()
-                        .map(|s| s.trim().trim_matches('/').to_string())
-                        .filter(|s| !s.is_empty())
+                        .or_else(|| data["token"].as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    (u, p, cname)
+                } else {
+                    (String::new(), String::new(), reg_name.clone())
+                };
+                let repo_prefix = row_prefix
+                    .map(|s| s.trim_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
+                registries.push(EnvRegistryCredentialRow {
+                    registry_id: rid,
+                    registry_name: reg_name,
+                    credential_name: cred_name,
+                    registry,
+                    repo_prefix,
+                    priority,
+                    username,
+                    password,
+                    tls_verify,
+                    ca_cert,
+                    is_default,
                 });
-            let username = data["username"].as_str().unwrap_or("").trim().to_string();
-            let password = data["password"]
-                .as_str()
-                .or_else(|| data["token"].as_str())
-                .unwrap_or("")
-                .to_string();
-            registries.push(EnvRegistryCredentialRow {
-                credential_id: cid,
-                credential_name: cred_name,
-                registry,
-                repo_prefix,
-                priority,
-                username,
-                password,
-                is_default,
-            });
+            }
         }
 
         Ok(EnvImageContext {
@@ -2900,7 +3311,69 @@ impl PipelineRunner {
         })
     }
 
-    /// 加载执行环境绑定的全部镜像仓库凭证（含默认镜像仓与多仓关联表），用于按 `(registry_host, repo_prefix)` 自动匹配
+    async fn resolve_artifact_registry(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        registry_name: &str,
+    ) -> anyhow::Result<ResolvedArtifactRegistry> {
+        let name = registry_name.trim();
+        let row: Option<(Uuid, String, String, String, Option<Uuid>, bool, Option<String>, String, Option<Uuid>)> =
+            if let Some(pid) = project_id {
+                sqlx::query_as(
+                    "SELECT id, kind, endpoint, default_namespace, credential_id, tls_verify, ca_cert, scope, project_id \
+                     FROM artifact_registries \
+                     WHERE name = $1 AND ((scope = 'project' AND project_id = $2) OR scope = 'global') \
+                     ORDER BY (scope = 'project') DESC LIMIT 1",
+                )
+                .bind(name)
+                .bind(pid)
+                .fetch_optional(&self.db)
+                .await?
+            } else {
+                sqlx::query_as(
+                    "SELECT id, kind, endpoint, default_namespace, credential_id, tls_verify, ca_cert, scope, project_id \
+                     FROM artifact_registries \
+                     WHERE name = $1 AND scope = 'global' LIMIT 1",
+                )
+                .bind(name)
+                .fetch_optional(&self.db)
+                .await?
+            };
+        let Some((_id, kind, endpoint, default_namespace, cred_id_opt, tls_verify, ca_cert, _scope, _pid)) = row else {
+            anyhow::bail!("Artifact registry '{name}' not found or not accessible");
+        };
+        let auth = if let Some(cid) = cred_id_opt {
+            let (_cname, _ctype, data) = self
+                .resolve_credential_by_id(build_id, project_id, cid, masker)
+                .await?;
+            let user = data["username"].as_str().unwrap_or("").trim().to_string();
+            let pass = data["password"]
+                .as_str()
+                .or_else(|| data["token"].as_str())
+                .unwrap_or("")
+                .to_string();
+            if user.is_empty() || pass.is_empty() {
+                None
+            } else {
+                let host = crate::clients::docker::normalize_registry_host_token(&endpoint);
+                Some((host, user, pass))
+            }
+        } else {
+            None
+        };
+        Ok(ResolvedArtifactRegistry {
+            name: name.to_string(),
+            kind,
+            endpoint,
+            default_namespace,
+            tls_verify,
+            ca_cert,
+            auth,
+        })
+    }
+
     async fn load_env_bound_registries(
         &self,
         build_id: Uuid,
@@ -2908,13 +3381,14 @@ impl PipelineRunner {
         masker: &SecretMasker,
         env_name: Option<&str>,
     ) -> anyhow::Result<Vec<(String, Option<String>, String, String, bool)>> {
+        let (_, baseline) = self.load_effective_toolchain().await;
         let ctx = self
-            .load_env_image_context(build_id, project_id, masker, env_name)
+            .load_env_image_context(build_id, project_id, masker, "k8s", env_name, &baseline)
             .await?;
         Ok(ctx.legacy_tuples())
     }
 
-    /// 解析单个步骤镜像的有效引用（Alias/Mirror 重写、显式凭证冲突保护、pull_policy 与鉴权信息）
+    /// 解析单个步骤镜像的有效引用（支持显式 artifact_registry > 显式 credential > 环境绑定仓库）
     async fn resolve_step_image(
         &self,
         build_id: Uuid,
@@ -2922,10 +3396,19 @@ impl PipelineRunner {
         masker: &SecretMasker,
         env_ctx: &EnvImageContext,
         raw_image: &str,
+        explicit_registry: Option<&ResolvedArtifactRegistry>,
         explicit_cred: Option<&str>,
         step_pull_policy: Option<&str>,
     ) -> anyhow::Result<StepImageResolution> {
-        let loaded_explicit = if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
+        let loaded_explicit = if let Some(reg_res) = explicit_registry {
+            let host = Some(crate::clients::docker::normalize_registry_host_token(&reg_res.endpoint));
+            let (u, p) = reg_res
+                .auth
+                .as_ref()
+                .map(|(_, u, p)| (u.clone(), p.clone()))
+                .unwrap_or_default();
+            Some((reg_res.name.clone(), host, u, p))
+        } else if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
             self.load_registry_login_with_host(build_id, project_id, masker, cred_name)
                 .await?
                 .map(|(host, username, password)| (cred_name.to_string(), host, username, password))
@@ -2946,11 +3429,9 @@ impl PipelineRunner {
         .map_err(|err| anyhow::anyhow!(err))?;
 
         let auth = match &resolved.auth {
-            crate::clients::docker::ResolvedAuth::StepExplicit { registry_host, .. } => {
-                loaded_explicit.map(|(_, _, username, password)| {
-                    (registry_host.clone(), username, password)
-                })
-            }
+            crate::clients::docker::ResolvedAuth::StepExplicit { registry_host, .. } => loaded_explicit
+                .filter(|(_, _, u, p)| !u.is_empty() && !p.is_empty())
+                .map(|(_, _, username, password)| (registry_host.clone(), username, password)),
             crate::clients::docker::ResolvedAuth::EnvBinding {
                 credential_id,
                 is_anonymous: false,
@@ -2958,7 +3439,7 @@ impl PipelineRunner {
             } => env_ctx
                 .registries
                 .iter()
-                .find(|r| r.credential_id.to_string() == *credential_id)
+                .find(|r| r.registry_id.to_string() == *credential_id)
                 .filter(|r| !r.username.is_empty() && !r.password.is_empty())
                 .map(|r| (r.registry.clone(), r.username.clone(), r.password.clone())),
             crate::clients::docker::ResolvedAuth::EnvBinding { is_anonymous: true, .. }
@@ -3059,11 +3540,12 @@ impl PipelineRunner {
         }
     }
 
-    async fn collect_merged_registry_entries(
+    async fn collect_merged_registry_entries_with_reg(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
+        explicit_reg: Option<&ResolvedArtifactRegistry>,
         explicit_cred: Option<&str>,
         env_name: Option<&str>,
         destination: &str,
@@ -3072,8 +3554,14 @@ impl PipelineRunner {
         let mut entries: Vec<(String, String, String)> = Vec::new();
         let mut seen_hosts: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-        // 1. 步骤显式凭证优先
-        if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(reg_res) = explicit_reg {
+            if let Some((host, username, password)) = &reg_res.auth {
+                let key = host.to_ascii_lowercase();
+                if seen_hosts.insert(key) {
+                    entries.push((host.clone(), username.clone(), password.clone()));
+                }
+            }
+        } else if let Some(cred_name) = explicit_cred.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some((host, username, password)) = self
                 .load_registry_login_with_host(build_id, project_id, masker, cred_name)
                 .await?
@@ -3088,7 +3576,6 @@ impl PipelineRunner {
             }
         }
 
-        // 2. 按需合并执行环境绑定的所有镜像仓库（多仓库联合拉取/推送）
         if include_env_bindings {
             let bindings = self
                 .load_env_bound_registries(build_id, project_id, masker, env_name)
@@ -3104,24 +3591,25 @@ impl PipelineRunner {
         Ok(entries)
     }
 
-    /// 创建单步隔离的临时多仓库 `dockerconfigjson` Secret（按 build_id + 随机后缀命名，步骤结束立即清理）
-    async fn create_ephemeral_registry_secret(
+    async fn create_ephemeral_registry_secret_with_reg(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
         kube: &KubeClient,
         namespace: &str,
+        explicit_reg: Option<&ResolvedArtifactRegistry>,
         explicit_cred: Option<&str>,
         env_name: Option<&str>,
         destination: &str,
         include_env_bindings: bool,
     ) -> anyhow::Result<Option<String>> {
         let entries = self
-            .collect_merged_registry_entries(
+            .collect_merged_registry_entries_with_reg(
                 build_id,
                 project_id,
                 masker,
+                explicit_reg,
                 explicit_cred,
                 env_name,
                 destination,
@@ -3144,48 +3632,42 @@ impl PipelineRunner {
             &docker_config,
         )
         .await?;
-
-        info!(
-            namespace,
-            secret_name,
-            registry_count = entries.len(),
-            "Ephemeral shell dockerconfigjson secret created"
-        );
         Ok(Some(secret_name))
     }
 
-    /// 合并显式凭证与目标执行环境绑定的镜像仓库，在目标命名空间创建多仓库 `dockerconfigjson` Secret
-    async fn create_merged_registry_secret(
+    async fn create_merged_registry_secret_with_reg(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
         kube: &KubeClient,
         namespace: &str,
+        explicit_reg: Option<&ResolvedArtifactRegistry>,
         explicit_cred: Option<&str>,
         env_name: Option<&str>,
         destination: &str,
         include_env_bindings: bool,
     ) -> anyhow::Result<Option<String>> {
         let entries = self
-            .collect_merged_registry_entries(
+            .collect_merged_registry_entries_with_reg(
                 build_id,
                 project_id,
                 masker,
+                explicit_reg,
                 explicit_cred,
                 env_name,
                 destination,
                 include_env_bindings,
             )
             .await?;
-
         if entries.is_empty() {
             return Ok(None);
         }
 
         let docker_config = steps::kaniko_build::generate_multi_registry_docker_config(&entries);
-        let suffix = explicit_cred
-            .filter(|s| !s.trim().is_empty())
+        let suffix = explicit_reg
+            .map(|r| r.name.as_str())
+            .or_else(|| explicit_cred.filter(|s| !s.trim().is_empty()))
             .or(env_name)
             .unwrap_or("default")
             .chars()
@@ -3205,13 +3687,6 @@ impl PipelineRunner {
             &docker_config,
         )
         .await?;
-
-        info!(
-            namespace,
-            secret_name,
-            registry_count = entries.len(),
-            "Merged registry dockerconfigjson secret created/updated in K8s"
-        );
         Ok(Some(secret_name))
     }
 
@@ -3267,66 +3742,85 @@ impl PipelineRunner {
     async fn load_execution_environments(
         &self,
     ) -> anyhow::Result<Vec<crate::clients::docker::ExecutionEnvironment>> {
-        let rows: Vec<(
-            String,
-            String,
-            Option<String>,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            bool,
-            bool,
-        )> = sqlx::query_as(
-            "SELECT name, kind, docker_host, auth_mode, runtime_adapter, \
-                    last_test_details->>'recommended_adapter' AS recommended_adapter, \
-                    credential_id::text, k8s_namespace, enabled, is_default \
-             FROM execution_environments",
+        #[derive(sqlx::FromRow)]
+        struct ClusterEnvRow {
+            name: String,
+            kind: String,
+            docker_host: Option<String>,
+            auth_mode: String,
+            runtime_adapter: String,
+            recommended_adapter: Option<String>,
+            credential_id: Option<String>,
+            ssh_host_id: Option<String>,
+            k8s_namespace: Option<String>,
+            roles: Vec<String>,
+            allowed_namespaces: Vec<String>,
+            workspace_mode: String,
+            enabled: bool,
+            is_default: bool,
+            sh_addr: Option<String>,
+            sh_port: Option<i32>,
+            sh_user: Option<String>,
+            sh_cred_id: Option<String>,
+        }
+
+        let rows: Vec<ClusterEnvRow> = sqlx::query_as(
+            "SELECT cc.name, cc.kind, cc.docker_host, cc.auth_mode, cc.runtime_adapter, \
+                    cc.last_test_details->>'recommended_adapter' AS recommended_adapter, \
+                    cc.credential_id::text, cc.ssh_host_id::text, cc.k8s_namespace, \
+                    cc.roles, cc.allowed_namespaces, cc.workspace_mode, cc.enabled, cc.is_default, \
+                    sh.address AS sh_addr, sh.port AS sh_port, sh.username AS sh_user, \
+                    sh.credential_id::text AS sh_cred_id \
+             FROM container_clusters cc \
+             LEFT JOIN ssh_hosts sh ON sh.id = cc.ssh_host_id",
         )
         .fetch_all(&self.db)
         .await
-        .map_err(|err| anyhow::anyhow!("failed to load execution environments: {err}"))?;
+        .map_err(|err| anyhow::anyhow!("failed to load container clusters: {err}"))?;
 
         rows.into_iter()
-            .map(
-                |(
-                    name,
+            .map(|row| {
+                let kind = crate::clients::docker::parse_kind(&row.kind)
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                let auth_mode_parsed = crate::clients::docker::parse_auth_mode(&row.auth_mode)
+                    .map_err(|err| anyhow::anyhow!(err))?;
+                let runtime_adapter =
+                    crate::clients::docker::parse_runtime_adapter(&row.runtime_adapter)
+                        .unwrap_or_default();
+                let recommended_adapter = row
+                    .recommended_adapter
+                    .as_deref()
+                    .and_then(|r| crate::clients::docker::parse_runtime_adapter(r).ok())
+                    .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto);
+
+                let (eff_host, eff_cred) = if auth_mode_parsed == crate::clients::docker::DockerAuthMode::SshHost {
+                    let addr = row.sh_addr.ok_or_else(|| {
+                        anyhow::anyhow!("cluster '{}' ssh_host_id missing host row", row.name)
+                    })?;
+                    let user = row.sh_user.unwrap_or_else(|| "root".to_string());
+                    let port = row.sh_port.unwrap_or(22);
+                    (Some(format!("ssh://{user}@{addr}:{port}")), row.sh_cred_id)
+                } else {
+                    (row.docker_host, row.credential_id)
+                };
+
+                Ok(crate::clients::docker::ExecutionEnvironment {
+                    name: row.name,
                     kind,
-                    docker_host,
-                    auth_mode,
-                    runtime_adapter_raw,
-                    recommended_raw,
-                    credential_id,
-                    k8s_namespace,
-                    enabled,
-                    is_default,
-                )| {
-                    let kind = crate::clients::docker::parse_kind(&kind)
-                        .map_err(|err| anyhow::anyhow!(err))?;
-                    let auth_mode = crate::clients::docker::parse_auth_mode(&auth_mode)
-                        .map_err(|err| anyhow::anyhow!(err))?;
-                    let runtime_adapter =
-                        crate::clients::docker::parse_runtime_adapter(&runtime_adapter_raw)
-                            .unwrap_or_default();
-                    let recommended_adapter = recommended_raw
-                        .as_deref()
-                        .and_then(|r| crate::clients::docker::parse_runtime_adapter(r).ok())
-                        .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto);
-                    Ok(crate::clients::docker::ExecutionEnvironment {
-                        name,
-                        kind,
-                        docker_host,
-                        auth_mode,
-                        runtime_adapter,
-                        recommended_adapter,
-                        credential_id,
-                        k8s_namespace,
-                        enabled,
-                        is_default,
-                    })
-                },
-            )
+                    docker_host: eff_host,
+                    auth_mode: auth_mode_parsed,
+                    runtime_adapter,
+                    recommended_adapter,
+                    credential_id: eff_cred,
+                    ssh_host_id: row.ssh_host_id,
+                    k8s_namespace: row.k8s_namespace,
+                    roles: row.roles,
+                    allowed_namespaces: row.allowed_namespaces,
+                    workspace_mode: row.workspace_mode,
+                    enabled: row.enabled,
+                    is_default: row.is_default,
+                })
+            })
             .collect()
     }
 
@@ -3346,64 +3840,66 @@ impl PipelineRunner {
         if let crate::clients::docker::RuntimeChoice::RemoteDocker {
             name,
             docker_host,
-            auth_mode: crate::clients::docker::DockerAuthMode::Ssh,
+            auth_mode,
             runtime_adapter,
             ..
         } = choice
         {
-            let needs_cold_probe = registered
-                .iter()
-                .find(|env| env.name == *name)
-                .is_some_and(|env| {
-                    env.runtime_adapter == crate::clients::docker::RuntimeAdapter::Auto
-                        && env.recommended_adapter.is_none()
-                });
-            if needs_cold_probe {
-                let probe = crate::clients::docker::probe_remote_ssh_runtime(
-                    docker_host,
-                    auth_ctx.as_ref(),
-                    crate::clients::docker::RuntimeAdapter::Auto,
-                )
-                .await;
-                let detected_runtime = probe.diagnostics.detected_runtime.clone();
-                let details_json = serde_json::to_value(&probe.diagnostics).ok();
-                let _ = sqlx::query(
-                    "UPDATE execution_environments \
-                     SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
-                         detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
-                     WHERE name = $1",
-                )
-                .bind(name.as_str())
-                .bind(probe.ok)
-                .bind(&probe.message)
-                .bind(&detected_runtime)
-                .bind(&details_json)
-                .execute(&self.db)
-                .await;
-                if let Some(rec) = probe
-                    .diagnostics
-                    .effective_adapter
-                    .as_deref()
-                    .or(probe.diagnostics.recommended_adapter.as_deref())
-                    .and_then(|s| crate::clients::docker::parse_runtime_adapter(s).ok())
-                    .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto)
-                {
-                    *runtime_adapter = rec;
-                    log.append(&format!(
-                        "[runtime] auto-probed adapter={} for env '{}'\n",
-                        rec.as_str(),
-                        name
-                    ));
-                } else if !probe.ok {
-                    log.append(&format!("[runtime] preflight note: {}\n", probe.message));
+            if auth_mode.is_ssh() {
+                let needs_cold_probe = registered
+                    .iter()
+                    .find(|env| env.name == *name)
+                    .is_some_and(|env| {
+                        env.runtime_adapter == crate::clients::docker::RuntimeAdapter::Auto
+                            && env.recommended_adapter.is_none()
+                    });
+                if needs_cold_probe {
+                    let probe = crate::clients::docker::probe_remote_ssh_runtime(
+                        docker_host,
+                        auth_ctx.as_ref(),
+                        crate::clients::docker::RuntimeAdapter::Auto,
+                    )
+                    .await;
+                    let detected_runtime = probe.diagnostics.detected_runtime.clone();
+                    let details_json = serde_json::to_value(&probe.diagnostics).ok();
+                    let _ = sqlx::query(
+                        "UPDATE container_clusters \
+                         SET last_tested_at = now(), last_test_ok = $2, last_test_message = $3, \
+                             detected_runtime = COALESCE($4, detected_runtime), last_test_details = $5, updated_at = now() \
+                         WHERE name = $1",
+                    )
+                    .bind(name.as_str())
+                    .bind(probe.ok)
+                    .bind(&probe.message)
+                    .bind(&detected_runtime)
+                    .bind(&details_json)
+                    .execute(&self.db)
+                    .await;
+                    if let Some(rec) = probe
+                        .diagnostics
+                        .effective_adapter
+                        .as_deref()
+                        .or(probe.diagnostics.recommended_adapter.as_deref())
+                        .and_then(|s| crate::clients::docker::parse_runtime_adapter(s).ok())
+                        .filter(|a| *a != crate::clients::docker::RuntimeAdapter::Auto)
+                    {
+                        *runtime_adapter = rec;
+                        log.append(&format!(
+                            "[runtime] auto-probed adapter={} for cluster '{}'\n",
+                            rec.as_str(),
+                            name
+                        ));
+                    } else if !probe.ok {
+                        log.append(&format!("[runtime] preflight note: {}\n", probe.message));
+                    }
                 }
+                log.append(&format!(
+                    "[runtime] cluster={} adapter={} target={}\n",
+                    name,
+                    runtime_adapter.as_str(),
+                    crate::clients::docker::redact_docker_host(docker_host)
+                ));
             }
-            log.append(&format!(
-                "[runtime] env={} adapter={} target={}\n",
-                name,
-                runtime_adapter.as_str(),
-                crate::clients::docker::redact_docker_host(docker_host)
-            ));
         }
 
         Ok(auth_ctx)
@@ -3430,7 +3926,10 @@ impl PipelineRunner {
             } => (auth_mode, credential_id),
             _ => return Ok(None),
         };
-        if matches!(auth_mode, crate::clients::docker::DockerAuthMode::None) {
+        if matches!(
+            auth_mode,
+            crate::clients::docker::DockerAuthMode::None | crate::clients::docker::DockerAuthMode::Local
+        ) {
             return Ok(Some(crate::clients::docker::DockerAuthContext::from_material(
                 crate::clients::docker::DockerAuthMaterial::LocalConfig,
             )?));
@@ -3466,7 +3965,7 @@ impl PipelineRunner {
                     client_key,
                 }
             }
-            crate::clients::docker::DockerAuthMode::Ssh => {
+            crate::clients::docker::DockerAuthMode::Ssh | crate::clients::docker::DockerAuthMode::SshHost => {
                 let private_key = data["private_key"]
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("ssh_key credential '{cid}' missing private_key"))?
@@ -3477,7 +3976,9 @@ impl PipelineRunner {
                     passphrase,
                 }
             }
-            crate::clients::docker::DockerAuthMode::None => return Ok(None),
+            crate::clients::docker::DockerAuthMode::None | crate::clients::docker::DockerAuthMode::Local => {
+                return Ok(None)
+            }
         };
         Ok(Some(crate::clients::docker::DockerAuthContext::from_material(
             material,
@@ -3535,24 +4036,42 @@ impl PipelineRunner {
         Ok(row.map(|(url,)| url).filter(|url| !url.trim().is_empty()))
     }
 
+    async fn load_project_git_provider_tls(
+        &self,
+        build_id: Uuid,
+    ) -> anyhow::Result<Option<(Option<String>, bool)>> {
+        let row: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT gp.ca_cert, gp.tls_verify FROM builds b \
+             JOIN pipelines pl ON pl.id = b.pipeline_id \
+             JOIN projects p ON p.id = pl.project_id \
+             JOIN git_providers gp ON gp.id = p.git_provider_id \
+             WHERE b.id = $1",
+        )
+        .bind(build_id)
+        .fetch_optional(&self.db)
+        .await?;
+        Ok(row)
+    }
+
     async fn load_project_git_credential(
         &self,
         build_id: Uuid,
         project_id: Option<Uuid>,
         masker: &SecretMasker,
     ) -> anyhow::Result<Option<steps::git_clone::GitCredential>> {
-        let row: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT p.credential_id FROM builds b \
+        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+            "SELECT p.credential_id, gp.credential_id FROM builds b \
              JOIN pipelines pl ON pl.id = b.pipeline_id \
              JOIN projects p ON p.id = pl.project_id \
-             WHERE b.id = $1 AND p.credential_id IS NOT NULL",
+             LEFT JOIN git_providers gp ON gp.id = p.git_provider_id \
+             WHERE b.id = $1",
         )
         .bind(build_id)
         .fetch_optional(&self.db)
         .await
         .map_err(|err| anyhow::anyhow!("failed to load project git credential: {err}"))?;
 
-        let Some((cred_id,)) = row else {
+        let Some(cred_id) = row.and_then(|(pc, gpc)| pc.or(gpc)) else {
             return Ok(None);
         };
         let (_name, cred_type, data) = self
@@ -3571,6 +4090,7 @@ impl PipelineRunner {
             username,
             token,
             private_key,
+            ..Default::default()
         }))
     }
 
@@ -3602,21 +4122,46 @@ impl PipelineRunner {
                 cred_name
             ));
         }
-        Ok(steps::git_clone::GitCredential { username, token, private_key })
+        Ok(steps::git_clone::GitCredential {
+            username,
+            token,
+            private_key,
+            ..Default::default()
+        })
     }
 
-    /// 从 DB 加载平台托管的 Helm Chart 模板文件集
+    /// 从 DB 加载平台托管的 Helm Chart 模板文件集（支持按 `version` 查询 `helm_chart_versions`）
     async fn load_helm_chart_files(
         &self,
         chart_name: &str,
-    ) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
-        let row: Option<(serde_json::Value,)> =
-            sqlx::query_as("SELECT files FROM helm_charts WHERE name = $1")
+        version: Option<&str>,
+    ) -> anyhow::Result<(std::collections::BTreeMap<String, String>, Option<String>)> {
+        if let Some(ver) = version.map(str::trim).filter(|s| !s.is_empty()) {
+            let ver_row: Option<(serde_json::Value,)> = sqlx::query_as(
+                "SELECT hcv.files FROM helm_chart_versions hcv \
+                 JOIN helm_charts hc ON hc.id = hcv.chart_id \
+                 WHERE hc.name = $1 AND hcv.version = $2",
+            )
+            .bind(chart_name)
+            .bind(ver)
+            .fetch_optional(&self.db)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to load platform helm chart '{chart_name}@{ver}': {e}"))?;
+            let Some((files_json,)) = ver_row else {
+                anyhow::bail!("Platform Helm chart '{chart_name}' version '{ver}' not found");
+            };
+            let files = serde_json::from_value(files_json)
+                .map_err(|e| anyhow::anyhow!("Invalid files JSON in helm chart '{chart_name}@{ver}': {e}"))?;
+            return Ok((files, Some(ver.to_string())));
+        }
+
+        let row: Option<(String, serde_json::Value)> =
+            sqlx::query_as("SELECT version, files FROM helm_charts WHERE name = $1")
                 .bind(chart_name)
                 .fetch_optional(&self.db)
                 .await
                 .map_err(|e| anyhow::anyhow!("Failed to load platform helm chart '{}': {}", chart_name, e))?;
-        let Some((files_json,)) = row else {
+        let Some((active_ver, files_json)) = row else {
             return Err(anyhow::anyhow!(
                 "Platform Helm chart template '{}' not found",
                 chart_name
@@ -3624,7 +4169,521 @@ impl PipelineRunner {
         };
         let files: std::collections::BTreeMap<String, String> = serde_json::from_value(files_json)
             .map_err(|e| anyhow::anyhow!("Invalid files JSON in helm chart '{}': {}", chart_name, e))?;
-        Ok(files)
+        Ok((files, Some(active_ver)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_target_k8s_client(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        target_cluster: Option<&str>,
+        kubeconfig_cred: Option<&str>,
+        build_cluster: Option<&str>,
+        target_namespace: Option<&str>,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<(Option<KubeClient>, Option<String>)> {
+        if let Some(tc_name) = target_cluster.map(str::trim).filter(|s| !s.is_empty()) {
+            let row: Option<(String, Option<Uuid>, Vec<String>, Vec<String>, Option<String>, bool, String, Option<Uuid>)> = sqlx::query_as(
+                "SELECT kind, credential_id, roles, allowed_namespaces, k8s_namespace, enabled, scope, project_id \
+                 FROM container_clusters WHERE name = $1 LIMIT 1",
+            )
+            .bind(tc_name)
+            .fetch_optional(&self.db)
+            .await?;
+            let Some((kind, cred_id, roles, allowed_ns, default_ns, enabled, scope, c_pid)) = row else {
+                anyhow::bail!("target_cluster '{tc_name}' not found");
+            };
+            if !enabled {
+                anyhow::bail!("target_cluster '{tc_name}' is disabled");
+            }
+            if scope != "global" && (project_id.is_none() || c_pid != project_id) {
+                anyhow::bail!("target_cluster '{tc_name}' is scoped to another project");
+            }
+            if !matches!(kind.as_str(), "in_cluster_kubernetes" | "kubernetes") {
+                anyhow::bail!("target_cluster '{tc_name}' must be a Kubernetes cluster (got '{kind}')");
+            }
+            if !roles.iter().any(|r| r == "deploy_target") {
+                anyhow::bail!("container cluster '{tc_name}' does not have 'deploy_target' role");
+            }
+            if let Some(ns) = target_namespace.map(str::trim).filter(|s| !s.is_empty()) {
+                if !allowed_ns.is_empty() && !allowed_ns.iter().any(|a| a == ns) {
+                    anyhow::bail!(
+                        "namespace '{ns}' is not in allowed_namespaces {:?} of cluster '{tc_name}'",
+                        allowed_ns
+                    );
+                }
+            }
+            log.append(&format!("[deploy] target_cluster: {tc_name} ({kind})\n"));
+            if kind == "in_cluster_kubernetes" {
+                return Ok((None, default_ns));
+            }
+            let cid = cred_id
+                .ok_or_else(|| anyhow::anyhow!("target_cluster '{tc_name}' missing kubeconfig credential"))?;
+            let client = self
+                .load_kube_client_by_credential_id(build_id, project_id, masker, &cid.to_string())
+                .await?;
+            return Ok((Some(client), default_ns));
+        }
+
+        if let Some(cred_name) = kubeconfig_cred.map(str::trim).filter(|s| !s.is_empty()) {
+            let kc_yaml = self
+                .load_kubeconfig_credential(build_id, project_id, masker, cred_name)
+                .await?;
+            log.append(&format!("[deploy] Using kubeconfig credential '{cred_name}'\n"));
+            return Ok((Some(KubeClient::from_kubeconfig_yaml(&kc_yaml).await?), None));
+        }
+
+        if let Some(bc_name) = build_cluster.map(str::trim).filter(|s| !s.is_empty()) {
+            let row: Option<(String, Option<Uuid>, Vec<String>, Vec<String>, Option<String>, bool)> = sqlx::query_as(
+                "SELECT kind, credential_id, roles, allowed_namespaces, k8s_namespace, enabled \
+                 FROM container_clusters WHERE name = $1 LIMIT 1",
+            )
+            .bind(bc_name)
+            .fetch_optional(&self.db)
+            .await?;
+            if let Some((kind, cred_id, roles, allowed_ns, default_ns, enabled)) = row {
+                if enabled
+                    && matches!(kind.as_str(), "in_cluster_kubernetes" | "kubernetes")
+                    && roles.iter().any(|r| r == "deploy_target")
+                {
+                    if let Some(ns) = target_namespace.map(str::trim).filter(|s| !s.is_empty()) {
+                        if !allowed_ns.is_empty() && !allowed_ns.iter().any(|a| a == ns) {
+                            anyhow::bail!(
+                                "namespace '{ns}' is not in allowed_namespaces {:?} of cluster '{bc_name}'",
+                                allowed_ns
+                            );
+                        }
+                    }
+                    if kind == "in_cluster_kubernetes" {
+                        return Ok((None, default_ns));
+                    }
+                    if let Some(cid) = cred_id {
+                        let client = self
+                            .load_kube_client_by_credential_id(build_id, project_id, masker, &cid.to_string())
+                            .await?;
+                        return Ok((Some(client), default_ns));
+                    }
+                }
+            }
+        }
+
+        Ok((None, None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_target_kubeconfig_yaml(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        target_cluster: Option<&str>,
+        kubeconfig_cred: Option<&str>,
+        build_cluster: Option<&str>,
+        target_namespace: Option<&str>,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<Option<String>> {
+        if let Some(tc_name) = target_cluster.map(str::trim).filter(|s| !s.is_empty()) {
+            let row: Option<(String, Option<Uuid>, Vec<String>, Vec<String>, bool, String, Option<Uuid>)> = sqlx::query_as(
+                "SELECT kind, credential_id, roles, allowed_namespaces, enabled, scope, project_id \
+                 FROM container_clusters WHERE name = $1 LIMIT 1",
+            )
+            .bind(tc_name)
+            .fetch_optional(&self.db)
+            .await?;
+            let Some((kind, cred_id, roles, allowed_ns, enabled, scope, c_pid)) = row else {
+                anyhow::bail!("target_cluster '{tc_name}' not found");
+            };
+            if !enabled {
+                anyhow::bail!("target_cluster '{tc_name}' is disabled");
+            }
+            if scope != "global" && (project_id.is_none() || c_pid != project_id) {
+                anyhow::bail!("target_cluster '{tc_name}' is scoped to another project");
+            }
+            if !matches!(kind.as_str(), "in_cluster_kubernetes" | "kubernetes") {
+                anyhow::bail!("target_cluster '{tc_name}' must be a Kubernetes cluster (got '{kind}')");
+            }
+            if !roles.iter().any(|r| r == "deploy_target") {
+                anyhow::bail!("container cluster '{tc_name}' does not have 'deploy_target' role");
+            }
+            if let Some(ns) = target_namespace.map(str::trim).filter(|s| !s.is_empty()) {
+                if !allowed_ns.is_empty() && !allowed_ns.iter().any(|a| a == ns) {
+                    anyhow::bail!(
+                        "namespace '{ns}' is not in allowed_namespaces {:?} of cluster '{tc_name}'",
+                        allowed_ns
+                    );
+                }
+            }
+            log.append(&format!("[helm_deploy] target_cluster: {tc_name} ({kind})\n"));
+            if kind == "in_cluster_kubernetes" {
+                return Ok(None);
+            }
+            let cid = cred_id
+                .ok_or_else(|| anyhow::anyhow!("target_cluster '{tc_name}' missing kubeconfig credential"))?;
+            let (_name, _ctype, data) = self
+                .resolve_credential_by_id(build_id, project_id, cid, masker)
+                .await?;
+            let content = data["content"]
+                .as_str()
+                .or_else(|| data["kubeconfig"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("target_cluster '{tc_name}' kubeconfig credential missing content"))?;
+            return Ok(Some(content.to_string()));
+        }
+
+        if let Some(cred_name) = kubeconfig_cred.map(str::trim).filter(|s| !s.is_empty()) {
+            return Ok(Some(
+                self.load_kubeconfig_credential(build_id, project_id, masker, cred_name)
+                    .await?,
+            ));
+        }
+
+        if let Some(bc_name) = build_cluster.map(str::trim).filter(|s| !s.is_empty()) {
+            let row: Option<(String, Option<Uuid>, Vec<String>, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT kind, credential_id, roles, allowed_namespaces, enabled \
+                 FROM container_clusters WHERE name = $1 LIMIT 1",
+            )
+            .bind(bc_name)
+            .fetch_optional(&self.db)
+            .await?;
+            if let Some((kind, cred_id, roles, allowed_ns, enabled)) = row {
+                if enabled
+                    && matches!(kind.as_str(), "in_cluster_kubernetes" | "kubernetes")
+                    && roles.iter().any(|r| r == "deploy_target")
+                {
+                    if let Some(ns) = target_namespace.map(str::trim).filter(|s| !s.is_empty()) {
+                        if !allowed_ns.is_empty() && !allowed_ns.iter().any(|a| a == ns) {
+                            anyhow::bail!(
+                                "namespace '{ns}' is not in allowed_namespaces {:?} of cluster '{bc_name}'",
+                                allowed_ns
+                            );
+                        }
+                    }
+                    if kind == "kubernetes" {
+                        if let Some(cid) = cred_id {
+                            let (_name, _ctype, data) = self
+                                .resolve_credential_by_id(build_id, project_id, cid, masker)
+                                .await?;
+                            if let Some(content) = data["content"]
+                                .as_str()
+                                .or_else(|| data["kubeconfig"].as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                return Ok(Some(content.to_string()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(None)
+    }
+
+    fn resolve_target_docker_cluster(
+        &self,
+        cluster_name: &str,
+        registered: &[crate::clients::docker::ExecutionEnvironment],
+    ) -> anyhow::Result<crate::clients::docker::RuntimeChoice> {
+        let name = cluster_name.trim();
+        let Some(env) = registered.iter().find(|e| e.name == name) else {
+            anyhow::bail!("target_cluster '{name}' not found");
+        };
+        if !env.enabled {
+            anyhow::bail!("target_cluster '{name}' is disabled");
+        }
+        if env.kind != crate::clients::docker::EnvKind::DockerHost {
+            anyhow::bail!("target_cluster '{name}' must be a docker_host cluster for container_deploy");
+        }
+        if !env.has_role("deploy_target") {
+            anyhow::bail!("container cluster '{name}' does not have 'deploy_target' role");
+        }
+        if env.auth_mode == crate::clients::docker::DockerAuthMode::Local {
+            return Ok(crate::clients::docker::RuntimeChoice::LocalDocker);
+        }
+        let docker_host = env
+            .docker_host
+            .clone()
+            .filter(|h| !h.trim().is_empty())
+            .ok_or_else(|| anyhow::anyhow!("docker_host cluster '{name}' missing endpoint"))?;
+        let runtime_adapter = crate::clients::docker::RuntimeAdapter::resolve_effective(
+            env.runtime_adapter,
+            env.recommended_adapter,
+            env.auth_mode,
+        );
+        Ok(crate::clients::docker::RuntimeChoice::RemoteDocker {
+            name: env.name.clone(),
+            docker_host,
+            auth_mode: env.auth_mode,
+            runtime_adapter,
+            credential_id: env.credential_id.clone(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_build_workspace_mount(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        kube: &KubeClient,
+        namespace: &str,
+        cluster_name: Option<&str>,
+        work_dir: &str,
+        is_external_k8s: bool,
+        run_settings: &PipelineRunSettings,
+        log: &mut LogCapture,
+    ) -> anyhow::Result<Option<crate::workspace::KubeWorkspaceMount>> {
+        let ws_row: Option<(String, serde_json::Value)> = if let Some(cname) = cluster_name.map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as("SELECT workspace_mode, workspace_config FROM container_clusters WHERE name = $1 LIMIT 1")
+                .bind(cname)
+                .fetch_optional(&self.db)
+                .await?
+        } else {
+            sqlx::query_as(
+                "SELECT workspace_mode, workspace_config FROM container_clusters \
+                 WHERE kind IN ('in_cluster_kubernetes', 'kubernetes') AND is_default = true AND enabled = true \
+                 ORDER BY (kind = 'in_cluster_kubernetes') DESC LIMIT 1",
+            )
+            .fetch_optional(&self.db)
+            .await?
+        };
+
+        let mode = match ws_row {
+            Some((m, cfg)) => crate::workspace::parse_workspace_mode(&m, &cfg)
+                .map_err(|e| anyhow::anyhow!(e))?,
+            None => crate::workspace::WorkspaceMode::LocalHostPath,
+        };
+
+        match mode {
+            crate::workspace::WorkspaceMode::LocalHostPath => {
+                if is_external_k8s {
+                    anyhow::bail!(
+                        "External Kubernetes cluster '{}' cannot mount local workspace hostPath; configure object_store or kube_pvc workspace_mode or disable workspace:true",
+                        cluster_name.unwrap_or("kubernetes")
+                    );
+                }
+                Ok(Some(crate::workspace::KubeWorkspaceMount::HostPath {
+                    host_path: work_dir.to_string(),
+                    node_name: pod_node_name(),
+                }))
+            }
+            crate::workspace::WorkspaceMode::ObjectStore(cfg) => {
+                let s3 = self
+                    .build_s3_client_from_cfg(build_id, project_id, masker, &cfg)
+                    .await?;
+                let obj_key = crate::workspace::build_workspace_object_key(&cfg.prefix, build_id);
+                let tar_bytes = tokio::task::spawn_blocking({
+                    let path = std::path::PathBuf::from(work_dir);
+                    move || crate::workspace::pack_directory_tar(&path)
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("workspace tar join failed: {e}"))??;
+                s3.put_object(&obj_key, tar_bytes).await?;
+                if let Ok(mut list) = run_settings.cleanup_s3_keys.lock() {
+                    list.push((cfg.clone(), obj_key.clone()));
+                }
+                let presigned = s3.presigned_get_url(&obj_key, 900)?;
+                let rand_s = &Uuid::new_v4().simple().to_string()[..6];
+                let sync_sec = format!("sunmao-ws-sync-{}-{rand_s}", &build_id.simple().to_string()[..8]);
+                log.append(&format!(
+                    "[workspace] uploaded build workspace to object_store ({}/{})\n",
+                    cfg.bucket, obj_key
+                ));
+                Ok(Some(crate::workspace::KubeWorkspaceMount::ObjectStoreInit {
+                    presigned_url: presigned,
+                    sync_image: if cfg.sync_image.trim().is_empty() {
+                        run_settings.executor_config.default_shell_image.clone()
+                    } else {
+                        cfg.sync_image.clone()
+                    },
+                    tls_verify: cfg.tls_verify,
+                    ca_cert: (!cfg.ca_cert.trim().is_empty()).then(|| cfg.ca_cert.clone()),
+                    secret_name: sync_sec,
+                }))
+            }
+            crate::workspace::WorkspaceMode::KubePvc(cfg) => {
+                if cfg.pvc_mode == "shared_static" {
+                    let claim = cfg.existing_pvc_name.trim();
+                    if claim.is_empty() {
+                        anyhow::bail!("kube_pvc shared_static mode requires existing_pvc_name");
+                    }
+                    let prefix = cfg.sub_path_prefix.trim().trim_matches('/');
+                    let sub_path = if prefix.is_empty() {
+                        build_id.to_string()
+                    } else {
+                        format!("{prefix}/{build_id}")
+                    };
+                    log.append(&format!(
+                        "[workspace] mounting shared PVC '{}' (subPath={})\n",
+                        claim, sub_path
+                    ));
+                    Ok(Some(crate::workspace::KubeWorkspaceMount::Pvc {
+                        claim_name: claim.to_string(),
+                        sub_path: Some(sub_path),
+                    }))
+                } else {
+                    let claim = format!("sunmao-ws-{}", &build_id.simple().to_string()[..8]);
+                    let sc = (!cfg.storage_class.trim().is_empty()).then(|| cfg.storage_class.as_str());
+                    kube.create_rwx_pvc(
+                        namespace,
+                        build_id,
+                        &claim,
+                        sc,
+                        &cfg.access_mode,
+                        &cfg.size,
+                    )
+                    .await?;
+                    if let Ok(mut list) = run_settings.cleanup_pvcs.lock() {
+                        if !list.iter().any(|(ns, p)| ns == namespace && p == &claim) {
+                            list.push((namespace.to_string(), claim.clone()));
+                        }
+                    }
+                    log.append(&format!(
+                        "[workspace] using dynamic RWX PVC '{}/{}'\n",
+                        namespace, claim
+                    ));
+                    Ok(Some(crate::workspace::KubeWorkspaceMount::Pvc {
+                        claim_name: claim,
+                        sub_path: None,
+                    }))
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn resolve_ssh_deploy_targets(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        host_group: Option<&str>,
+        host_names: &[String],
+        bare_cred: Option<&str>,
+        bare_user: Option<&str>,
+        bare_hosts: &[String],
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<Vec<steps::ssh_deploy::SshTargetHost>> {
+        let mut targets = Vec::new();
+        let mut seen_ids = std::collections::HashSet::new();
+
+        if let Some(group_name) = host_group.map(str::trim).filter(|s| !s.is_empty()) {
+            let grp: Option<(Uuid, String, Option<Uuid>)> = sqlx::query_as(
+                "SELECT id, scope, project_id FROM ssh_host_groups WHERE name = $1 \
+                 AND ((scope = 'project' AND $2::uuid IS NOT NULL AND project_id = $2) OR scope = 'global') \
+                 ORDER BY (scope = 'project') DESC LIMIT 1",
+            )
+            .bind(group_name)
+            .bind(project_id)
+            .fetch_optional(&self.db)
+            .await?;
+            let Some((gid, _scope, _pid)) = grp else {
+                anyhow::bail!("SSH host group '{group_name}' not found or not accessible");
+            };
+            let rows: Vec<(Uuid, String, String, i32, String, Uuid)> = sqlx::query_as(
+                "SELECT h.id, h.name, h.address, h.port, h.username, h.credential_id \
+                 FROM ssh_host_group_members m \
+                 JOIN ssh_hosts h ON h.id = m.host_id \
+                 WHERE m.group_id = $1 \
+                 ORDER BY m.sort_order ASC, h.name ASC",
+            )
+            .bind(gid)
+            .fetch_all(&self.db)
+            .await?;
+            for (hid, hname, addr, port, user, cid) in rows {
+                if !seen_ids.insert(hid) {
+                    continue;
+                }
+                let (_cname, _ctype, data) = self
+                    .resolve_credential_by_id(build_id, project_id, cid, masker)
+                    .await?;
+                let pk = data["private_key"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("SSH host '{hname}' credential missing private_key"))?
+                    .to_string();
+                targets.push(steps::ssh_deploy::SshTargetHost {
+                    display_name: hname,
+                    address: addr,
+                    port: u16::try_from(port).unwrap_or(22),
+                    user,
+                    private_key: pk,
+                });
+            }
+        }
+
+        for hname in host_names {
+            let trimmed = hname.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let row: Option<(Uuid, String, String, i32, String, Uuid)> = sqlx::query_as(
+                "SELECT id, name, address, port, username, credential_id FROM ssh_hosts \
+                 WHERE name = $1 AND ((scope = 'project' AND $2::uuid IS NOT NULL AND project_id = $2) OR scope = 'global') \
+                 ORDER BY (scope = 'project') DESC LIMIT 1",
+            )
+            .bind(trimmed)
+            .bind(project_id)
+            .fetch_optional(&self.db)
+            .await?;
+            let Some((hid, name, addr, port, user, cid)) = row else {
+                anyhow::bail!("SSH host '{trimmed}' not found or not accessible");
+            };
+            if !seen_ids.insert(hid) {
+                continue;
+            }
+            let (_cname, _ctype, data) = self
+                .resolve_credential_by_id(build_id, project_id, cid, masker)
+                .await?;
+            let pk = data["private_key"]
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("SSH host '{name}' credential missing private_key"))?
+                .to_string();
+            targets.push(steps::ssh_deploy::SshTargetHost {
+                display_name: name,
+                address: addr,
+                port: u16::try_from(port).unwrap_or(22),
+                user,
+                private_key: pk,
+            });
+        }
+
+        if targets.is_empty() && !bare_hosts.is_empty() {
+            let cred_name = bare_cred
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("ssh_deploy bare hosts mode requires credential"))?;
+            let user_name = bare_user
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("ssh_deploy bare hosts mode requires user"))?;
+            let pk = self
+                .load_ssh_private_key(build_id, project_id, masker, cred_name)
+                .await?;
+            for raw_h in bare_hosts {
+                let expanded = substitute_env(raw_h, env);
+                for part in expanded.split(',') {
+                    let p = part.trim();
+                    if !p.is_empty() {
+                        targets.push(steps::ssh_deploy::SshTargetHost {
+                            display_name: p.to_string(),
+                            address: p.to_string(),
+                            port: 22,
+                            user: user_name.to_string(),
+                            private_key: pk.clone(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            anyhow::bail!("ssh_deploy resolved 0 target hosts");
+        }
+        Ok(targets)
     }
 
     /// 从 DB 加载并解密 kubeconfig 凭证
@@ -4224,14 +5283,27 @@ fn match_registry_binding_for_image(
         .map(|b| (b.0.clone(), b.2.clone(), b.3.clone()))
 }
 
+struct ResolvedArtifactRegistry {
+    name: String,
+    kind: String,
+    endpoint: String,
+    default_namespace: String,
+    tls_verify: bool,
+    ca_cert: Option<String>,
+    auth: Option<(String, String, String)>,
+}
+
 struct EnvRegistryCredentialRow {
-    credential_id: Uuid,
+    registry_id: Uuid,
+    registry_name: String,
     credential_name: String,
     registry: String,
     repo_prefix: Option<String>,
     priority: i32,
     username: String,
     password: String,
+    tls_verify: bool,
+    ca_cert: Option<String>,
     is_default: bool,
 }
 
@@ -4247,7 +5319,7 @@ impl EnvImageContext {
         self.registries
             .iter()
             .map(|r| crate::clients::docker::RegistryBindingPlan {
-                credential_id: r.credential_id.to_string(),
+                credential_id: r.registry_id.to_string(),
                 credential_name: r.credential_name.clone(),
                 registry_host: r.registry.clone(),
                 repo_prefix: r.repo_prefix.clone().unwrap_or_default(),
@@ -4293,7 +5365,7 @@ fn chosen_env_name<'a>(
     }
 }
 
-/// 从 `execution_environments.image_profile` JSONB 转换规划期 `ImageProfilePlan`
+/// 从 `container_clusters.image_profile` JSONB 转换规划期 `ImageProfilePlan`
 pub(crate) fn image_profile_to_plan(
     val: &serde_json::Value,
 ) -> (crate::clients::docker::ImageProfilePlan, bool) {
@@ -4314,6 +5386,7 @@ pub(crate) fn image_profile_to_plan(
         git_clone_image: opt_trim(dto.git_clone_image),
         kaniko_image: opt_trim(dto.kaniko_image),
         helm_image: opt_trim(dto.helm_image),
+        helm_images: dto.helm_images,
         default_build_image: opt_trim(dto.default_build_image),
         default_runtime_image: opt_trim(dto.default_runtime_image),
         image_aliases: dto.image_aliases,

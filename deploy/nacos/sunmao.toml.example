@@ -80,12 +80,6 @@ webhook_secret = "<GITHUB_WEBHOOK_SECRET>"
 # [热更新] 可选，默认 ""：GitLab Webhook X-Gitlab-Token 校验密钥（留空时回退复用 gitee.webhook_secret）
 webhook_secret = "<GITLAB_WEBHOOK_SECRET>"
 
-[swr]
-# [热更新] 可选，默认 ""：镜像推送仓库配置（非华为云 SWR 时可留空或按目标仓库约定填写）
-region = "<REGISTRY_REGION>"
-registry = "<REGISTRY_HOST>"
-organization = "<REGISTRY_ORG>"
-
 [auth]
 # [热更新] 可选（生产环境必填 true），默认 false：是否启用登录认证与生产安全校验
 enabled = true

@@ -1279,15 +1279,63 @@ const Settings: React.FC = () => {
             </div>
             <div>
               <Typography.Text strong>
-                关联执行环境 ({refModalData.execution_environments.length})
+                关联容器集群 ({refModalData.container_clusters.length})
               </Typography.Text>
               <div style={{ marginTop: 6 }}>
-                {refModalData.execution_environments.length === 0 ? (
+                {refModalData.container_clusters.length === 0 ? (
                   <Typography.Text type="secondary">无</Typography.Text>
                 ) : (
-                  refModalData.execution_environments.map((e) => (
+                  refModalData.container_clusters.map((e) => (
                     <Tag key={e.id} color="purple" style={{ marginBottom: 4 }}>
                       {e.name}
+                    </Tag>
+                  ))
+                )}
+              </div>
+            </div>
+            <div>
+              <Typography.Text strong>
+                关联制品仓库 ({refModalData.artifact_registries.length})
+              </Typography.Text>
+              <div style={{ marginTop: 6 }}>
+                {refModalData.artifact_registries.length === 0 ? (
+                  <Typography.Text type="secondary">无</Typography.Text>
+                ) : (
+                  refModalData.artifact_registries.map((r) => (
+                    <Tag key={r.id} color="cyan" style={{ marginBottom: 4 }}>
+                      {r.name}
+                    </Tag>
+                  ))
+                )}
+              </div>
+            </div>
+            <div>
+              <Typography.Text strong>
+                关联代码托管源 ({refModalData.git_providers.length})
+              </Typography.Text>
+              <div style={{ marginTop: 6 }}>
+                {refModalData.git_providers.length === 0 ? (
+                  <Typography.Text type="secondary">无</Typography.Text>
+                ) : (
+                  refModalData.git_providers.map((g) => (
+                    <Tag key={g.id} color="geekblue" style={{ marginBottom: 4 }}>
+                      {g.name}
+                    </Tag>
+                  ))
+                )}
+              </div>
+            </div>
+            <div>
+              <Typography.Text strong>
+                关联 SSH 主机 ({refModalData.ssh_hosts.length})
+              </Typography.Text>
+              <div style={{ marginTop: 6 }}>
+                {refModalData.ssh_hosts.length === 0 ? (
+                  <Typography.Text type="secondary">无</Typography.Text>
+                ) : (
+                  refModalData.ssh_hosts.map((h) => (
+                    <Tag key={h.id} color="orange" style={{ marginBottom: 4 }}>
+                      {h.name}
                     </Tag>
                   ))
                 )}

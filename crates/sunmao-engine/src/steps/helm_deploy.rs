@@ -7,7 +7,10 @@
 //! - 敏感参数与凭据仅通过临时 Secret / 0600 临时文件传入，日志严格脱敏，执行后无条件清理
 
 use crate::clients::docker::{DockerAuthContext, RuntimeChoice};
-use crate::clients::kubernetes::{attach_build_id_label, build_helm_pod, KubeClient, PodPhase};
+use crate::clients::kubernetes::{
+    apply_chart_secret_to_pod, apply_workspace_mount_to_pod, attach_build_id_label,
+    build_helm_pod, KubeClient, PodPhase,
+};
 use crate::log_capture::LogCapture;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -52,6 +55,10 @@ pub struct HelmDeployParams {
     pub memory: String,
     pub build_namespace: String,
     pub workspace_host_path: Option<String>,
+    pub workspace_mount: Option<crate::workspace::KubeWorkspaceMount>,
+    pub chart_files: Option<BTreeMap<String, String>>,
+    pub ca_cert: Option<String>,
+    pub tls_verify: bool,
     pub image_pull_secret: Option<String>,
     pub node_name: Option<String>,
 }
@@ -178,11 +185,16 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
         "echo \"[helm] $(helm version --short)\"".to_string(),
     ];
 
-    let chart_ref = params
-        .chart
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let has_ca_file = params.ca_cert.as_deref().is_some_and(|s| !s.trim().is_empty());
+    if params.chart_files.is_some() {
+        lines.push("rm -rf /tmp/sunmao-chart && cp -R /var/run/sunmao-chart /tmp/sunmao-chart".to_string());
+    }
+    let chart_ref_owned = if params.chart_files.is_some() {
+        Some("/tmp/sunmao-chart".to_string())
+    } else {
+        params.chart.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+    };
+    let chart_ref = chart_ref_owned.as_deref();
 
     // 1. OCI Registry 登录（密码从只读 Secret 文件通过 stdin 送入）
     if let Some(chart) = chart_ref {
@@ -191,11 +203,17 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
                 let host = extract_oci_host(chart)
                     .or_else(|| cred_host.clone())
                     .ok_or_else(|| anyhow::anyhow!("cannot determine OCI registry host from '{chart}'"))?;
-                lines.push(format!(
+                let mut login_cmd = format!(
                     "cat {dir}/registry-pass | helm registry login {host} --username \"$(cat {dir}/registry-user)\" --password-stdin",
                     dir = shell_quote(secret_dir),
                     host = shell_quote(&host),
-                ));
+                );
+                if !params.tls_verify {
+                    login_cmd.push_str(" --insecure");
+                } else if has_ca_file {
+                    login_cmd.push_str(&format!(" --ca-file {}/ca.crt", shell_quote(secret_dir)));
+                }
+                lines.push(login_cmd);
             }
         }
     }
@@ -207,16 +225,19 @@ pub fn build_helm_script(params: &HelmDeployParams, secret_dir: &str) -> anyhow:
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let mut add_cmd = format!(
-            "helm repo add sunmao-repo {} --force-update",
-            shell_quote(repo_url)
-        );
-        if params.registry_auth.is_some() {
-            add_cmd = format!(
+        let mut add_cmd = if params.registry_auth.is_some() {
+            format!(
                 "cat {dir}/registry-pass | helm repo add sunmao-repo {url} --force-update --username \"$(cat {dir}/registry-user)\" --password-stdin",
                 dir = shell_quote(secret_dir),
                 url = shell_quote(repo_url),
-            );
+            )
+        } else {
+            format!("helm repo add sunmao-repo {} --force-update", shell_quote(repo_url))
+        };
+        if !params.tls_verify {
+            add_cmd.push_str(" --insecure-skip-tls-verify");
+        } else if has_ca_file {
+            add_cmd.push_str(&format!(" --ca-file {}/ca.crt", shell_quote(secret_dir)));
         }
         lines.push(add_cmd);
         lines.push("helm repo update sunmao-repo".to_string());
@@ -402,6 +423,9 @@ fn build_secret_files(params: &HelmDeployParams) -> anyhow::Result<BTreeMap<Stri
         files.insert("registry-user".to_string(), user.as_bytes().to_vec());
         files.insert("registry-pass".to_string(), pass.as_bytes().to_vec());
     }
+    if let Some(ca_pem) = params.ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        files.insert("ca.crt".to_string(), ca_pem.as_bytes().to_vec());
+    }
     Ok(files)
 }
 
@@ -435,6 +459,54 @@ pub async fn execute_in_kubernetes(
             .map_err(|e| anyhow::anyhow!("Failed to create temporary helm secret: {}", e))?;
     }
 
+    let mut chart_secret_name: Option<String> = None;
+    let mut chart_items: Vec<(String, String)> = Vec::new();
+    if let Some(files) = &params.chart_files {
+        let csec = format!("helm-chart-{short_build}-{suffix}");
+        match kube
+            .create_chart_files_secret(&params.build_namespace, params.build_id, &csec, files)
+            .await
+        {
+            Ok(items) => {
+                chart_secret_name = Some(csec);
+                chart_items = items;
+            }
+            Err(e) => {
+                if let Some(sec_name) = &secret_name {
+                    let _ = kube.delete_secret(&params.build_namespace, sec_name).await;
+                }
+                return Err(anyhow::anyhow!("Failed to create temporary helm chart secret: {}", e));
+            }
+        }
+    }
+
+    let mut sync_secret_name: Option<String> = None;
+    if let Some(crate::workspace::KubeWorkspaceMount::ObjectStoreInit {
+        presigned_url,
+        ca_cert,
+        secret_name: sname,
+        ..
+    }) = &params.workspace_mount
+    {
+        let mut entries = BTreeMap::from([("url".to_string(), presigned_url.as_bytes().to_vec())]);
+        if let Some(ca) = ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            entries.insert("ca.crt".to_string(), ca.as_bytes().to_vec());
+        }
+        if let Err(e) = kube
+            .create_opaque_secret_for_build(&params.build_namespace, sname, Some(params.build_id), entries)
+            .await
+        {
+            if let Some(sec_name) = &secret_name {
+                let _ = kube.delete_secret(&params.build_namespace, sec_name).await;
+            }
+            if let Some(csec) = &chart_secret_name {
+                let _ = kube.delete_secret(&params.build_namespace, csec).await;
+            }
+            return Err(anyhow::anyhow!("Failed to create workspace sync secret: {}", e));
+        }
+        sync_secret_name = Some(sname.clone());
+    }
+
     let has_kubeconfig = params.kubeconfig.as_deref().is_some_and(|s| !s.trim().is_empty());
     let sa = if has_kubeconfig {
         None
@@ -456,18 +528,34 @@ pub async fn execute_in_kubernetes(
         &script,
         &params.cpu,
         &params.memory,
-        params.workspace_host_path.as_deref(),
+        if params.workspace_mount.is_some() {
+            None
+        } else {
+            params.workspace_host_path.as_deref()
+        },
         secret_name.as_deref(),
         has_kubeconfig,
         sa,
         params.image_pull_secret.as_deref(),
         params.node_name.as_deref(),
     );
+    if let Some(ref wm) = params.workspace_mount {
+        apply_workspace_mount_to_pod(&mut pod, wm);
+    }
+    if let Some(ref csec) = chart_secret_name {
+        apply_chart_secret_to_pod(&mut pod, csec, &chart_items);
+    }
     attach_build_id_label(&mut pod, params.build_id);
 
     if let Err(e) = kube.create_pod(&params.build_namespace, &pod).await {
         if let Some(sec_name) = &secret_name {
             let _ = kube.delete_secret(&params.build_namespace, sec_name).await;
+        }
+        if let Some(csec) = &chart_secret_name {
+            let _ = kube.delete_secret(&params.build_namespace, csec).await;
+        }
+        if let Some(ssec) = &sync_secret_name {
+            let _ = kube.delete_secret(&params.build_namespace, ssec).await;
         }
         return Err(anyhow::anyhow!("Failed to create helm pod: {}", e));
     }
@@ -536,6 +624,16 @@ pub async fn execute_in_kubernetes(
     if let Some(sec_name) = &secret_name {
         if let Err(e) = kube.delete_secret(&params.build_namespace, sec_name).await {
             warn!("Failed to cleanup temporary helm secret {}: {}", sec_name, e);
+        }
+    }
+    if let Some(csec) = &chart_secret_name {
+        if let Err(e) = kube.delete_secret(&params.build_namespace, csec).await {
+            warn!("Failed to cleanup temporary helm chart secret {}: {}", csec, e);
+        }
+    }
+    if let Some(ssec) = &sync_secret_name {
+        if let Err(e) = kube.delete_secret(&params.build_namespace, ssec).await {
+            warn!("Failed to cleanup workspace sync secret {}: {}", ssec, e);
         }
     }
 
@@ -611,6 +709,18 @@ pub async fn execute_in_docker(
     if !secret_files.is_empty() {
         args.push("-v".to_string());
         args.push(format!("{}:{}:ro", temp_dir.display(), POD_SECRET_DIR));
+    }
+    if let Some(files) = &params.chart_files {
+        let chart_dir = temp_dir.join("sunmao-chart");
+        for (rel, content) in files {
+            let dest = chart_dir.join(rel.trim_start_matches('/'));
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, content.as_bytes())?;
+        }
+        args.push("-v".to_string());
+        args.push(format!("{}:/var/run/sunmao-chart:ro", chart_dir.display()));
     }
     args.push(params.helm_image.clone());
     args.push("-c".to_string());
@@ -778,6 +888,10 @@ mod tests {
             memory: "512Mi".to_string(),
             build_namespace: "sunmao".to_string(),
             workspace_host_path: Some("/tmp/sunmao-builds/test".to_string()),
+            workspace_mount: None,
+            chart_files: None,
+            ca_cert: None,
+            tls_verify: true,
             image_pull_secret: Some("swr-pull-secret".to_string()),
             node_name: None,
         }

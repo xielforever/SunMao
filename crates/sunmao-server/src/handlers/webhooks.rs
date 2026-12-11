@@ -4,7 +4,7 @@
 //! 按 Pipeline `triggers` 声明精确匹配并注入上下文变量。
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -278,6 +278,239 @@ fn normalize_pr_payload(provider: GitProvider, payload: PullRequestPayload) -> O
     })
 }
 
+fn decrypt_stored_secret(state: &AppState, enc_opt: Option<&str>) -> Option<String> {
+    let raw = enc_opt.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Some(cipher) = raw.strip_prefix("enc:") {
+        let key = state
+            .current_config()
+            .auth
+            .resolved_encryption_key()
+            .or_else(sunmao_shared::crypto::load_encryption_key)?;
+        sunmao_shared::crypto::decrypt(cipher, &key)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        Some(raw.to_string())
+    }
+}
+
+/// 按项目 > 代码源 > Nacos 配置的三级优先级解析生效的 Webhook 密钥。
+async fn resolve_webhook_secret_tiered(
+    state: &AppState,
+    repo_urls: &[String],
+    provider_id: Option<Uuid>,
+    fallback_nacos: &str,
+) -> AppResult<String> {
+    if !repo_urls.is_empty() {
+        let proj_row: Option<(Option<String>, Option<Uuid>)> = if let Some(gp_id) = provider_id {
+            sqlx::query_as(
+                "SELECT webhook_secret_enc, git_provider_id FROM projects \
+                 WHERE (git_provider_id = $1 AND repo_url = ANY($2)) OR repo_url = ANY($2) \
+                 ORDER BY (git_provider_id = $1) DESC LIMIT 1",
+            )
+            .bind(gp_id)
+            .bind(repo_urls)
+            .fetch_optional(&state.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT webhook_secret_enc, git_provider_id FROM projects WHERE repo_url = ANY($1) LIMIT 1",
+            )
+            .bind(repo_urls)
+            .fetch_optional(&state.db)
+            .await?
+        };
+        if let Some((proj_sec_enc, matched_gp_id)) = proj_row {
+            if let Some(sec) = decrypt_stored_secret(state, proj_sec_enc.as_deref()) {
+                return Ok(sec);
+            }
+            if let Some(gp_id) = provider_id.or(matched_gp_id) {
+                let gp_sec_enc: Option<String> = sqlx::query_scalar(
+                    "SELECT webhook_secret_enc FROM git_providers WHERE id = $1",
+                )
+                .bind(gp_id)
+                .fetch_optional(&state.db)
+                .await?
+                .flatten();
+                if let Some(sec) = decrypt_stored_secret(state, gp_sec_enc.as_deref()) {
+                    return Ok(sec);
+                }
+            }
+        }
+    }
+
+    if let Some(gp_id) = provider_id {
+        let gp_sec_enc: Option<String> =
+            sqlx::query_scalar("SELECT webhook_secret_enc FROM git_providers WHERE id = $1")
+                .bind(gp_id)
+                .fetch_optional(&state.db)
+                .await?
+                .flatten();
+        if let Some(sec) = decrypt_stored_secret(state, gp_sec_enc.as_deref()) {
+            return Ok(sec);
+        }
+    }
+
+    Ok(fallback_nacos.to_string())
+}
+
+fn verify_provider_headers(
+    provider: GitProvider,
+    secret: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> AppResult<()> {
+    if secret.trim().is_empty() {
+        return Ok(());
+    }
+    match provider {
+        GitProvider::Github => {
+            let sig = headers
+                .get("X-Hub-Signature-256")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !verify_github_signature(secret, body, sig) {
+                return Err(AppError::Unauthorized("Invalid GitHub webhook signature".into()));
+            }
+        }
+        GitProvider::Gitlab => {
+            let token = headers
+                .get("X-Gitlab-Token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+                return Err(AppError::Unauthorized("Invalid GitLab webhook token".into()));
+            }
+        }
+        GitProvider::Gitee => {
+            let token = headers
+                .get("X-Gitee-Token")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+                return Err(AppError::Unauthorized("Invalid webhook token".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// POST /api/webhooks/git/{provider_id}
+///
+/// 按平台登记的 `git_providers` 实例路由 Webhook（按 项目 > 代码源 > Nacos 三级密钥验签）。
+pub async fn handle_git_provider_webhook(
+    State(state): State<AppState>,
+    Path(provider_id): Path<Uuid>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let kind_opt: Option<String> = sqlx::query_scalar("SELECT provider FROM git_providers WHERE id = $1")
+        .bind(provider_id)
+        .fetch_optional(&state.db)
+        .await?;
+    let Some(kind) = kind_opt else {
+        return Err(AppError::NotFound(format!("git_provider {provider_id} not found")));
+    };
+
+    let cfg = state.current_config();
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "github" => {
+            let fallback = if !cfg.github.webhook_secret.is_empty() {
+                cfg.github.webhook_secret.as_str()
+            } else {
+                cfg.gitee.webhook_secret.as_str()
+            };
+            let event_header = headers
+                .get("X-GitHub-Event")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("push");
+            if event_header == "ping" {
+                let secret = resolve_webhook_secret_tiered(&state, &[], Some(provider_id), fallback).await?;
+                verify_provider_headers(GitProvider::Github, &secret, &headers, &body)?;
+                return Ok(StatusCode::OK);
+            }
+            let event = match event_header {
+                "pull_request" => {
+                    let payload: PullRequestPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid GitHub pull_request payload: {e}")))?;
+                    normalize_pr_payload(GitProvider::Github, payload)
+                }
+                "push" => {
+                    let payload: PushPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid GitHub push payload: {e}")))?;
+                    normalize_push_payload(GitProvider::Github, payload)
+                }
+                _ => return Ok(StatusCode::NO_CONTENT),
+            };
+            let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+            let secret = resolve_webhook_secret_tiered(&state, urls, Some(provider_id), fallback).await?;
+            verify_provider_headers(GitProvider::Github, &secret, &headers, &body)?;
+            let Some(event) = event else {
+                return Ok(StatusCode::NO_CONTENT);
+            };
+            dispatch_normalized_webhook(&state, &event).await
+        }
+        "gitlab" => {
+            let fallback = if !cfg.gitlab.webhook_secret.is_empty() {
+                cfg.gitlab.webhook_secret.as_str()
+            } else {
+                cfg.gitee.webhook_secret.as_str()
+            };
+            let event_header = headers
+                .get("X-Gitlab-Event")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("Push Hook");
+            let event = match event_header {
+                "Merge Request Hook" => {
+                    let payload: GitlabMergeRequestPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid GitLab MR payload: {e}")))?;
+                    normalize_gitlab_mr_payload(payload)
+                }
+                "Push Hook" | "Tag Push Hook" => {
+                    let payload: GitlabPushPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid GitLab push payload: {e}")))?;
+                    normalize_gitlab_push_payload(payload)
+                }
+                _ => return Ok(StatusCode::NO_CONTENT),
+            };
+            let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+            let secret = resolve_webhook_secret_tiered(&state, urls, Some(provider_id), fallback).await?;
+            verify_provider_headers(GitProvider::Gitlab, &secret, &headers, &body)?;
+            let Some(event) = event else {
+                return Ok(StatusCode::NO_CONTENT);
+            };
+            dispatch_normalized_webhook(&state, &event).await
+        }
+        _ => {
+            let fallback = cfg.gitee.webhook_secret.as_str();
+            let event_header = headers
+                .get("X-Gitee-Event")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("Push Hook");
+            let event = match event_header {
+                "Merge Request Hook" | "Pull Request Hook" => {
+                    let payload: PullRequestPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid Gitee PR payload: {e}")))?;
+                    normalize_pr_payload(GitProvider::Gitee, payload)
+                }
+                "Push Hook" | "Tag Push Hook" | _ => {
+                    let payload: PushPayload = serde_json::from_slice(&body)
+                        .map_err(|e| AppError::Validation(format!("invalid Gitee push payload: {e}")))?;
+                    normalize_push_payload(GitProvider::Gitee, payload)
+                }
+            };
+            let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+            let secret = resolve_webhook_secret_tiered(&state, urls, Some(provider_id), fallback).await?;
+            verify_provider_headers(GitProvider::Gitee, &secret, &headers, &body)?;
+            let Some(event) = event else {
+                return Ok(StatusCode::NO_CONTENT);
+            };
+            dispatch_normalized_webhook(&state, &event).await
+        }
+    }
+}
+
 /// POST /api/webhooks/gitee
 ///
 /// 接收 Gitee Push / Tag / Merge Request 事件，匹配项目并按 Pipeline `triggers` 规则触发构建。
@@ -286,19 +519,6 @@ pub async fn gitee_push(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<StatusCode> {
-    let cfg = state.current_config();
-    let webhook_secret = &cfg.gitee.webhook_secret;
-    if !webhook_secret.is_empty() {
-        let token = headers
-            .get("X-Gitee-Token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-
-        if !constant_time_eq(token.as_bytes(), webhook_secret.as_bytes()) {
-            return Err(AppError::Unauthorized("Invalid webhook token".into()));
-        }
-    }
-
     let event_header = headers
         .get("X-Gitee-Event")
         .and_then(|v| v.to_str().ok())
@@ -317,6 +537,11 @@ pub async fn gitee_push(
         }
     };
 
+    let cfg = state.current_config();
+    let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+    let secret = resolve_webhook_secret_tiered(&state, urls, None, &cfg.gitee.webhook_secret).await?;
+    verify_provider_headers(GitProvider::Gitee, &secret, &headers, &body)?;
+
     let Some(event) = event else {
         return Ok(StatusCode::NO_CONTENT);
     };
@@ -333,21 +558,11 @@ pub async fn github_webhook(
     body: Bytes,
 ) -> AppResult<StatusCode> {
     let cfg = state.current_config();
-    let secret = if !cfg.github.webhook_secret.is_empty() {
+    let fallback = if !cfg.github.webhook_secret.is_empty() {
         cfg.github.webhook_secret.as_str()
     } else {
         cfg.gitee.webhook_secret.as_str()
     };
-
-    if !secret.is_empty() {
-        let sig = headers
-            .get("X-Hub-Signature-256")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !verify_github_signature(secret, &body, sig) {
-            return Err(AppError::Unauthorized("Invalid GitHub webhook signature".into()));
-        }
-    }
 
     let event_header = headers
         .get("X-GitHub-Event")
@@ -355,6 +570,7 @@ pub async fn github_webhook(
         .unwrap_or("push");
 
     if event_header == "ping" {
+        verify_provider_headers(GitProvider::Github, fallback, &headers, &body)?;
         return Ok(StatusCode::OK);
     }
 
@@ -371,6 +587,10 @@ pub async fn github_webhook(
         }
         _ => return Ok(StatusCode::NO_CONTENT),
     };
+
+    let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+    let secret = resolve_webhook_secret_tiered(&state, urls, None, fallback).await?;
+    verify_provider_headers(GitProvider::Github, &secret, &headers, &body)?;
 
     let Some(event) = event else {
         return Ok(StatusCode::NO_CONTENT);
@@ -543,21 +763,11 @@ pub async fn gitlab_webhook(
     body: Bytes,
 ) -> AppResult<StatusCode> {
     let cfg = state.current_config();
-    let secret = if !cfg.gitlab.webhook_secret.is_empty() {
+    let fallback = if !cfg.gitlab.webhook_secret.is_empty() {
         cfg.gitlab.webhook_secret.as_str()
     } else {
         cfg.gitee.webhook_secret.as_str()
     };
-
-    if !secret.is_empty() {
-        let token = headers
-            .get("X-Gitlab-Token")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
-            return Err(AppError::Unauthorized("Invalid GitLab webhook token".into()));
-        }
-    }
 
     let event_header = headers
         .get("X-Gitlab-Event")
@@ -577,6 +787,10 @@ pub async fn gitlab_webhook(
         }
         _ => return Ok(StatusCode::NO_CONTENT),
     };
+
+    let urls = event.as_ref().map(|e| e.repo_urls.as_slice()).unwrap_or(&[]);
+    let secret = resolve_webhook_secret_tiered(&state, urls, None, fallback).await?;
+    verify_provider_headers(GitProvider::Gitlab, &secret, &headers, &body)?;
 
     let Some(event) = event else {
         return Ok(StatusCode::NO_CONTENT);

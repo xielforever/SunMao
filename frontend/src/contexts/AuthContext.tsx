@@ -15,8 +15,16 @@ const ALL_GLOBAL_PERMS = [
   'project.manage_all',
   'credential.read',
   'credential.manage',
-  'environment.read',
-  'environment.manage',
+  'toolchain.read',
+  'toolchain.manage',
+  'registry.read',
+  'registry.manage',
+  'git_provider.read',
+  'git_provider.manage',
+  'cluster.read',
+  'cluster.manage',
+  'host.read',
+  'host.manage',
   'template.read',
   'template.manage',
 ];
@@ -97,7 +105,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       if (globalPermissions.includes(perm)) return true;
       if (perm === 'project.read_all' && globalPermissions.includes('project.manage_all')) return true;
       if (perm === 'credential.read' && globalPermissions.includes('credential.manage')) return true;
-      if (perm === 'environment.read' && globalPermissions.includes('environment.manage')) return true;
+      if (perm === 'toolchain.read' && globalPermissions.includes('toolchain.manage')) return true;
+      if (perm === 'registry.read' && globalPermissions.includes('registry.manage')) return true;
+      if (perm === 'git_provider.read' && globalPermissions.includes('git_provider.manage')) return true;
+      if (perm === 'cluster.read' && globalPermissions.includes('cluster.manage')) return true;
+      if (perm === 'host.read' && globalPermissions.includes('host.manage')) return true;
       if (perm === 'template.read' && globalPermissions.includes('template.manage')) return true;
       return false;
     },

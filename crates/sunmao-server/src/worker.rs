@@ -150,16 +150,20 @@ impl BuildWorker {
                 warn!("Failed to recover interrupted builds on startup: {}", e);
             }
 
-            // 启动时清理残留 Pod（超过 2 小时的兜底清理）
+            // 启动时清理残留 Pod 与过期工作区 PVC（超过 1 小时/2 小时的兜底清理）
             if let Some(kube) = &self.kube {
-                let ns = self.current_executor_config().build_namespace;
+                let ns = self.effective_build_namespace().await;
                 if let Err(e) = kube.cleanup_stale_pods(&ns, 7200).await {
                     warn!("Failed to cleanup stale pods: {}", e);
+                }
+                if let Err(e) = kube.cleanup_expired_build_pvcs(&ns, 3600).await {
+                    warn!("Failed to cleanup expired build PVCs: {}", e);
                 }
             }
 
             let mut ticker = interval(self.poll_interval);
             let mut schedule_ticker = interval(Duration::from_secs(15));
+            let mut pvc_gc_counter: u32 = 0;
 
             loop {
                 tokio::select! {
@@ -175,6 +179,15 @@ impl BuildWorker {
                         if let Err(e) = self.poll_expired_approvals().await {
                             error!("Expired approval poll error: {}", e);
                         }
+                        pvc_gc_counter = pvc_gc_counter.wrapping_add(1);
+                        if pvc_gc_counter % 40 == 0 {
+                            if let Some(kube) = &self.kube {
+                                let ns = self.effective_build_namespace().await;
+                                if let Err(e) = kube.cleanup_expired_build_pvcs(&ns, 3600).await {
+                                    warn!("Periodic expired build PVC cleanup failed: {}", e);
+                                }
+                            }
+                        }
                     }
                     _ = shutdown_rx.changed() => {
                         if *shutdown_rx.borrow() {
@@ -187,6 +200,24 @@ impl BuildWorker {
 
             info!("Build worker stopped");
         })
+    }
+
+    /// 读取合并后的生效构建命名空间（DB `toolchain_baseline` 优先于 Nacos `executor.build_namespace`）
+    async fn effective_build_namespace(&self) -> String {
+        let base = self.current_executor_config();
+        let row: Option<serde_json::Value> = sqlx::query_scalar(
+            "SELECT value FROM platform_settings WHERE setting_key = 'toolchain_baseline'",
+        )
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten();
+        if let Some(val) = row {
+            if let Ok(baseline) = serde_json::from_value::<sunmao_shared::config::ToolchainBaseline>(val) {
+                return base.apply_toolchain_baseline(&baseline).build_namespace;
+            }
+        }
+        base.build_namespace
     }
 
     /// 单副本重启崩溃自愈：将意外中断的 running 构建及步骤标记为 failed，并清理其关联的孤儿 K8s 资源
@@ -221,7 +252,7 @@ impl BuildWorker {
         );
 
         if let Some(kube) = &self.kube {
-            let ns = self.current_executor_config().build_namespace;
+            let ns = self.effective_build_namespace().await;
             match kube
                 .cleanup_orphaned_build_resources(&ns, &recovered_ids)
                 .await

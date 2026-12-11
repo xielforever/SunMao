@@ -43,7 +43,11 @@ pub fn has_global_perm(user: &AuthUser, perm: &str) -> bool {
     match perm {
         "project.read_all" => user.global_permissions.iter().any(|p| p == "project.manage_all"),
         "credential.read" => user.global_permissions.iter().any(|p| p == "credential.manage"),
-        "environment.read" => user.global_permissions.iter().any(|p| p == "environment.manage"),
+        "toolchain.read" => user.global_permissions.iter().any(|p| p == "toolchain.manage"),
+        "registry.read" => user.global_permissions.iter().any(|p| p == "registry.manage"),
+        "git_provider.read" => user.global_permissions.iter().any(|p| p == "git_provider.manage"),
+        "cluster.read" => user.global_permissions.iter().any(|p| p == "cluster.manage"),
+        "host.read" => user.global_permissions.iter().any(|p| p == "host.manage"),
         "template.read" => user.global_permissions.iter().any(|p| p == "template.manage"),
         _ => false,
     }
@@ -255,12 +259,18 @@ mod tests {
         assert!(has_global_perm(&admin, "user.manage"));
         assert!(has_global_perm(&admin, "project.manage_all"));
 
-        let dev = make_user(false, &["project.create", "credential.manage", "environment.read"]);
+        let dev = make_user(
+            false,
+            &["project.create", "credential.manage", "cluster.read", "registry.manage"],
+        );
         assert!(has_global_perm(&dev, "overall.read"));
         assert!(has_global_perm(&dev, "credential.read"));
         assert!(has_global_perm(&dev, "credential.manage"));
-        assert!(has_global_perm(&dev, "environment.read"));
-        assert!(!has_global_perm(&dev, "environment.manage"));
+        assert!(has_global_perm(&dev, "cluster.read"));
+        assert!(!has_global_perm(&dev, "cluster.manage"));
+        assert!(has_global_perm(&dev, "registry.read"));
+        assert!(!has_global_perm(&dev, "toolchain.read"));
+        assert!(!has_global_perm(&dev, "environment.read"));
         assert!(!has_global_perm(&dev, "user.manage"));
     }
 

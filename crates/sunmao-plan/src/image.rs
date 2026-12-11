@@ -85,11 +85,38 @@ pub struct ImageProfilePlan {
     pub git_clone_image: Option<String>,
     pub kaniko_image: Option<String>,
     pub helm_image: Option<String>,
+    pub helm_images: HashMap<String, String>,
     pub default_build_image: Option<String>,
     pub default_runtime_image: Option<String>,
     pub image_aliases: HashMap<String, String>,
     pub registry_mirrors: HashMap<String, String>,
     pub required_images: Vec<String>,
+}
+
+impl ImageProfilePlan {
+    /// 将平台工具链基线的全局 Mirror / Alias / Helm 版本映射合并到环境配置底层（集群自身同名 Key 优先）
+    pub fn merge_global_baseline(
+        &mut self,
+        global_mirrors: &HashMap<String, String>,
+        global_aliases: &HashMap<String, String>,
+        global_helm_images: &HashMap<String, String>,
+    ) {
+        for (k, v) in global_mirrors {
+            self.registry_mirrors
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in global_aliases {
+            self.image_aliases
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in global_helm_images {
+            self.helm_images
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
+    }
 }
 
 /// 规范化后的 OCI 镜像引用

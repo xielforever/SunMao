@@ -1,12 +1,15 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
-  Table, Button, Space, Modal, Form, Input, message, Popconfirm, Tag, AutoComplete, Card, Tabs, Typography,
+  Table, Button, Space, Modal, Form, Input, message, Popconfirm, Tag, AutoComplete, Card, Tabs, Typography, Drawer,
 } from 'antd';
-import { PlusOutlined, DeleteOutlined, EyeOutlined, EditOutlined, FileAddOutlined } from '@ant-design/icons';
+import { PlusOutlined, DeleteOutlined, EyeOutlined, EditOutlined, FileAddOutlined, HistoryOutlined, RollbackOutlined } from '@ant-design/icons';
 import { getTemplates, createTemplate, deleteTemplate } from '../api/templates';
-import { getHelmCharts, createHelmChart, updateHelmChart, deleteHelmChart } from '../api/helmCharts';
-import type { Template, HelmChartTemplate } from '../types';
+import {
+  getHelmCharts, createHelmChart, updateHelmChart, deleteHelmChart,
+  getHelmChartVersions, publishHelmChartVersion, rollbackHelmChartVersion,
+} from '../api/helmCharts';
+import type { Template, HelmChartTemplate, HelmChartVersion } from '../types';
 import dayjs from 'dayjs';
 import Editor from '@monaco-editor/react';
 import * as yaml from 'js-yaml';
@@ -89,6 +92,10 @@ const Templates: React.FC = () => {
   const [chartFiles, setChartFiles] = useState<Record<string, string>>({});
   const [activeFilePath, setActiveFilePath] = useState<string>('Chart.yaml');
   const [newFilePath, setNewFilePath] = useState('');
+  const [versionChart, setVersionChart] = useState<HelmChartTemplate | null>(null);
+  const [publishVerModal, setPublishVerModal] = useState(false);
+  const [versionForm] = Form.useForm();
+  const [snapshotVersion, setSnapshotVersion] = useState<HelmChartVersion | null>(null);
 
   const { data: templates, isLoading } = useQuery({
     queryKey: ['templates'],
@@ -146,6 +153,36 @@ const Templates: React.FC = () => {
     mutationFn: deleteHelmChart,
     onSuccess: () => {
       message.success('Helm Chart 模板已删除');
+      queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const { data: chartVersions, isLoading: versionsLoading } = useQuery({
+    queryKey: ['helm-chart-versions', versionChart?.id],
+    queryFn: () => getHelmChartVersions(versionChart!.id),
+    enabled: !!versionChart,
+  });
+
+  const publishVerMut = useMutation({
+    mutationFn: ({ id, data }: { id: string; data: { version: string; files: Record<string, string>; changelog?: string; activate?: boolean } }) =>
+      publishHelmChartVersion(id, data),
+    onSuccess: () => {
+      message.success('已发布新版本快照');
+      setPublishVerModal(false);
+      versionForm.resetFields();
+      queryClient.invalidateQueries({ queryKey: ['helm-chart-versions', versionChart?.id] });
+      queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
+    },
+    onError: (e: Error) => message.error(e.message),
+  });
+
+  const rollbackMut = useMutation({
+    mutationFn: ({ id, version }: { id: string; version: string }) =>
+      rollbackHelmChartVersion(id, version),
+    onSuccess: (updated) => {
+      message.success(`已将「${updated.name}」激活版本回退至 ${updated.version}`);
+      queryClient.invalidateQueries({ queryKey: ['helm-chart-versions', versionChart?.id] });
       queryClient.invalidateQueries({ queryKey: ['helm-charts'] });
     },
     onError: (e: Error) => message.error(e.message),
@@ -362,11 +399,14 @@ const Templates: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 190,
+      width: 260,
       render: (_: unknown, record: HelmChartTemplate) => (
         <Space size={4}>
           <Button size="small" icon={<EyeOutlined />} onClick={() => setPreviewChart(record)}>
             预览
+          </Button>
+          <Button size="small" icon={<HistoryOutlined />} onClick={() => setVersionChart(record)}>
+            版本
           </Button>
           <Button size="small" icon={<EditOutlined />} onClick={() => openEditChartModal(record)}>
             编辑
@@ -641,6 +681,137 @@ const Templates: React.FC = () => {
               children: (
                 <Editor
                   height="460px"
+                  language="yaml"
+                  theme="vs-dark"
+                  value={content}
+                  options={{ readOnly: true, minimap: { enabled: false }, lineNumbers: 'on', wordWrap: 'on' }}
+                />
+              ),
+            }))}
+          />
+        )}
+      </Modal>
+
+      <Drawer
+        title={versionChart ? `Chart 版本历史：${versionChart.name}` : 'Chart 版本历史'}
+        open={!!versionChart}
+        width={760}
+        onClose={() => setVersionChart(null)}
+        extra={
+          versionChart && (
+            <Button
+              type="primary"
+              size="small"
+              icon={<PlusOutlined />}
+              onClick={() => {
+                versionForm.resetFields();
+                setPublishVerModal(true);
+              }}
+            >
+              基于当前文件发布新版本
+            </Button>
+          )
+        }
+      >
+        <Table
+          size="small"
+          loading={versionsLoading}
+          rowKey="id"
+          pagination={false}
+          dataSource={chartVersions || []}
+          columns={[
+            {
+              title: '版本',
+              dataIndex: 'version',
+              key: 'version',
+              width: 140,
+              render: (v: string, r: HelmChartVersion) => (
+                <Space>
+                  <Typography.Text code>{v}</Typography.Text>
+                  {r.is_active && <Tag color="green">当前激活</Tag>}
+                </Space>
+              ),
+            },
+            { title: '变更说明', dataIndex: 'changelog', key: 'changelog' },
+            { title: '发布人', dataIndex: 'created_by', key: 'created_by', width: 100 },
+            {
+              title: '发布时间',
+              dataIndex: 'created_at',
+              key: 'created_at',
+              width: 140,
+              render: (v: string) => dayjs(v).format('MM-DD HH:mm'),
+            },
+            {
+              title: '操作',
+              key: 'actions',
+              width: 160,
+              render: (_: unknown, r: HelmChartVersion) => (
+                <Space>
+                  <Button size="small" icon={<EyeOutlined />} onClick={() => setSnapshotVersion(r)}>
+                    文件
+                  </Button>
+                  {!r.is_active && versionChart && (
+                    <Popconfirm
+                      title={`确定将激活版本回退至 ${r.version}？`}
+                      onConfirm={() => rollbackMut.mutate({ id: versionChart.id, version: r.version })}
+                    >
+                      <Button size="small" icon={<RollbackOutlined />} loading={rollbackMut.isPending}>
+                        回退
+                      </Button>
+                    </Popconfirm>
+                  )}
+                </Space>
+              ),
+            },
+          ]}
+        />
+      </Drawer>
+
+      <Modal
+        title={versionChart ? `发布新版本：${versionChart.name}` : '发布新版本'}
+        open={publishVerModal}
+        onCancel={() => setPublishVerModal(false)}
+        onOk={() =>
+          versionForm.validateFields().then((v) => {
+            if (!versionChart) return;
+            publishVerMut.mutate({
+              id: versionChart.id,
+              data: {
+                version: v.version,
+                changelog: v.changelog || '',
+                files: versionChart.files,
+                activate: true,
+              },
+            });
+          })
+        }
+        confirmLoading={publishVerMut.isPending}
+      >
+        <Form form={versionForm} layout="vertical">
+          <Form.Item name="version" label="新版本号" rules={[{ required: true }]}>
+            <Input placeholder="0.2.0" />
+          </Form.Item>
+          <Form.Item name="changelog" label="版本变更说明">
+            <Input.TextArea rows={3} />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={snapshotVersion ? `快照文件 (${snapshotVersion.version})` : '快照文件'}
+        open={!!snapshotVersion}
+        onCancel={() => setSnapshotVersion(null)}
+        footer={null}
+        width="75%"
+      >
+        {snapshotVersion && (
+          <Tabs
+            items={Object.entries(snapshotVersion.files).map(([filePath, content]) => ({
+              key: filePath,
+              label: filePath,
+              children: (
+                <Editor
+                  height="420px"
                   language="yaml"
                   theme="vs-dark"
                   value={content}

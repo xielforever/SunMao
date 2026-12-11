@@ -5,7 +5,8 @@
 //! 执行完成后无条件清理全部临时 Secret。
 
 use crate::clients::kubernetes::{
-    attach_build_id_label, build_shell_pod, KubeClient, KubeCredFileMount, PodPhase,
+    apply_workspace_mount_to_pod, attach_build_id_label, build_shell_pod, KubeClient,
+    KubeCredFileMount, PodPhase,
 };
 use crate::log_capture::LogCapture;
 use crate::steps::helm_deploy::{collect_kubeconfig_secrets, redact_secrets};
@@ -39,6 +40,8 @@ pub struct ShellParams {
     pub timeout_secs: u64,
     /// 若为 Some，则挂载该宿主目录到 /workspace（产物流转）
     pub workspace_host_path: Option<String>,
+    /// 统一工作区挂载后端（优先级高于 workspace_host_path）
+    pub workspace_mount: Option<crate::workspace::KubeWorkspaceMount>,
     /// 若为 Some，则通过临时 Secret 只读挂载到 `/var/run/sunmao-shell/kubeconfig` 并注入 `KUBECONFIG`
     pub kubeconfig: Option<String>,
     /// 私有镜像仓库的拉取 Secret。空则不挂载。
@@ -170,6 +173,27 @@ pub async fn execute(
         None
     };
 
+    if let Some(crate::workspace::KubeWorkspaceMount::ObjectStoreInit {
+        presigned_url,
+        ca_cert,
+        secret_name: sname,
+        ..
+    }) = &params.workspace_mount
+    {
+        let mut data = BTreeMap::from([("url".to_string(), presigned_url.as_bytes().to_vec())]);
+        if let Some(ca) = ca_cert.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            data.insert("ca.crt".to_string(), ca.as_bytes().to_vec());
+        }
+        if let Err(e) = kube
+            .create_opaque_secret_for_build(&params.namespace, sname, Some(params.build_id), data)
+            .await
+        {
+            cleanup_secrets(kube, &params.namespace, &temp_secrets).await;
+            return Err(anyhow::anyhow!("Failed to create temporary shell workspace sync secret: {}", e));
+        }
+        temp_secrets.push(sname.clone());
+    }
+
     log.append(&format!("[shell] Creating pod: {} (image: {})\n", pod_name, params.image));
 
     let mut pod = build_shell_pod(
@@ -181,7 +205,11 @@ pub async fn execute(
         &params.memory,
         params.requests_cpu.as_deref(),
         params.requests_memory.as_deref(),
-        params.workspace_host_path.as_deref(),
+        if params.workspace_mount.is_some() {
+            None
+        } else {
+            params.workspace_host_path.as_deref()
+        },
         temp_kc_secret.as_deref(),
         params.image_pull_secret.as_deref(),
         params.node_name.as_deref(),
@@ -190,6 +218,9 @@ pub async fn execute(
         temp_files_secret.as_deref(),
         &cred_file_mounts,
     );
+    if let Some(ref wm) = params.workspace_mount {
+        apply_workspace_mount_to_pod(&mut pod, wm);
+    }
     attach_build_id_label(&mut pod, params.build_id);
 
     let create_res = kube

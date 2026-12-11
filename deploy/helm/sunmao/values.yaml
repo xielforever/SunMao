@@ -90,10 +90,6 @@ config:
     imagePullSecret: ""
   gitee:
     apiBase: https://gitee.com/api/v5
-  swr:
-    region: ""
-    registry: ""
-    organization: ""
   auth:
     enabled: true
     tokenExpirySecs: 86400

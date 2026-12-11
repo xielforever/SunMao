@@ -14,6 +14,9 @@ use crate::app_state::AppState;
 use crate::middleware::audit::log_audit;
 use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::require_global;
+use sunmao_shared::dto::{
+    CreateHelmChartVersionRequest, HelmChartVersionResponse, RollbackHelmChartRequest,
+};
 use sunmao_shared::error::AppResult;
 
 #[derive(Debug, Serialize)]
@@ -201,6 +204,12 @@ pub async fn create(
     let files_json = serde_json::to_value(&req.files)
         .map_err(|e| sunmao_shared::AppError::Internal(format!("serialize files error: {}", e)))?;
 
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
+
+    let mut tx = state.db.begin().await?;
     let row = sqlx::query_as::<
         _,
         (
@@ -221,7 +230,7 @@ pub async fn create(
     .bind(&version)
     .bind(&req.description)
     .bind(&files_json)
-    .fetch_one(&state.db)
+    .fetch_one(&mut *tx)
     .await
     .map_err(|e| {
         if let Some(db_err) = e.as_database_error() {
@@ -235,6 +244,19 @@ pub async fn create(
         sunmao_shared::AppError::from(e)
     })?;
 
+    sqlx::query(
+        "INSERT INTO helm_chart_versions (chart_id, version, files, changelog, created_by) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(row.0)
+    .bind(&row.2)
+    .bind(&files_json)
+    .bind("Initial version")
+    .bind(&username)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
     let chart = HelmChartResponse {
         id: row.0,
         name: row.1,
@@ -245,10 +267,6 @@ pub async fn create(
         updated_at: row.6,
     };
 
-    let username = claims
-        .as_ref()
-        .map(|c| c.sub.clone())
-        .unwrap_or_else(|| "system".to_string());
     log_audit(
         &state,
         "create_helm_chart",
@@ -384,6 +402,293 @@ pub async fn remove(
     .await;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// GET /api/helm-charts/:id/versions
+pub async fn list_versions(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<Vec<HelmChartVersionResponse>>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.read")?;
+    let active_version: Option<String> =
+        sqlx::query_scalar("SELECT version FROM helm_charts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(active_version) = active_version else {
+        return Err(sunmao_shared::AppError::NotFound(format!(
+            "helm chart {} not found",
+            id
+        )));
+    };
+
+    let rows: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        serde_json::Value,
+        String,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        "SELECT id, chart_id, version, files, changelog, created_by, created_at \
+         FROM helm_chart_versions WHERE chart_id = $1 ORDER BY created_at DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let items = rows
+        .into_iter()
+        .map(
+            |(vid, chart_id, version, files, changelog, created_by, created_at)| {
+                let is_active = version == active_version;
+                HelmChartVersionResponse {
+                    id: vid,
+                    chart_id,
+                    version,
+                    files: parse_files_json(files),
+                    changelog,
+                    created_by,
+                    created_at,
+                    is_active,
+                }
+            },
+        )
+        .collect();
+    Ok(Json(items))
+}
+
+/// GET /api/helm-charts/:id/versions/:version
+pub async fn get_version(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path((id, version)): Path<(Uuid, String)>,
+) -> AppResult<Json<HelmChartVersionResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.read")?;
+    let active_version: Option<String> =
+        sqlx::query_scalar("SELECT version FROM helm_charts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(active_version) = active_version else {
+        return Err(sunmao_shared::AppError::NotFound(format!(
+            "helm chart {} not found",
+            id
+        )));
+    };
+
+    let row: Option<(
+        Uuid,
+        Uuid,
+        String,
+        serde_json::Value,
+        String,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    )> = sqlx::query_as(
+        "SELECT id, chart_id, version, files, changelog, created_by, created_at \
+         FROM helm_chart_versions WHERE chart_id = $1 AND version = $2",
+    )
+    .bind(id)
+    .bind(version.trim())
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((vid, chart_id, ver, files, changelog, created_by, created_at)) = row else {
+        return Err(sunmao_shared::AppError::NotFound(format!(
+            "helm chart {} version '{}' not found",
+            id, version
+        )));
+    };
+
+    Ok(Json(HelmChartVersionResponse {
+        id: vid,
+        chart_id,
+        is_active: ver == active_version,
+        version: ver,
+        files: parse_files_json(files),
+        changelog,
+        created_by,
+        created_at,
+    }))
+}
+
+/// POST /api/helm-charts/:id/versions
+pub async fn publish_version(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
+    Json(req): Json<CreateHelmChartVersionRequest>,
+) -> AppResult<(StatusCode, Json<HelmChartVersionResponse>)> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
+    let version = req.version.trim().to_string();
+    if version.is_empty() {
+        return Err(sunmao_shared::AppError::Validation("version is required".into()));
+    }
+
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM helm_charts WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(name) = name else {
+        return Err(sunmao_shared::AppError::NotFound(format!(
+            "helm chart {} not found",
+            id
+        )));
+    };
+
+    validate_helm_chart_input(&name, &req.files).map_err(sunmao_shared::AppError::Validation)?;
+    let files_json = serde_json::to_value(&req.files)
+        .map_err(|e| sunmao_shared::AppError::Internal(format!("serialize files error: {e}")))?;
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
+
+    let mut tx = state.db.begin().await?;
+    let row: (
+        Uuid,
+        Uuid,
+        String,
+        serde_json::Value,
+        String,
+        String,
+        chrono::DateTime<chrono::Utc>,
+    ) = sqlx::query_as(
+        "INSERT INTO helm_chart_versions (chart_id, version, files, changelog, created_by) \
+         VALUES ($1, $2, $3, $4, $5) \
+         RETURNING id, chart_id, version, files, changelog, created_by, created_at",
+    )
+    .bind(id)
+    .bind(&version)
+    .bind(&files_json)
+    .bind(req.changelog.trim())
+    .bind(&username)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        if let Some(db_err) = e.as_database_error() {
+            if db_err.code().as_deref() == Some("23505") {
+                return sunmao_shared::AppError::Conflict(format!(
+                    "helm chart version '{}' already exists",
+                    version
+                ));
+            }
+        }
+        sunmao_shared::AppError::from(e)
+    })?;
+
+    if req.activate {
+        sqlx::query("UPDATE helm_charts SET version = $2, files = $3, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(&version)
+            .bind(&files_json)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    log_audit(
+        &state,
+        "publish_helm_chart_version",
+        "helm_chart",
+        Some(&id.to_string()),
+        &username,
+    )
+    .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(HelmChartVersionResponse {
+            id: row.0,
+            chart_id: row.1,
+            version: row.2,
+            files: parse_files_json(row.3),
+            changelog: row.4,
+            created_by: row.5,
+            created_at: row.6,
+            is_active: req.activate,
+        }),
+    ))
+}
+
+/// POST /api/helm-charts/:id/rollback
+pub async fn rollback_version(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
+    Json(req): Json<RollbackHelmChartRequest>,
+) -> AppResult<Json<HelmChartResponse>> {
+    require_global(auth.as_ref().map(|e| &e.0), "template.manage")?;
+    let target_ver = req.version.trim();
+    if target_ver.is_empty() {
+        return Err(sunmao_shared::AppError::Validation("version is required".into()));
+    }
+
+    let snap: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT files FROM helm_chart_versions WHERE chart_id = $1 AND version = $2",
+    )
+    .bind(id)
+    .bind(target_ver)
+    .fetch_optional(&state.db)
+    .await?;
+    let Some((files_json,)) = snap else {
+        return Err(sunmao_shared::AppError::NotFound(format!(
+            "helm chart {} version '{}' not found",
+            id, target_ver
+        )));
+    };
+
+    let row = sqlx::query_as::<
+        _,
+        (
+            Uuid,
+            String,
+            String,
+            String,
+            serde_json::Value,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+    >(
+        "UPDATE helm_charts SET version = $2, files = $3, updated_at = now() \
+         WHERE id = $1 \
+         RETURNING id, name, version, description, files, created_at, updated_at",
+    )
+    .bind(id)
+    .bind(target_ver)
+    .bind(&files_json)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("helm chart {} not found", id)))?;
+
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
+    log_audit(
+        &state,
+        "rollback_helm_chart_version",
+        "helm_chart",
+        Some(&id.to_string()),
+        &username,
+    )
+    .await;
+
+    Ok(Json(HelmChartResponse {
+        id: row.0,
+        name: row.1,
+        version: row.2,
+        description: row.3,
+        files: parse_files_json(row.4),
+        created_at: row.5,
+        updated_at: row.6,
+    }))
 }
 
 #[cfg(test)]

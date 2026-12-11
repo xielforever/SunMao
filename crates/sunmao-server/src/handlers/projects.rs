@@ -16,6 +16,77 @@ use sunmao_shared::dto::{
 use sunmao_shared::error::AppResult;
 use sunmao_shared::models::Project;
 
+const PROJECT_SELECT_COLS: &str = "id, name, description, repo_url, default_branch, credential_id, git_provider_id, repo_full_name, webhook_secret_enc, inherit_global_permissions, created_at, updated_at";
+
+fn resolve_encryption_key(state: &AppState) -> Option<[u8; 32]> {
+    state
+        .current_config()
+        .auth
+        .resolved_encryption_key()
+        .or_else(sunmao_shared::crypto::load_encryption_key)
+}
+
+fn encrypt_optional_secret(state: &AppState, raw: Option<&str>) -> AppResult<Option<String>> {
+    let Some(secret) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Some(key) = resolve_encryption_key(state) {
+        let cipher = sunmao_shared::crypto::encrypt(secret, &key)
+            .map_err(|e| sunmao_shared::AppError::Internal(format!("encrypt webhook secret error: {e}")))?;
+        Ok(Some(format!("enc:{cipher}")))
+    } else {
+        Ok(Some(secret.to_string()))
+    }
+}
+
+async fn attach_git_provider_names(
+    db: &sqlx::PgPool,
+    responses: Vec<ProjectResponse>,
+) -> AppResult<Vec<ProjectResponse>> {
+    let ids: Vec<Uuid> = responses
+        .iter()
+        .filter_map(|p| p.git_provider_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    if ids.is_empty() {
+        return Ok(responses);
+    }
+    let pairs: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM git_providers WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+    let name_map: std::collections::HashMap<Uuid, String> = pairs.into_iter().collect();
+    Ok(responses
+        .into_iter()
+        .map(|mut p| {
+            if let Some(pid) = p.git_provider_id {
+                p.git_provider_name = name_map.get(&pid).cloned();
+            }
+            p
+        })
+        .collect())
+}
+
+async fn verify_project_git_provider_scope(
+    db: &sqlx::PgPool,
+    provider_id: Uuid,
+    _target_project_id: Option<Uuid>,
+) -> AppResult<String> {
+    let name: Option<String> =
+        sqlx::query_scalar("SELECT name FROM git_providers WHERE id = $1")
+            .bind(provider_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(name) = name else {
+        return Err(sunmao_shared::AppError::Validation(format!(
+            "git_provider {provider_id} not found"
+        )));
+    };
+    Ok(name)
+}
+
 /// GET /api/projects
 pub async fn list(
     State(state): State<AppState>,
@@ -49,9 +120,9 @@ pub async fn list(
     }
     let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.db).await?;
 
-    let mut qb = sqlx::QueryBuilder::new(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at FROM projects WHERE 1=1",
-    );
+    let mut qb = sqlx::QueryBuilder::new(format!(
+        "SELECT {PROJECT_SELECT_COLS} FROM projects WHERE 1=1"
+    ));
     if let Some(ref ids) = visible {
         qb.push(" AND id = ANY(");
         qb.push_bind(ids.clone());
@@ -70,7 +141,8 @@ pub async fn list(
     qb.push_bind(query.offset());
 
     let rows: Vec<Project> = qb.build_query_as().fetch_all(&state.db).await?;
-    let items = rows.into_iter().map(ProjectResponse::from).collect();
+    let items: Vec<ProjectResponse> = rows.into_iter().map(ProjectResponse::from).collect();
+    let items = attach_git_provider_names(&state.db, items).await?;
 
     Ok(Json(ListResponse {
         items,
@@ -88,15 +160,15 @@ pub async fn get(
 ) -> AppResult<Json<ProjectResponse>> {
     require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.read").await?;
 
-    let project = sqlx::query_as::<_, Project>(
-        "SELECT id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at FROM projects WHERE id = $1",
-    )
-    .bind(id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+    let sql = format!("SELECT {PROJECT_SELECT_COLS} FROM projects WHERE id = $1");
+    let project = sqlx::query_as::<_, Project>(&sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
 
-    Ok(Json(ProjectResponse::from(project)))
+    let mut items = attach_git_provider_names(&state.db, vec![ProjectResponse::from(project)]).await?;
+    Ok(Json(items.pop().unwrap()))
 }
 
 async fn verify_project_credential_scope(
@@ -149,28 +221,44 @@ pub async fn create(
     if let Some(cid) = req.credential_id {
         verify_project_credential_scope(&state.db, cid, None).await?;
     }
+    let git_provider_name = if let Some(gp_id) = req.git_provider_id {
+        Some(verify_project_git_provider_scope(&state.db, gp_id, None).await?)
+    } else {
+        None
+    };
+    let repo_full_name = req
+        .repo_full_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let webhook_secret_enc = encrypt_optional_secret(&state, req.webhook_secret.as_deref())?;
 
     let mut tx = state.db.begin().await?;
-    let project = sqlx::query_as::<_, Project>(
-        r#"INSERT INTO projects (name, description, repo_url, default_branch, credential_id)
-           VALUES ($1, $2, $3, $4, $5)
-           RETURNING id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at"#,
-    )
-    .bind(&req.name)
-    .bind(&req.description)
-    .bind(&req.repo_url)
-    .bind(&req.default_branch)
-    .bind(req.credential_id)
-    .fetch_one(&mut *tx)
-    .await
-    .map_err(|e| {
-        if let Some(db_err) = e.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return sunmao_shared::AppError::Conflict(format!("project name '{}' already exists", req.name));
+    let insert_sql = format!(
+        "INSERT INTO projects (name, description, repo_url, default_branch, credential_id, git_provider_id, repo_full_name, webhook_secret_enc) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         RETURNING {PROJECT_SELECT_COLS}"
+    );
+    let project = sqlx::query_as::<_, Project>(&insert_sql)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(&req.repo_url)
+        .bind(&req.default_branch)
+        .bind(req.credential_id)
+        .bind(req.git_provider_id)
+        .bind(&repo_full_name)
+        .bind(&webhook_secret_enc)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if let Some(db_err) = e.as_database_error() {
+                if db_err.code().as_deref() == Some("23505") {
+                    return sunmao_shared::AppError::Conflict(format!("project name '{}' already exists", req.name));
+                }
             }
-        }
-        sunmao_shared::AppError::from(e)
-    })?;
+            sunmao_shared::AppError::from(e)
+        })?;
 
     // 非超级管理员创建项目时，自动赋予其本项目全套权限
     if let Some(Extension(ref user)) = auth {
@@ -193,7 +281,9 @@ pub async fn create(
     let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
     log_audit(&state, "create_project", "project", Some(&project.id.to_string()), &username).await;
 
-    Ok((StatusCode::CREATED, Json(ProjectResponse::from(project))))
+    let mut resp = ProjectResponse::from(project);
+    resp.git_provider_name = git_provider_name;
+    Ok((StatusCode::CREATED, Json(resp)))
 }
 
 /// PUT /api/projects/:id
@@ -205,35 +295,97 @@ pub async fn update(
     Json(req): Json<UpdateProjectRequest>,
 ) -> AppResult<Json<ProjectResponse>> {
     require_project(&state.db, auth.as_ref().map(|e| &e.0), id, "project.configure").await?;
-    if let Some(cid) = req.credential_id {
-        verify_project_credential_scope(&state.db, cid, Some(id)).await?;
+    if !req.clear_credential {
+        if let Some(cid) = req.credential_id {
+            verify_project_credential_scope(&state.db, cid, Some(id)).await?;
+        }
+    }
+    if !req.clear_git_provider {
+        if let Some(gp_id) = req.git_provider_id {
+            verify_project_git_provider_scope(&state.db, gp_id, Some(id)).await?;
+        }
     }
 
-    let project = sqlx::query_as::<_, Project>(
-        r#"UPDATE projects SET
-             name = COALESCE($2, name),
-             description = COALESCE($3, description),
-             repo_url = COALESCE($4, repo_url),
-             default_branch = COALESCE($5, default_branch),
-             credential_id = COALESCE($6, credential_id),
-             updated_at = now()
-           WHERE id = $1
-           RETURNING id, name, description, repo_url, default_branch, credential_id, inherit_global_permissions, created_at, updated_at"#,
-    )
-    .bind(id)
-    .bind(&req.name)
-    .bind(&req.description)
-    .bind(&req.repo_url)
-    .bind(&req.default_branch)
-    .bind(req.credential_id)
-    .fetch_optional(&state.db)
-    .await?
-    .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+    let select_sql = format!("SELECT {PROJECT_SELECT_COLS} FROM projects WHERE id = $1");
+    let existing = sqlx::query_as::<_, Project>(&select_sql)
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?
+        .ok_or_else(|| sunmao_shared::AppError::NotFound(format!("project {} not found", id)))?;
+
+    let next_credential_id = if req.clear_credential {
+        None
+    } else {
+        req.credential_id.or(existing.credential_id)
+    };
+    let next_git_provider_id = if req.clear_git_provider {
+        None
+    } else {
+        req.git_provider_id.or(existing.git_provider_id)
+    };
+    let next_repo_full_name = match req.repo_full_name {
+        Some(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => existing.repo_full_name,
+    };
+    let next_webhook_secret_enc = if req.clear_webhook_secret {
+        None
+    } else if let Some(ref raw) = req.webhook_secret {
+        if raw.trim().is_empty() {
+            existing.webhook_secret_enc
+        } else {
+            encrypt_optional_secret(&state, Some(raw))?
+        }
+    } else {
+        existing.webhook_secret_enc
+    };
+
+    let update_sql = format!(
+        "UPDATE projects SET \
+         name = COALESCE($2, name), \
+         description = COALESCE($3, description), \
+         repo_url = COALESCE($4, repo_url), \
+         default_branch = COALESCE($5, default_branch), \
+         credential_id = $6, \
+         git_provider_id = $7, \
+         repo_full_name = $8, \
+         webhook_secret_enc = $9, \
+         updated_at = now() \
+         WHERE id = $1 \
+         RETURNING {PROJECT_SELECT_COLS}"
+    );
+    let project = sqlx::query_as::<_, Project>(&update_sql)
+        .bind(id)
+        .bind(&req.name)
+        .bind(&req.description)
+        .bind(&req.repo_url)
+        .bind(&req.default_branch)
+        .bind(next_credential_id)
+        .bind(next_git_provider_id)
+        .bind(&next_repo_full_name)
+        .bind(&next_webhook_secret_enc)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| {
+            if let Some(db_err) = e.as_database_error() {
+                if db_err.code().as_deref() == Some("23505") {
+                    return sunmao_shared::AppError::Conflict("project name already exists".into());
+                }
+            }
+            sunmao_shared::AppError::from(e)
+        })?;
 
     let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
     log_audit(&state, "update_project", "project", Some(&project.id.to_string()), &username).await;
 
-    Ok(Json(ProjectResponse::from(project)))
+    let mut items = attach_git_provider_names(&state.db, vec![ProjectResponse::from(project)]).await?;
+    Ok(Json(items.pop().unwrap()))
 }
 
 /// DELETE /api/projects/:id

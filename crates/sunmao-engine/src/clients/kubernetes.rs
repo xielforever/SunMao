@@ -367,6 +367,242 @@ impl KubeClient {
         Ok(())
     }
 
+    /// 检查命名空间 RBAC 权限（通过 SelfSubjectAccessReview）
+    pub async fn check_namespace_rbac(
+        &self,
+        namespace: &str,
+    ) -> Vec<(String, String, bool, String)> {
+        use k8s_openapi::api::authorization::v1::{
+            ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+        };
+
+        let api: Api<SelfSubjectAccessReview> = Api::all(self.client.clone());
+        let checks = [
+            ("pods", "create", "创建构建 Pod"),
+            ("pods", "get", "读取 Pod 状态与日志"),
+            ("pods", "delete", "清理构建 Pod"),
+            ("secrets", "create", "创建临时 Secret"),
+            ("secrets", "delete", "清理临时 Secret"),
+            ("deployments", "patch", "滚动更新 Deployment"),
+        ];
+
+        let mut results = Vec::with_capacity(checks.len());
+        for (resource, verb, label) in checks {
+            let review = SelfSubjectAccessReview {
+                spec: SelfSubjectAccessReviewSpec {
+                    resource_attributes: Some(ResourceAttributes {
+                        namespace: Some(namespace.to_string()),
+                        verb: Some(verb.to_string()),
+                        resource: Some(resource.to_string()),
+                        group: if resource == "deployments" {
+                            Some("apps".to_string())
+                        } else {
+                            None
+                        },
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            match api.create(&PostParams::default(), &review).await {
+                Ok(resp) => {
+                    let status = resp.status.unwrap_or_default();
+                    let detail = if status.allowed {
+                        format!("{resource}.{verb} 允许")
+                    } else {
+                        status
+                            .reason
+                            .unwrap_or_else(|| format!("{resource}.{verb} 被拒绝"))
+                    };
+                    results.push((
+                        format!("rbac_{resource}_{verb}"),
+                        label.to_string(),
+                        status.allowed,
+                        detail,
+                    ));
+                }
+                Err(e) => {
+                    results.push((
+                        format!("rbac_{resource}_{verb}"),
+                        label.to_string(),
+                        false,
+                        format!("SelfSubjectAccessReview 调用失败: {e}"),
+                    ));
+                }
+            }
+        }
+        results
+    }
+
+    /// 检查命名空间是否存在
+    pub async fn check_namespace_exists(&self, namespace: &str) -> Result<bool, String> {
+        use k8s_openapi::api::core::v1::Namespace;
+
+        let api: Api<Namespace> = Api::all(self.client.clone());
+        match api.get_opt(namespace).await {
+            Ok(Some(_)) => Ok(true),
+            Ok(None) => Ok(false),
+            Err(e) => Err(format!("查询命名空间 '{namespace}' 失败: {e}")),
+        }
+    }
+
+    /// 校验 StorageClass 是否存在并读取其 provisioner
+    pub async fn check_storage_class_exists(&self, name: &str) -> Result<String, String> {
+        use k8s_openapi::api::storage::v1::StorageClass;
+
+        let api: Api<StorageClass> = Api::all(self.client.clone());
+        match api.get_opt(name).await {
+            Ok(Some(sc)) => Ok(sc.provisioner),
+            Ok(None) => Err(format!("StorageClass '{name}' 不存在")),
+            Err(e) => Err(format!("查询 StorageClass '{name}' 失败: {e}")),
+        }
+    }
+
+    /// 检查 PVC 是否存在且处于 Bound 状态
+    pub async fn check_pvc_bound(&self, namespace: &str, name: &str) -> Result<String, String> {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+        match api.get_opt(name).await {
+            Ok(Some(pvc)) => {
+                let phase = pvc
+                    .status
+                    .and_then(|s| s.phase)
+                    .unwrap_or_else(|| "Unknown".to_string());
+                if phase == "Bound" {
+                    Ok(phase)
+                } else {
+                    Err(format!("PVC '{namespace}/{name}' 当前状态为 {phase}（期望 Bound）"))
+                }
+            }
+            Ok(None) => Err(format!("PVC '{namespace}/{name}' 不存在")),
+            Err(e) => Err(format!("查询 PVC '{namespace}/{name}' 失败: {e}")),
+        }
+    }
+
+    /// 为构建创建临时 RWX PVC（支持跨节点共享工作区）
+    pub async fn create_rwx_pvc(
+        &self,
+        namespace: &str,
+        build_id: uuid::Uuid,
+        name: &str,
+        storage_class: Option<&str>,
+        access_mode: &str,
+        size: &str,
+    ) -> anyhow::Result<()> {
+        use k8s_openapi::api::core::v1::{
+            PersistentVolumeClaim, PersistentVolumeClaimSpec, VolumeResourceRequirements,
+        };
+
+        let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+        let labels = BTreeMap::from([
+            ("app.kubernetes.io/managed-by".to_string(), "sunmao".to_string()),
+            ("sunmao.dev/component".to_string(), "workspace-pvc".to_string()),
+            ("sunmao.dev/build-id".to_string(), build_id.to_string()),
+        ]);
+
+        let pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                namespace: Some(namespace.to_string()),
+                labels: Some(labels),
+                ..Default::default()
+            },
+            spec: Some(PersistentVolumeClaimSpec {
+                access_modes: Some(vec![if access_mode.trim().is_empty() {
+                    "ReadWriteMany".to_string()
+                } else {
+                    access_mode.trim().to_string()
+                }]),
+                storage_class_name: storage_class
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                resources: Some(VolumeResourceRequirements {
+                    requests: Some(BTreeMap::from([(
+                        "storage".to_string(),
+                        Quantity(if size.trim().is_empty() {
+                            "10Gi".to_string()
+                        } else {
+                            size.trim().to_string()
+                        }),
+                    )])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        match pvcs.create(&PostParams::default(), &pvc).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 409 => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// 删除指定 PVC（忽略 404）
+    pub async fn delete_pvc(&self, namespace: &str, name: &str) -> anyhow::Result<()> {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+
+        let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+        match pvcs.delete(name, &DeleteParams::default()).await {
+            Ok(_) | Err(_) => {}
+        }
+        Ok(())
+    }
+
+    /// 清理超期的构建临时 PVC
+    pub async fn cleanup_expired_build_pvcs(
+        &self,
+        namespace: &str,
+        max_age_secs: u64,
+    ) -> anyhow::Result<u32> {
+        use k8s_openapi::api::core::v1::PersistentVolumeClaim;
+
+        let pvcs: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), namespace);
+        let lp = ListParams::default().labels("sunmao.dev/component=workspace-pvc");
+        let list = pvcs.list(&lp).await?;
+        let now = chrono::Utc::now();
+        let mut deleted = 0u32;
+        for pvc in list.items {
+            let name = pvc.metadata.name.as_deref().unwrap_or_default();
+            let created = pvc
+                .metadata
+                .creation_timestamp
+                .as_ref()
+                .map(|t| t.0)
+                .unwrap_or(now);
+            let age = (now - created).num_seconds().max(0) as u64;
+            if age > max_age_secs {
+                let _ = self.delete_pvc(namespace, name).await;
+                deleted += 1;
+            }
+        }
+        Ok(deleted)
+    }
+
+    /// 将平台托管 Helm Chart 文件树写入临时 Opaque Secret（返回 `(secret_key, relative_path)` 映射供 KeyToPath 挂载）
+    pub async fn create_chart_files_secret(
+        &self,
+        namespace: &str,
+        build_id: uuid::Uuid,
+        secret_name: &str,
+        files: &BTreeMap<String, String>,
+    ) -> anyhow::Result<Vec<(String, String)>> {
+        let mut entries = BTreeMap::new();
+        let mut items = Vec::with_capacity(files.len());
+        for (idx, (rel_path, content)) in files.iter().enumerate() {
+            let key = format!("f{idx}");
+            entries.insert(key.clone(), content.as_bytes().to_vec());
+            items.push((key, rel_path.trim().trim_start_matches('/').to_string()));
+        }
+        self.create_opaque_secret_for_build(namespace, secret_name, Some(build_id), entries)
+            .await?;
+        Ok(items)
+    }
+
     /// Patch Deployment 的容器镜像
     pub async fn patch_deployment_image(
         &self,
@@ -991,6 +1227,173 @@ pub fn build_helm_pod(
 pub fn attach_build_id_label(pod: &mut Pod, build_id: uuid::Uuid) {
     let labels = pod.metadata.labels.get_or_insert_with(BTreeMap::new);
     labels.insert("sunmao.dev/build-id".to_string(), build_id.to_string());
+}
+
+/// 将平台托管 Helm Chart Secret 挂载到 `/var/run/sunmao-chart`（按相对路径还原目录结构，彻底解除对 hostPath 的依赖）
+pub fn apply_chart_secret_to_pod(
+    pod: &mut Pod,
+    secret_name: &str,
+    items: &[(String, String)],
+) {
+    use k8s_openapi::api::core::v1::{KeyToPath, SecretVolumeSource, Volume, VolumeMount};
+
+    let Some(spec) = pod.spec.as_mut() else {
+        return;
+    };
+    let key_items: Vec<KeyToPath> = items
+        .iter()
+        .map(|(k, p)| KeyToPath {
+            key: k.clone(),
+            path: p.clone(),
+            ..Default::default()
+        })
+        .collect();
+
+    let vols = spec.volumes.get_or_insert_with(Vec::new);
+    vols.push(Volume {
+        name: "sunmao-chart".to_string(),
+        secret: Some(SecretVolumeSource {
+            secret_name: Some(secret_name.to_string()),
+            items: Some(key_items),
+            default_mode: Some(0o444),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    if let Some(main) = spec.containers.first_mut() {
+        let mounts = main.volume_mounts.get_or_insert_with(Vec::new);
+        mounts.push(VolumeMount {
+            name: "sunmao-chart".to_string(),
+            mount_path: "/var/run/sunmao-chart".to_string(),
+            read_only: Some(true),
+            ..Default::default()
+        });
+    }
+}
+
+/// 为 Pod 挂载统一的工作区后端（HostPath / RWX PVC / S3-MinIO ObjectStore Sync InitContainer）
+pub fn apply_workspace_mount_to_pod(
+    pod: &mut Pod,
+    mount: &crate::workspace::KubeWorkspaceMount,
+) {
+    use k8s_openapi::api::core::v1::{
+        EmptyDirVolumeSource, PersistentVolumeClaimVolumeSource, SecretVolumeSource, Volume,
+        VolumeMount,
+    };
+
+    let Some(spec) = pod.spec.as_mut() else {
+        return;
+    };
+    let vols = spec.volumes.get_or_insert_with(Vec::new);
+    vols.retain(|v| v.name != "workspace" && v.name != "workspace-sync-sec");
+
+    let mut sub_path: Option<String> = None;
+    match mount {
+        crate::workspace::KubeWorkspaceMount::HostPath { host_path, node_name } => {
+            vols.push(Volume {
+                name: "workspace".to_string(),
+                host_path: Some(k8s_openapi::api::core::v1::HostPathVolumeSource {
+                    path: host_path.clone(),
+                    type_: Some("DirectoryOrCreate".to_string()),
+                }),
+                ..Default::default()
+            });
+            spec.node_name = node_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+        crate::workspace::KubeWorkspaceMount::Pvc { claim_name, sub_path: sp } => {
+            sub_path = sp.clone();
+            vols.push(Volume {
+                name: "workspace".to_string(),
+                persistent_volume_claim: Some(PersistentVolumeClaimVolumeSource {
+                    claim_name: claim_name.clone(),
+                    read_only: Some(false),
+                }),
+                ..Default::default()
+            });
+            spec.node_name = None;
+        }
+        crate::workspace::KubeWorkspaceMount::ObjectStoreInit {
+            sync_image,
+            tls_verify,
+            ca_cert,
+            secret_name,
+            ..
+        } => {
+            vols.push(Volume {
+                name: "workspace".to_string(),
+                empty_dir: Some(EmptyDirVolumeSource::default()),
+                ..Default::default()
+            });
+            vols.push(Volume {
+                name: "workspace-sync-sec".to_string(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(secret_name.clone()),
+                    default_mode: Some(0o400),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            spec.node_name = None;
+
+            let tls_flag = if !tls_verify {
+                "--no-check-certificate "
+            } else if ca_cert.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) {
+                "--ca-certificate=/var/run/sunmao-sync/ca.crt "
+            } else {
+                ""
+            };
+            let script = format!(
+                "set -e; URL=$(cat /var/run/sunmao-sync/url); mkdir -p /workspace; \
+                 if command -v curl >/dev/null 2>&1; then \
+                   curl -fsSL {} \"$URL\" | tar -xf - -C /workspace; \
+                 else \
+                   wget -qO- {} \"$URL\" | tar -xf - -C /workspace; \
+                 fi",
+                if !tls_verify { "-k" } else if ca_cert.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()) { "--cacert /var/run/sunmao-sync/ca.crt" } else { "" },
+                tls_flag,
+            );
+            let init = Container {
+                name: "workspace-sync".to_string(),
+                image: Some(sync_image.clone()),
+                command: Some(vec!["/bin/sh".to_string(), "-c".to_string()]),
+                args: Some(vec![script]),
+                volume_mounts: Some(vec![
+                    VolumeMount {
+                        name: "workspace".to_string(),
+                        mount_path: "/workspace".to_string(),
+                        ..Default::default()
+                    },
+                    VolumeMount {
+                        name: "workspace-sync-sec".to_string(),
+                        mount_path: "/var/run/sunmao-sync".to_string(),
+                        read_only: Some(true),
+                        ..Default::default()
+                    },
+                ]),
+                ..Default::default()
+            };
+            spec.init_containers
+                .get_or_insert_with(Vec::new)
+                .insert(0, init);
+        }
+    }
+
+    if let Some(main) = spec.containers.first_mut() {
+        let mounts = main.volume_mounts.get_or_insert_with(Vec::new);
+        mounts.retain(|m| m.name != "workspace");
+        mounts.push(VolumeMount {
+            name: "workspace".to_string(),
+            mount_path: "/workspace".to_string(),
+            sub_path,
+            ..Default::default()
+        });
+        main.working_dir = Some("/workspace".to_string());
+    }
 }
 
 /// 判断托管 Pod/Secret 是否属于指定终态构建集合（优先标签精确匹配，其次短前缀兜底）

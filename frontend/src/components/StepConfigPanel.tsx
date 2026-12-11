@@ -20,9 +20,23 @@ import {
 import { DeleteOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import { getUserOptions } from '../api/users';
 import { getCredentials } from '../api/credentials';
+import { getClusters } from '../api/clusters';
+import { getRegistries } from '../api/registries';
+import { getToolchainHelmVersions } from '../api/toolchain';
+import { getHostGroups, getHosts } from '../api/hosts';
 import { getStepTypeMeta, type FormFieldDef } from '../utils/stepConfig';
 import { palette } from '../theme';
-import type { Credential, ShellCredentialBinding, StepDef, UserOption } from '../types';
+import type {
+  ArtifactRegistry,
+  ContainerCluster,
+  Credential,
+  ShellCredentialBinding,
+  SshHost,
+  SshHostGroup,
+  StepDef,
+  ToolchainHelmVersionOption,
+  UserOption,
+} from '../types';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -298,7 +312,23 @@ const FieldControl: React.FC<{
   onChange?: (value: any) => void;
   userOptions?: UserOption[];
   credentials?: Credential[];
-}> = ({ field, value, onChange, userOptions, credentials = [] }) => {
+  deployClusters?: ContainerCluster[];
+  registries?: ArtifactRegistry[];
+  helmVersions?: ToolchainHelmVersionOption[];
+  hostGroups?: SshHostGroup[];
+  sshHosts?: SshHost[];
+}> = ({
+  field,
+  value,
+  onChange,
+  userOptions,
+  credentials = [],
+  deployClusters = [],
+  registries = [],
+  helmVersions = [],
+  hostGroups = [],
+  sshHosts = [],
+}) => {
   switch (field.control) {
     case 'number':
       return (
@@ -322,7 +352,19 @@ const FieldControl: React.FC<{
           options={field.options?.map(o => ({ value: o, label: o }))}
         />
       );
-    case 'tags':
+    case 'tags': {
+      const tagOptions =
+        field.name === 'approvers' && userOptions
+          ? userOptions.map((u) => ({
+              value: u.username,
+              label: u.display_name ? `${u.username} (${u.display_name})` : u.username,
+            }))
+          : field.assetKind === 'ssh_hosts'
+            ? sshHosts.map((h) => ({
+                value: h.name,
+                label: `${h.name} (${h.username}@${h.address})`,
+              }))
+            : undefined;
       return (
         <Select
           mode="tags"
@@ -331,16 +373,10 @@ const FieldControl: React.FC<{
           value={value || []}
           onChange={onChange}
           tokenSeparators={[',']}
-          options={
-            field.name === 'approvers' && userOptions
-              ? userOptions.map((u) => ({
-                  value: u.username,
-                  label: u.display_name ? `${u.username} (${u.display_name})` : u.username,
-                }))
-              : undefined
-          }
+          options={tagOptions}
         />
       );
+    }
     case 'textarea':
       return (
         <TextArea
@@ -502,6 +538,43 @@ const FieldControl: React.FC<{
         />
       );
     default: // 'input'
+      if (field.assetKind) {
+        let assetOpts: { value: string; label: string }[] = [];
+        if (field.assetKind === 'deploy_cluster') {
+          assetOpts = deployClusters.map((c) => ({
+            value: c.name,
+            label: `${c.name} (${c.kind} · ${c.env_tag})`,
+          }));
+        } else if (field.assetKind === 'oci_registry') {
+          assetOpts = registries
+            .filter((r) => r.kind === 'oci')
+            .map((r) => ({ value: r.name, label: `${r.name} (${r.endpoint})` }));
+        } else if (field.assetKind === 'helm_repo') {
+          assetOpts = registries.map((r) => ({
+            value: r.name,
+            label: `${r.name} [${r.kind}] (${r.endpoint})`,
+          }));
+        } else if (field.assetKind === 'helm_version') {
+          assetOpts = helmVersions.map((hv) => ({
+            value: hv.version,
+            label: `${hv.version} (${hv.image})`,
+          }));
+        } else if (field.assetKind === 'host_group') {
+          assetOpts = hostGroups.map((g) => ({
+            value: g.name,
+            label: `${g.name} (${g.members.length} 台 · ${g.env_tag})`,
+          }));
+        }
+        return (
+          <AutoComplete
+            allowClear
+            placeholder={field.placeholder}
+            value={value}
+            onChange={(v) => onChange?.(v)}
+            options={assetOpts}
+          />
+        );
+      }
       if (field.credCapability) {
         const capCreds = credentials.filter(
           (c) => (c.capabilities?.includes(field.credCapability!) ?? false) || c.cred_type === field.credCapability
@@ -559,6 +632,37 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
     retry: false,
   });
   const credentials = credsData?.items ?? [];
+
+  const { data: deployClusters = [] } = useQuery({
+    queryKey: ['clusters-deploy-target'],
+    queryFn: () => getClusters({ role: 'deploy_target' }),
+    enabled: open,
+    retry: false,
+  });
+  const { data: registries = [] } = useQuery({
+    queryKey: ['registries-all'],
+    queryFn: () => getRegistries(),
+    enabled: open,
+    retry: false,
+  });
+  const { data: helmVersions = [] } = useQuery({
+    queryKey: ['toolchain-helm-versions'],
+    queryFn: getToolchainHelmVersions,
+    enabled: open,
+    retry: false,
+  });
+  const { data: hostGroups = [] } = useQuery({
+    queryKey: ['host-groups-all'],
+    queryFn: () => getHostGroups(),
+    enabled: open && step?.type === 'ssh_deploy',
+    retry: false,
+  });
+  const { data: sshHosts = [] } = useQuery({
+    queryKey: ['hosts-all'],
+    queryFn: () => getHosts(),
+    enabled: open && step?.type === 'ssh_deploy',
+    retry: false,
+  });
 
   // Build form values from step data
   useEffect(() => {
@@ -800,7 +904,16 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
                     <div>
                       {subConfig.fields.map(sf => (
                         <Form.Item key={sf.name} name={`${f.substruct}_${sf.name}`} label={sf.label} required={sf.required}>
-                          <FieldControl field={sf} userOptions={userOptions} credentials={credentials} />
+                          <FieldControl
+                            field={sf}
+                            userOptions={userOptions}
+                            credentials={credentials}
+                            deployClusters={deployClusters}
+                            registries={registries}
+                            helmVersions={helmVersions}
+                            hostGroups={hostGroups}
+                            sshHosts={sshHosts}
+                          />
                         </Form.Item>
                       ))}
                     </div>
@@ -812,7 +925,16 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
 
           return (
             <Form.Item key={f.name} name={f.name} label={f.label} required={f.required} tooltip={f.tooltip}>
-              <FieldControl field={f} userOptions={userOptions} credentials={credentials} />
+              <FieldControl
+                field={f}
+                userOptions={userOptions}
+                credentials={credentials}
+                deployClusters={deployClusters}
+                registries={registries}
+                helmVersions={helmVersions}
+                hostGroups={hostGroups}
+                sshHosts={sshHosts}
+              />
             </Form.Item>
           );
         })}

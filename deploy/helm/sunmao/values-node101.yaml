@@ -28,7 +28,7 @@ server:
   image:
     repository: 10.40.64.101:30002/sunmao/sunmao-server
     # 构建推送时按实际镜像 Tag 覆盖
-    tag: v0.2.0
+    tag: v0.3.0
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -44,7 +44,7 @@ frontend:
   image:
     repository: 10.40.64.101:30002/sunmao/sunmao-frontend
     # 构建推送时按实际镜像 Tag 覆盖
-    tag: v0.2.0
+    tag: v0.3.0
     pullPolicy: IfNotPresent
 
 config:
@@ -56,11 +56,6 @@ config:
     gitImage: 10.40.64.101:30002/dockerhub/alpine/git:latest
     helmImage: 10.40.64.101:30002/dockerhub/alpine/helm:3.17.3
     defaultShellImage: 10.40.64.101:30002/dockerhub/library/alpine:3.19
-
-  swr:
-    region: ""
-    registry: 10.40.64.101:30002
-    organization: sunmao
 
   nacos:
     enabled: true

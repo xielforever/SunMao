@@ -2,7 +2,6 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Table, Button, Space, Modal, Input, message, Typography, Card } from 'antd';
-import { CheckCircleOutlined, CloseCircleOutlined } from '@ant-design/icons';
 import { getApprovals } from '../api/approvals';
 import { tokens } from '../theme';
 import { approveBuild, rejectBuild } from '../api/builds';
@@ -45,7 +44,7 @@ const Approvals: React.FC = () => {
       title: '#',
       dataIndex: 'number',
       key: 'number',
-      width: 62,
+      width: 56,
       render: (n: number, record: any) => (
         <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>
           #{n}
@@ -56,7 +55,7 @@ const Approvals: React.FC = () => {
       title: '项目',
       dataIndex: 'project_name',
       key: 'project_name',
-      width: 120,
+      width: 108,
       render: (v: string) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -77,7 +76,7 @@ const Approvals: React.FC = () => {
       title: '分支',
       dataIndex: 'branch',
       key: 'branch',
-      width: 96,
+      width: 88,
       render: (v: string) => (
         <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -88,14 +87,14 @@ const Approvals: React.FC = () => {
       title: '触发者',
       dataIndex: 'triggered_by',
       key: 'triggered_by',
-      width: 76,
+      width: 88,
       render: (v: string) => (v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v),
     },
     {
       title: '等待步骤',
       dataIndex: 'step_name',
       key: 'step_name',
-      width: 118,
+      width: 108,
       render: (v: string) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -118,7 +117,7 @@ const Approvals: React.FC = () => {
     {
       title: '超时 / 已等待',
       key: 'countdown',
-      width: 168,
+      width: 176,
       render: (_: any, record: any) => {
         const mins = record.waiting_since ? dayjs().diff(dayjs(record.waiting_since), 'minute') : null;
         const waitedText =
@@ -138,13 +137,12 @@ const Approvals: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 148,
+      width: 120,
       render: (_: any, record: any) => (
         <Space size={4}>
           <Button
             size="small"
             type="primary"
-            icon={<CheckCircleOutlined />}
             onClick={() => setActionTarget({ id: record.id, action: 'approve' })}
           >
             批准
@@ -152,7 +150,6 @@ const Approvals: React.FC = () => {
           <Button
             size="small"
             danger
-            icon={<CloseCircleOutlined />}
             onClick={() => setActionTarget({ id: record.id, action: 'reject' })}
           >
             拒绝
@@ -172,7 +169,7 @@ const Approvals: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 960 }}
+          size="small"
           columns={columns}
           dataSource={approvals}
           loading={isLoading}

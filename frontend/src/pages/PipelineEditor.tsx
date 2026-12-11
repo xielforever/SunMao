@@ -24,9 +24,6 @@ import { palette, tintStyle, tokens, type ToneName } from '../theme';
 
 const { Text } = Typography;
 
-/** 编辑器页面主体高度：100vh 扣减 外层padding16×2 + Header60 + gap16 + Content padding24×2 */
-const EDITOR_HEIGHT = 'calc(100vh - 156px)';
-
 const DEFAULT_YAML = `name: my-pipeline
 description: ""
 
@@ -359,16 +356,16 @@ const PipelineEditor: React.FC = () => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: EDITOR_HEIGHT }}>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: '1 1 0px', minHeight: 0, overflow: 'hidden' }}>
       {/* Header */}
-      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: tokens.space.md, flexShrink: 0 }}>
-        <Space>
-          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>返回</Button>
-          <h2 className="sm-page-title" style={{ margin: 0 }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: tokens.space.md, flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flex: '1 1 220px' }}>
+          <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)} style={{ flex: 'none' }}>返回</Button>
+          <h2 className="sm-page-title" style={{ margin: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={isNew ? '新建管道' : pipeline?.name || ''}>
             {isNew ? '新建管道' : `编辑: ${pipeline?.name || ''}`}
           </h2>
-        </Space>
-        <Space>
+        </div>
+        <Space wrap>
           <Button icon={<FileTextOutlined />} onClick={() => setTemplateModalOpen(true)} disabled={!isNew}>
             从模板创建
           </Button>
@@ -595,7 +592,6 @@ const PipelineEditor: React.FC = () => {
               size="small"
               rowKey={(r, idx) => `${r.step_name}-${r.role}-${r.original_image}-${idx}`}
               pagination={false}
-              scroll={{ x: 740 }}
               dataSource={preflightResult.image_analysis ?? []}
               locale={{ emptyText: '当前流水线未提取到容器镜像依赖' }}
               columns={[

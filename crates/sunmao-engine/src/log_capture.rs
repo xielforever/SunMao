@@ -87,6 +87,32 @@ impl SecretMasker {
         }
     }
 
+    /// 按显式 `secret_keys` 列表将凭证 JSON 中的敏感字段注册进日志脱敏掩码器。
+    ///
+    /// - 若 `secret_keys` 非空：精确注册清单内每个键的字符串值（不再漏过 `sk` / `dsn` / `cert_pem` / `value` 等自定义字段名）；
+    /// - 若 `secret_keys` 为空：回退到 `register_json_secrets` 关键词匹配。
+    pub fn register_json_secrets_with_keys(
+        &self,
+        value: &serde_json::Value,
+        secret_keys: &[String],
+    ) {
+        if secret_keys.is_empty() {
+            self.register_json_secrets(value);
+            return;
+        }
+        if let Some(obj) = value.as_object() {
+            for k in secret_keys {
+                if let Some(v) = obj.get(k) {
+                    if let Some(s) = v.as_str() {
+                        self.register(s);
+                    } else {
+                        self.register_json_secrets(v);
+                    }
+                }
+            }
+        }
+    }
+
     /// 递归遍历凭证 JSON，将敏感字段值注册进掩码器
     pub fn register_json_secrets(&self, value: &serde_json::Value) {
         match value {
@@ -269,5 +295,25 @@ mod tests {
         assert!(log.full_log().contains("user=deployer reg=ghcr.io pass=***"));
         assert!(!log.full_log().contains("my-db-password-123"));
         assert!(!log.full_log().contains("kube-secret-9988"));
+    }
+
+    #[test]
+    fn test_secret_masker_explicit_custom_keys() {
+        let masker = SecretMasker::new();
+        let cred = serde_json::json!({
+            "endpoint": "https://oss-cn-hangzhou.aliyuncs.com",
+            "sk": "aliyun-sk-xyz-998877",
+            "dsn": "postgres://app:mysecret@10.0.0.2:5432/prod",
+            "cert_pem": "-----BEGIN CERT-----\nLINE_SECRET_PEM_ABC\n-----END CERT-----"
+        });
+        let secret_keys = vec!["sk".into(), "dsn".into(), "cert_pem".into()];
+        masker.register_json_secrets_with_keys(&cred, &secret_keys);
+
+        let line = "ep=https://oss-cn-hangzhou.aliyuncs.com sk=aliyun-sk-xyz-998877 dsn=postgres://app:mysecret@10.0.0.2:5432/prod pem=LINE_SECRET_PEM_ABC";
+        let masked = masker.mask(line);
+        assert!(masked.contains("ep=https://oss-cn-hangzhou.aliyuncs.com"));
+        assert!(!masked.contains("aliyun-sk-xyz-998877"));
+        assert!(!masked.contains("mysecret"));
+        assert!(!masked.contains("LINE_SECRET_PEM_ABC"));
     }
 }

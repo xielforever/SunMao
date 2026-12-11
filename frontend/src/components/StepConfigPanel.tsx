@@ -1,11 +1,28 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Drawer, Form, Input, InputNumber, Switch, Select, Button, Space, message, Typography, Collapse } from 'antd';
-import { DeleteOutlined, PlusOutlined } from '@ant-design/icons';
+import {
+  AutoComplete,
+  Button,
+  Collapse,
+  Drawer,
+  Form,
+  Input,
+  InputNumber,
+  Popover,
+  Radio,
+  Select,
+  Space,
+  Switch,
+  Tag,
+  Typography,
+  message,
+} from 'antd';
+import { DeleteOutlined, KeyOutlined, PlusOutlined } from '@ant-design/icons';
 import { getUserOptions } from '../api/users';
+import { getCredentials } from '../api/credentials';
 import { getStepTypeMeta, type FormFieldDef } from '../utils/stepConfig';
 import { palette } from '../theme';
-import type { StepDef, UserOption } from '../types';
+import type { Credential, ShellCredentialBinding, StepDef, UserOption } from '../types';
 
 const { TextArea } = Input;
 const { Text } = Typography;
@@ -18,13 +35,270 @@ interface StepConfigPanelProps {
   onClose: () => void;
 }
 
+/** 快捷选取 `cred:<name>.<field>` 弹窗选择器 */
+const CredRefPicker: React.FC<{
+  credentials: Credential[];
+  onPick: (expr: string) => void;
+  buttonText?: string;
+}> = ({ credentials, onPick, buttonText = '插入凭证' }) => {
+  const [open, setOpen] = useState(false);
+  const [selectedCred, setSelectedCred] = useState<string | undefined>();
+
+  const credObj = credentials.find((c) => c.name === selectedCred);
+  const fieldOptions = (credObj?.field_keys && credObj.field_keys.length > 0)
+    ? credObj.field_keys
+    : ['value', 'token', 'password', 'content'];
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={setOpen}
+      trigger="click"
+      title="选择引用凭证与字段"
+      content={
+        <Space direction="vertical" size={8} style={{ width: 250 }}>
+          <Select
+            size="small"
+            showSearch
+            optionFilterProp="label"
+            placeholder="选择凭证"
+            value={selectedCred}
+            onChange={(v) => setSelectedCred(v)}
+            options={credentials.map((c) => ({
+              value: c.name,
+              label: `${c.name} (${c.type_label || c.cred_type})`,
+            }))}
+          />
+          {selectedCred && (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>
+              {fieldOptions.map((fk) => (
+                <Tag
+                  key={fk}
+                  color="blue"
+                  style={{ cursor: 'pointer', margin: 0 }}
+                  onClick={() => {
+                    onPick(`cred:${selectedCred}.${fk}`);
+                    setOpen(false);
+                  }}
+                >
+                  {fk}
+                </Tag>
+              ))}
+            </div>
+          )}
+        </Space>
+      }
+    >
+      <Button size="small" icon={<KeyOutlined />} title="插入 cred:<凭证名>.<字段>">
+        {buttonText}
+      </Button>
+    </Popover>
+  );
+};
+
+/** Shell 步骤声明式凭证绑定编辑器 */
+const ShellCredentialsControl: React.FC<{
+  value?: ShellCredentialBinding[];
+  onChange?: (val: ShellCredentialBinding[]) => void;
+  credentials: Credential[];
+}> = ({ value = [], onChange, credentials }) => {
+  const items = Array.isArray(value) ? value : [];
+
+  const updateItem = (idx: number, patch: Partial<ShellCredentialBinding>) => {
+    const next = [...items];
+    next[idx] = { ...next[idx], ...patch };
+    onChange?.(next);
+  };
+
+  const modeOf = (b: ShellCredentialBinding): 'prefix' | 'map' | 'file' => {
+    if (b.file_env || b.mount_path || b.field) return 'file';
+    if (b.env && Object.keys(b.env).length > 0) return 'map';
+    return 'prefix';
+  };
+
+  return (
+    <Space direction="vertical" size={8} style={{ width: '100%' }}>
+      {items.map((item, idx) => {
+        const matchedCred = credentials.find((c) => c.name === item.credential);
+        const fieldKeys = matchedCred?.field_keys ?? [];
+        const mode = modeOf(item);
+        return (
+          <div
+            key={idx}
+            style={{
+              border: `1px solid ${palette.border}`,
+              borderRadius: 8,
+              padding: 8,
+              background: 'rgba(255,255,255,0.45)',
+            }}
+          >
+            <Space style={{ width: '100%', justifyContent: 'space-between', marginBottom: 6 }}>
+              <Select
+                size="small"
+                showSearch
+                optionFilterProp="label"
+                style={{ width: 250 }}
+                placeholder="选择凭证"
+                value={item.credential || undefined}
+                onChange={(v) => updateItem(idx, { credential: v })}
+                options={credentials.map((c) => ({
+                  value: c.name,
+                  label: `${c.name} (${c.type_label || c.cred_type})`,
+                }))}
+              />
+              <Button
+                size="small"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() => onChange?.(items.filter((_, j) => j !== idx))}
+              />
+            </Space>
+
+            <Radio.Group
+              size="small"
+              value={mode}
+              style={{ marginBottom: 8, display: 'block' }}
+              onChange={(e) => {
+                const m = e.target.value as 'prefix' | 'map' | 'file';
+                if (m === 'prefix') {
+                  updateItem(idx, {
+                    env_prefix: item.env_prefix ?? '',
+                    env: undefined,
+                    field: undefined,
+                    file_env: undefined,
+                    mount_path: undefined,
+                  });
+                } else if (m === 'map') {
+                  updateItem(idx, {
+                    env_prefix: undefined,
+                    env: item.env && Object.keys(item.env).length > 0 ? item.env : { '': fieldKeys[0] || '' },
+                    field: undefined,
+                    file_env: undefined,
+                    mount_path: undefined,
+                  });
+                } else {
+                  updateItem(idx, {
+                    env_prefix: undefined,
+                    env: undefined,
+                    field: fieldKeys.includes('content') ? 'content' : fieldKeys[0] || 'content',
+                    file_env: 'CRED_FILE_PATH',
+                  });
+                }
+              }}
+            >
+              <Radio.Button value="prefix">整组环境变量前缀</Radio.Button>
+              <Radio.Button value="map">指定字段映射</Radio.Button>
+              <Radio.Button value="file">只读文件挂载 (0400)</Radio.Button>
+            </Radio.Group>
+
+            {mode === 'prefix' && (
+              <Input
+                size="small"
+                addonBefore="env_prefix"
+                placeholder="如 OSS_（留空直接用字段大写名）"
+                value={item.env_prefix ?? ''}
+                onChange={(e) => updateItem(idx, { env_prefix: e.target.value })}
+              />
+            )}
+
+            {mode === 'map' && (
+              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                {Object.entries(item.env || {}).map(([envName, fieldName], mIdx) => (
+                  <Space key={mIdx} style={{ width: '100%' }}>
+                    <Input
+                      size="small"
+                      style={{ width: 150 }}
+                      placeholder="ENV_VAR"
+                      value={envName}
+                      onChange={(e) => {
+                        const nextEnv = { ...(item.env || {}) };
+                        delete nextEnv[envName];
+                        nextEnv[e.target.value] = fieldName;
+                        updateItem(idx, { env: nextEnv });
+                      }}
+                    />
+                    <AutoComplete
+                      size="small"
+                      style={{ width: 140 }}
+                      placeholder="凭证字段名"
+                      value={fieldName}
+                      options={fieldKeys.map((fk) => ({ value: fk, label: fk }))}
+                      onChange={(v) => updateItem(idx, { env: { ...(item.env || {}), [envName]: v } })}
+                    />
+                    <Button
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                      onClick={() => {
+                        const nextEnv = { ...(item.env || {}) };
+                        delete nextEnv[envName];
+                        updateItem(idx, { env: nextEnv });
+                      }}
+                    />
+                  </Space>
+                ))}
+                <Button
+                  size="small"
+                  type="dashed"
+                  icon={<PlusOutlined />}
+                  onClick={() =>
+                    updateItem(idx, { env: { ...(item.env || {}), '': fieldKeys[0] || '' } })
+                  }
+                >
+                  添加映射
+                </Button>
+              </Space>
+            )}
+
+            {mode === 'file' && (
+              <Space direction="vertical" size={4} style={{ width: '100%' }}>
+                <AutoComplete
+                  size="small"
+                  style={{ width: '100%' }}
+                  placeholder="字段名 (如 content / private_key)"
+                  value={item.field ?? ''}
+                  options={fieldKeys.map((fk) => ({ value: fk, label: fk }))}
+                  onChange={(v) => updateItem(idx, { field: v })}
+                />
+                <Input
+                  size="small"
+                  addonBefore="file_env"
+                  placeholder="路径写入该环境变量，如 CERT_PATH"
+                  value={item.file_env ?? ''}
+                  onChange={(e) => updateItem(idx, { file_env: e.target.value })}
+                />
+                <Input
+                  size="small"
+                  addonBefore="mount_path"
+                  placeholder="可选容器内绝对路径，如 /var/run/secrets/cert.pem"
+                  value={item.mount_path ?? ''}
+                  onChange={(e) => updateItem(idx, { mount_path: e.target.value })}
+                />
+              </Space>
+            )}
+          </div>
+        );
+      })}
+      <Button
+        size="small"
+        type="dashed"
+        icon={<PlusOutlined />}
+        onClick={() => onChange?.([...items, { credential: '', env_prefix: '' }])}
+      >
+        添加挂载凭证
+      </Button>
+    </Space>
+  );
+};
+
 /** 单字段控件 */
 const FieldControl: React.FC<{
   field: FormFieldDef;
   value?: any;
   onChange?: (value: any) => void;
   userOptions?: UserOption[];
-}> = ({ field, value, onChange, userOptions }) => {
+  credentials?: Credential[];
+}> = ({ field, value, onChange, userOptions, credentials = [] }) => {
   switch (field.control) {
     case 'number':
       return (
@@ -98,9 +372,16 @@ const FieldControl: React.FC<{
                 size="small"
                 placeholder="Value"
                 value={v}
-                style={{ width: 180 }}
+                style={{ width: field.allowCredRef ? 150 : 180 }}
                 onChange={(e) => onChange?.({ ...(value || {}), [k]: e.target.value })}
               />
+              {field.allowCredRef && credentials.length > 0 && (
+                <CredRefPicker
+                  credentials={credentials}
+                  buttonText="凭证"
+                  onPick={(expr) => onChange?.({ ...(value || {}), [k]: expr })}
+                />
+              )}
               <Button
                 size="small"
                 icon={<DeleteOutlined />}
@@ -212,7 +493,44 @@ const FieldControl: React.FC<{
         </Space>
       );
     }
+    case 'shellCredentials':
+      return (
+        <ShellCredentialsControl
+          value={value}
+          onChange={onChange}
+          credentials={credentials}
+        />
+      );
     default: // 'input'
+      if (field.credCapability) {
+        const capCreds = credentials.filter(
+          (c) => (c.capabilities?.includes(field.credCapability!) ?? false) || c.cred_type === field.credCapability
+        );
+        return (
+          <AutoComplete
+            allowClear
+            placeholder={field.placeholder}
+            value={value}
+            onChange={(v) => onChange?.(v)}
+            options={capCreds.map((c) => ({
+              value: c.name,
+              label: `${c.name} (${c.type_label || c.cred_type})${c.scope === 'project' ? ` · ${c.project_name || '项目'}` : ''}`,
+            }))}
+          />
+        );
+      }
+      if (field.allowCredRef && credentials.length > 0) {
+        return (
+          <Space.Compact style={{ width: '100%' }}>
+            <Input
+              placeholder={field.placeholder}
+              value={value}
+              onChange={(e) => onChange?.(e.target.value)}
+            />
+            <CredRefPicker credentials={credentials} onPick={(expr) => onChange?.(expr)} />
+          </Space.Compact>
+        );
+      }
       return (
         <Input
           placeholder={field.placeholder}
@@ -234,6 +552,13 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
     enabled: open && step?.type === 'manual_approval',
     retry: false,
   });
+  const { data: credsData } = useQuery({
+    queryKey: ['credentials-all'],
+    queryFn: () => getCredentials(1, 100),
+    enabled: open,
+    retry: false,
+  });
+  const credentials = credsData?.items ?? [];
 
   // Build form values from step data
   useEffect(() => {
@@ -319,7 +644,18 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
             typeof v === 'string' &&
             v.trim() === '';
           if (v !== undefined && v !== null && !isBlankOptionalInput) {
-            updated[f.name] = v;
+            if (f.control === 'shellCredentials' && Array.isArray(v)) {
+              const cleaned = v
+                .filter((item: ShellCredentialBinding) => item?.credential?.trim())
+                .map((item: ShellCredentialBinding) => ({
+                  ...item,
+                  credential: item.credential.trim(),
+                }));
+              if (cleaned.length > 0) updated[f.name] = cleaned;
+              else delete updated[f.name];
+            } else {
+              updated[f.name] = v;
+            }
           } else if (f.defaultValue !== undefined) {
             updated[f.name] = f.defaultValue;
           } else {
@@ -464,7 +800,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
                     <div>
                       {subConfig.fields.map(sf => (
                         <Form.Item key={sf.name} name={`${f.substruct}_${sf.name}`} label={sf.label} required={sf.required}>
-                          <FieldControl field={sf} userOptions={userOptions} />
+                          <FieldControl field={sf} userOptions={userOptions} credentials={credentials} />
                         </Form.Item>
                       ))}
                     </div>
@@ -476,7 +812,7 @@ const StepConfigPanel: React.FC<StepConfigPanelProps> = ({ open, step, index, on
 
           return (
             <Form.Item key={f.name} name={f.name} label={f.label} required={f.required} tooltip={f.tooltip}>
-              <FieldControl field={f} userOptions={userOptions} />
+              <FieldControl field={f} userOptions={userOptions} credentials={credentials} />
             </Form.Item>
           );
         })}

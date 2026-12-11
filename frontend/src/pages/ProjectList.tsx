@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Table, Button, Input, Space, message, Popconfirm, Card, Tooltip, Typography } from 'antd';
-import { PlusOutlined, EditOutlined, SearchOutlined } from '@ant-design/icons';
+import { Table, Button, Input, Space, message, Modal, Dropdown, Card, Tooltip, Typography } from 'antd';
+import { PlusOutlined, EditOutlined, SearchOutlined, MoreOutlined } from '@ant-design/icons';
 import { Link, useNavigate } from 'react-router-dom';
 import { getProjects, deleteProject } from '../api/projects';
 import { useAuth } from '../hooks/useAuth';
@@ -40,7 +40,7 @@ const ProjectList: React.FC = () => {
       title: '名称',
       dataIndex: 'name',
       key: 'name',
-      width: 155,
+      ellipsis: true,
       render: (name: string, record: Project) => (
         <Tooltip title={name}>
           <Link
@@ -97,25 +97,49 @@ const ProjectList: React.FC = () => {
       dataIndex: 'created_at',
       key: 'created_at',
       width: 150,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
+      render: (v: string) => (
+        <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+          {dayjs(v).format('MM-DD HH:mm')}
+        </span>
+      ),
     },
     {
       title: '操作',
       key: 'actions',
-      width: 195,
+      width: 108,
       render: (_: unknown, record: Project) => (
-        <Space size="small">
+        <Space size={4}>
           <Button size="small" onClick={() => navigate(`/projects/${record.id}`)}>
             管道
           </Button>
-          <Button size="small" icon={<EditOutlined />} onClick={() => setEditTarget(record)}>
-            编辑
-          </Button>
-          <Popconfirm title="确认删除该项目？" onConfirm={() => deleteMut.mutate(record.id)}>
-            <Button size="small" danger>
-              删除
-            </Button>
-          </Popconfirm>
+          <Dropdown
+            trigger={['click']}
+            menu={{
+              items: [
+                {
+                  key: 'edit',
+                  icon: <EditOutlined />,
+                  label: '编辑',
+                  onClick: () => setEditTarget(record),
+                },
+                {
+                  key: 'delete',
+                  danger: true,
+                  label: '删除',
+                  onClick: () =>
+                    Modal.confirm({
+                      title: '确认删除该项目？',
+                      okText: '删除',
+                      okButtonProps: { danger: true },
+                      cancelText: '取消',
+                      onOk: () => deleteMut.mutateAsync(record.id),
+                    }),
+                },
+              ],
+            }}
+          >
+            <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+          </Dropdown>
         </Space>
       ),
     },
@@ -146,7 +170,7 @@ const ProjectList: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 860 }}
+          size="small"
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

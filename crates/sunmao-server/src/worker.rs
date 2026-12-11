@@ -402,11 +402,11 @@ impl BuildWorker {
                     build_id,
                     success: false,
                 });
-            crate::handlers::gitee::report_git_commit_status(
+            crate::handlers::git_host::report_git_commit_status(
                 &self.db,
                 &cfg,
                 build_id,
-                crate::handlers::gitee::CommitStatusState::Failure,
+                crate::handlers::git_host::CommitStatusState::Failure,
             )
             .await;
         }
@@ -501,11 +501,11 @@ impl BuildWorker {
 
             tokio::spawn(async move {
                 let initial_cfg = shared_config.read().expect("worker config poisoned").clone();
-                crate::handlers::gitee::report_git_commit_status(
+                crate::handlers::git_host::report_git_commit_status(
                     &db,
                     &initial_cfg,
                     build_id,
-                    crate::handlers::gitee::CommitStatusState::Pending,
+                    crate::handlers::git_host::CommitStatusState::Pending,
                 )
                 .await;
 
@@ -534,13 +534,13 @@ impl BuildWorker {
                 .await
                 {
                     let report_state = match final_status.as_str() {
-                        "success" => Some(crate::handlers::gitee::CommitStatusState::Success),
-                        "failed" | "cancelled" => Some(crate::handlers::gitee::CommitStatusState::Failure),
+                        "success" => Some(crate::handlers::git_host::CommitStatusState::Success),
+                        "failed" | "cancelled" => Some(crate::handlers::git_host::CommitStatusState::Failure),
                         _ => None,
                     };
                     if let Some(st) = report_state {
                         let latest_cfg = shared_config.read().expect("worker config poisoned").clone();
-                        crate::handlers::gitee::report_git_commit_status(&db, &latest_cfg, build_id, st).await;
+                        crate::handlers::git_host::report_git_commit_status(&db, &latest_cfg, build_id, st).await;
                     }
                 }
 

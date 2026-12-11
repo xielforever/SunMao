@@ -168,7 +168,9 @@ const ApiTokensPanel: React.FC = () => {
       width: 145,
       render: (v: string | null) =>
         v ? (
-          <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
+          <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+            {dayjs(v).format('MM-DD HH:mm')}
+          </span>
         ) : (
           <span style={{ color: palette.textTertiary }}>尚未使用</span>
         ),
@@ -180,7 +182,9 @@ const ApiTokensPanel: React.FC = () => {
       width: 145,
       render: (v: string | null) =>
         v ? (
-          <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
+          <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+            {dayjs(v).format('MM-DD HH:mm')}
+          </span>
         ) : (
           <span style={{ color: palette.textTertiary }}>永不过期</span>
         ),
@@ -233,7 +237,7 @@ const ApiTokensPanel: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 880 }}
+          size="small"
           columns={columns}
           dataSource={items}
           loading={isLoading}

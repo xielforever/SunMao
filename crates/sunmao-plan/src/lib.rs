@@ -289,23 +289,40 @@ fn docker_target_from_choice(
     }
 }
 
-/// 为 shell 步骤生成容器执行计划。远程环境必须带 docker_host。
-pub fn plan_shell_run(
+/// Shell 步骤自定义敏感文件只读挂载规格
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellMountSpec {
+    pub host_path: String,
+    pub container_path: String,
+}
+
+/// 为 shell 步骤生成容器执行计划（支持传入 `--env-file` 与只读文件挂载，杜绝 `-e KEY=SECRET` 暴露在命令行）
+pub fn plan_shell_run_with_secrets(
     choice: &RuntimeChoice,
     image: &str,
     script: &str,
     workspace_host_path: Option<&str>,
+    env_file_path: Option<&str>,
+    file_mounts: &[ShellMountSpec],
 ) -> Result<DockerRunPlan, String> {
     let (docker_host, adapter) =
         docker_target_from_choice(choice, "docker plan requested for a non-docker runtime")?;
 
     let mut args = vec!["run".to_string(), "--rm".to_string()];
+    if let Some(env_file) = env_file_path.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--env-file".to_string());
+        args.push(env_file.to_string());
+    }
     if matches!(choice, RuntimeChoice::LocalDocker) {
         if let Some(path) = workspace_host_path {
             args.push("-v".to_string());
             args.push(format!("{path}:/workspace"));
             args.push("-w".to_string());
             args.push("/workspace".to_string());
+        }
+        for fm in file_mounts {
+            args.push("-v".to_string());
+            args.push(format!("{}:{}:ro", fm.host_path, fm.container_path));
         }
     }
     args.push(image.to_string());
@@ -318,6 +335,16 @@ pub fn plan_shell_run(
         adapter,
         args,
     })
+}
+
+/// 为 shell 步骤生成容器执行计划。远程环境必须带 docker_host。
+pub fn plan_shell_run(
+    choice: &RuntimeChoice,
+    image: &str,
+    script: &str,
+    workspace_host_path: Option<&str>,
+) -> Result<DockerRunPlan, String> {
+    plan_shell_run_with_secrets(choice, image, script, workspace_host_path, None, &[])
 }
 
 /// 幂等容器部署规格

@@ -129,22 +129,23 @@ const StepNode: React.FC<{
 
           {/* 名称 + 类型 */}
           <div style={{ flex: 1, minWidth: 0 }}>
-            <div style={{ fontSize: 14, fontWeight: 600, color: palette.textBase, lineHeight: 1.3 }}>
-              {step.name || 'unnamed'}
-              <span style={{ fontSize: 11, fontWeight: 400, color: palette.textTertiary, marginLeft: 8 }}>
-                <Tag
-                  bordered={false}
-                  style={{
-                    fontSize: 10, lineHeight: '18px', padding: '0 6px',
-                    color: accentColor, background: `${accentColor}0d`,
-                    border: 'none', borderRadius: 4,
-                  }}
-                >
-                  {step.type}
-                </Tag>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, fontSize: 14, fontWeight: 600, color: palette.textBase, lineHeight: 1.3 }}>
+              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }} title={step.name || 'unnamed'}>
+                {step.name || 'unnamed'}
               </span>
+              <Tag
+                bordered={false}
+                style={{
+                  flex: 'none', margin: 0,
+                  fontSize: 10, lineHeight: '18px', padding: '0 6px',
+                  color: accentColor, background: `${accentColor}0d`,
+                  border: 'none', borderRadius: 4,
+                }}
+              >
+                {step.type}
+              </Tag>
             </div>
-            <div style={{ fontSize: 12, color: palette.textSecondary, lineHeight: 1.3, marginTop: 1 }}>
+            <div style={{ fontSize: 12, color: palette.textSecondary, lineHeight: 1.3, marginTop: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
               {config?.summary || ''}
             </div>
           </div>
@@ -195,9 +196,11 @@ const StepNode: React.FC<{
               </Tag>
             )}
             {hasWhen && (
-              <Tag bordered={false} style={{ ...tintStyle('purple'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>
-                when: {step.when}
-              </Tag>
+              <Tooltip title={String(step.when)}>
+                <Tag bordered={false} style={{ ...tintStyle('purple'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0, maxWidth: 360, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  when: {String(step.when)}
+                </Tag>
+              </Tooltip>
             )}
             {hasParallel && (
               <Tag bordered={false} style={{ ...tintStyle('blue'), fontSize: 10, lineHeight: '16px', padding: '0 6px', margin: 0 }}>

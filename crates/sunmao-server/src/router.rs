@@ -50,12 +50,16 @@ pub fn create_router(state: AppState) -> Router {
         .route("/builds/{id}/approve", post(handlers::builds::approve))
         .route("/builds/{id}/reject", post(handlers::builds::reject))
         .route("/builds/{id}/logs", get(handlers::logs::stream_logs))
-        // 凭证与执行环境管理
+        // 凭证类型模板管理与凭证实例管理
+        .route("/credential-types", get(handlers::credential_types::list).post(handlers::credential_types::create))
+        .route("/credential-types/{type_key}", put(handlers::credential_types::update).delete(handlers::credential_types::remove))
         .route("/credentials", get(handlers::credentials::list).post(handlers::credentials::create))
         .route("/credentials/generate-ssh-key", post(handlers::credentials::generate_ssh_key))
-        .route("/credentials/{id}", delete(handlers::credentials::remove))
+        .route("/credentials/test-draft", post(handlers::credentials::test_draft))
+        .route("/credentials/{id}", put(handlers::credentials::update).delete(handlers::credentials::remove))
         .route("/credentials/{id}/scope", put(handlers::credentials::update_scope))
-        .route("/credentials/{id}/test", post(handlers::registry_probe::test_credential))
+        .route("/credentials/{id}/references", get(handlers::credentials::references))
+        .route("/credentials/{id}/test", post(handlers::credentials::test_existing))
         .route("/execution-environments", get(handlers::environments::list).post(handlers::environments::create))
         .route("/execution-environments/capabilities", get(handlers::environments::capabilities))
         .route("/execution-environments/test", post(handlers::environments::test_draft))
@@ -69,9 +73,8 @@ pub fn create_router(state: AppState) -> Router {
         // 平台 Helm Chart 模板管理
         .route("/helm-charts", get(handlers::helm_charts::list).post(handlers::helm_charts::create))
         .route("/helm-charts/{id}", get(handlers::helm_charts::get).put(handlers::helm_charts::update).delete(handlers::helm_charts::remove))
-        // Gitee 集成
-        .route("/gitee/branches", get(handlers::gitee::list_branches))
-        .route("/gitee/test", post(handlers::gitee::test_connection))
+        // 统一 Git 代码托管集成（GitHub / Gitee / GitLab）
+        .route("/git/branches", get(handlers::git_host::list_branches))
         // Dashboard 统计
         .route("/stats", get(handlers::stats::get_stats))
         // 待审批列表
@@ -115,6 +118,7 @@ pub fn create_router(state: AppState) -> Router {
         // Webhook（无需认证，由外部服务调用）
         .route("/api/webhooks/gitee", post(handlers::webhooks::gitee_push))
         .route("/api/webhooks/github", post(handlers::webhooks::github_webhook))
+        .route("/api/webhooks/gitlab", post(handlers::webhooks::gitlab_webhook))
         // 认证端点（无需认证）
         .route("/api/auth/login", post(handlers::auth::login))
         // API 路由组

@@ -86,9 +86,9 @@ const AuditLogPage: React.FC = () => {
       title: '操作',
       dataIndex: 'action',
       key: 'action',
-      width: 168,
+      ellipsis: true,
       render: (action: string) => (
-        <Tag bordered={false} style={tintStyle(getActionTone(action))}>
+        <Tag bordered={false} style={{ ...tintStyle(getActionTone(action)), maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }} title={action}>
           {action}
         </Tag>
       ),
@@ -96,7 +96,7 @@ const AuditLogPage: React.FC = () => {
     {
       title: '资源',
       key: 'resource',
-      width: 152,
+      ellipsis: true,
       render: (_: unknown, record: { resource?: string; resource_id?: string | null }) => (
         <Space direction="vertical" size={0} style={{ width: '100%' }}>
           <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
@@ -116,7 +116,7 @@ const AuditLogPage: React.FC = () => {
       title: '操作人',
       dataIndex: 'username',
       key: 'username',
-      width: 110,
+      ellipsis: true,
       render: (v: string) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v || '-'}
@@ -127,7 +127,7 @@ const AuditLogPage: React.FC = () => {
       title: '来源 IP',
       dataIndex: 'client_ip',
       key: 'client_ip',
-      width: 132,
+      width: 120,
       render: (ip: string | undefined) =>
         ip ? (
           <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
@@ -155,10 +155,10 @@ const AuditLogPage: React.FC = () => {
       title: '时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 185,
+      width: 128,
       render: (v: string) => (
         <span style={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
-          {dayjs(v).format('YYYY-MM-DD HH:mm:ss')}
+          {dayjs(v).format('MM-DD HH:mm:ss')}
         </span>
       ),
     },
@@ -210,7 +210,7 @@ const AuditLogPage: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 920 }}
+          size="small"
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

@@ -2,16 +2,10 @@
 //!
 //! 供 `POST /api/credentials/{id}/test`、`environments.rs` CRUD/预检与 `credentials.rs` 引用校验共用。
 
-use axum::extract::{Path, State};
-use axum::{Extension, Json};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::app_state::AppState;
-use crate::middleware::audit::log_audit_full;
-use crate::middleware::auth::{AuthUser, Claims};
-use crate::middleware::rbac::{has_global_perm, require_global, visible_project_ids};
 use sunmao_engine::clients::docker::{
     self, DockerAuthContext, ImageAuthPolicy, ImageProfilePlan, ImagePullPolicy,
     RegistryBindingPlan, ResolvedAuth, RuntimeAdapter,
@@ -33,7 +27,7 @@ struct EnvRegistryJoinRow {
     priority: i32,
 }
 
-/// 校验执行环境绑定的默认镜像仓与关联镜像仓列表（必须存在、为 global 作用域且类型为 swr_auth/docker_registry）
+/// 校验执行环境绑定的默认镜像仓与关联镜像仓列表（必须存在、为 global 作用域且具备 registry_auth 能力）
 pub async fn validate_registry_bindings(
     db: &sqlx::PgPool,
     default_registry_credential_id: Option<Uuid>,
@@ -69,12 +63,16 @@ pub async fn validate_registry_bindings(
         if !checked.insert(cid) {
             continue;
         }
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT cred_type, scope FROM credentials WHERE id = $1")
-                .bind(cid)
-                .fetch_optional(db)
-                .await?;
-        let Some((cred_type, scope)) = row else {
+        let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
+            "SELECT c.cred_type, c.scope, ct.capabilities \
+             FROM credentials c \
+             JOIN credential_types ct ON ct.type_key = c.cred_type \
+             WHERE c.id = $1",
+        )
+        .bind(cid)
+        .fetch_optional(db)
+        .await?;
+        let Some((cred_type, scope, capabilities)) = row else {
             return Err(AppError::Validation(format!(
                 "关联镜像仓库凭证 {cid} 不存在"
             )));
@@ -84,9 +82,9 @@ pub async fn validate_registry_bindings(
                 "执行环境只能绑定全局作用域（global）镜像仓库凭证".into(),
             ));
         }
-        if cred_type != "swr_auth" && cred_type != "docker_registry" {
+        if !capabilities.iter().any(|cap| cap == "registry_auth") {
             return Err(AppError::Validation(format!(
-                "镜像仓库凭证类型不匹配：期望 swr_auth 或 docker_registry，实际为 '{cred_type}'"
+                "镜像仓库凭证类型不匹配：要求具备 registry_auth 能力，实际类型为 '{cred_type}'"
             )));
         }
     }
@@ -545,7 +543,9 @@ pub(crate) async fn load_env_registry_plans_and_creds(
         .into_iter()
         .collect();
     let rows: Vec<(Uuid, String, String, serde_json::Value)> = sqlx::query_as(
-        "SELECT id, name, cred_type, data FROM credentials WHERE id = ANY($1)",
+        "SELECT c.id, c.name, c.cred_type, c.data \
+         FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type \
+         WHERE c.id = ANY($1) AND 'registry_auth' = ANY(ct.capabilities)",
     )
     .bind(&ids)
     .fetch_all(db)
@@ -564,12 +564,9 @@ pub(crate) async fn load_env_registry_plans_and_creds(
     let mut plans = Vec::new();
     let mut cred_map = HashMap::new();
     for (cid, prefix, priority, is_default) in ordered {
-        let Some((cred_name, ctype, data)) = by_id.get(&cid) else {
+        let Some((cred_name, _ctype, data)) = by_id.get(&cid) else {
             continue;
         };
-        if ctype != "swr_auth" && ctype != "docker_registry" {
-            continue;
-        }
         let registry = data
             .get("registry")
             .and_then(|v| v.as_str())
@@ -1299,19 +1296,22 @@ pub async fn probe_registry_credential(
     db: &sqlx::PgPool,
     cred_id: Uuid,
 ) -> AppResult<TestRegistryResponse> {
-    let row: Option<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT name, cred_type, data FROM credentials WHERE id = $1")
-            .bind(cred_id)
-            .fetch_optional(db)
-            .await?;
+    let row: Option<(String, String, serde_json::Value, Vec<String>)> = sqlx::query_as(
+        "SELECT c.name, c.cred_type, c.data, ct.capabilities \
+         FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type \
+         WHERE c.id = $1",
+    )
+    .bind(cred_id)
+    .fetch_optional(db)
+    .await?;
 
-    let Some((cred_name, cred_type, mut data)) = row else {
+    let Some((cred_name, cred_type, mut data, capabilities)) = row else {
         return Err(AppError::NotFound(format!("credential {cred_id} not found")));
     };
 
-    if cred_type != "swr_auth" && cred_type != "docker_registry" {
+    if !capabilities.iter().any(|cap| cap == "registry_auth") {
         return Err(AppError::Validation(format!(
-            "凭证 '{}' 类型为 '{}'，仅支持 swr_auth / docker_registry 镜像仓库测试",
+            "凭证 '{}' 类型为 '{}'，不具备 registry_auth 能力",
             cred_name, cred_type
         )));
     }
@@ -1320,6 +1320,15 @@ pub async fn probe_registry_credential(
         sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
             .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
     }
+
+    probe_registry_data(&cred_name, &data).await
+}
+
+/// 根据明文镜像仓库凭证字段执行 `/v2/` 连通性与鉴权探测（供已保存测试与草稿测试共用）
+pub async fn probe_registry_data(
+    cred_name: &str,
+    data: &serde_json::Value,
+) -> AppResult<TestRegistryResponse> {
 
     let registry = data
         .get("registry")
@@ -1542,57 +1551,6 @@ pub async fn probe_registry_credential(
         registry: Some(registry),
         status_code: Some(401),
     })
-}
-
-/// POST /api/credentials/{id}/test
-pub async fn test_credential(
-    State(state): State<AppState>,
-    auth: Option<Extension<AuthUser>>,
-    Path(id): Path<Uuid>,
-    claims: Option<Extension<Claims>>,
-) -> AppResult<Json<TestRegistryResponse>> {
-    let meta: Option<(String, Option<Uuid>)> =
-        sqlx::query_as("SELECT scope, project_id FROM credentials WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&state.db)
-            .await?;
-
-    let Some((scope, project_id)) = meta else {
-        return Err(AppError::NotFound(format!("credential {id} not found")));
-    };
-
-    if scope == "global" {
-        require_global(auth.as_ref().map(|e| &e.0), "credential.read")?;
-    } else if let Some(pid) = project_id {
-        if let Some(user) = auth.as_ref().map(|e| &e.0) {
-            if !has_global_perm(user, "credential.read") {
-                if let Some(allowed) = visible_project_ids(&state.db, Some(user)).await? {
-                    if !allowed.contains(&pid) {
-                        return Err(AppError::Forbidden("no access to this project credential".into()));
-                    }
-                }
-            }
-        }
-    }
-
-    let res = probe_registry_credential(&state.db, id).await?;
-
-    let username = claims
-        .as_ref()
-        .map(|c| c.sub.clone())
-        .unwrap_or_else(|| "system".to_string());
-    log_audit_full(
-        &state,
-        "test_registry_credential",
-        "credential",
-        Some(&id.to_string()),
-        &username,
-        "",
-        serde_json::json!({ "ok": res.ok, "registry": res.registry, "status_code": res.status_code }),
-    )
-    .await;
-
-    Ok(Json(res))
 }
 
 #[cfg(test)]

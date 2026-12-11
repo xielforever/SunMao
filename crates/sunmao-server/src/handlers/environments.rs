@@ -152,17 +152,17 @@ async fn validate_env_config(
                         ));
                     }
                     let cid = credential_id.ok_or_else(|| {
-                        AppError::Validation("TLS 认证模式必须关联 docker_tls 凭证".into())
+                        AppError::Validation("TLS 认证模式必须关联具备 docker_tls 能力的凭证".into())
                     })?;
-                    verify_credential_type(db, cid, "docker_tls").await?;
+                    verify_credential_capability(db, cid, "docker_tls").await?;
                     Some(cid)
                 }
                 "ssh" => {
                     parse_ssh_docker_host(host).map_err(AppError::Validation)?;
                     let cid = credential_id.ok_or_else(|| {
-                        AppError::Validation("SSH 认证模式必须关联 ssh_key 凭证".into())
+                        AppError::Validation("SSH 认证模式必须关联具备 ssh 能力的凭证".into())
                     })?;
-                    verify_credential_type(db, cid, "ssh_key").await?;
+                    verify_credential_capability(db, cid, "ssh").await?;
                     Some(cid)
                 }
                 _ => unreachable!(),
@@ -177,9 +177,9 @@ async fn validate_env_config(
         }
         "kubernetes" => {
             let cid = credential_id.ok_or_else(|| {
-                AppError::Validation("kubernetes 执行环境必须关联 kubeconfig 凭证".into())
+                AppError::Validation("kubernetes 执行环境必须关联具备 kubeconfig 能力的凭证".into())
             })?;
-            verify_credential_type(db, cid, "kubeconfig").await?;
+            verify_credential_capability(db, cid, "kubeconfig").await?;
             let ns = k8s_namespace
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -192,17 +192,21 @@ async fn validate_env_config(
     }
 }
 
-async fn verify_credential_type(
+async fn verify_credential_capability(
     db: &sqlx::PgPool,
     cred_id: Uuid,
-    expected_type: &str,
+    required_capability: &str,
 ) -> AppResult<()> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT cred_type, scope FROM credentials WHERE id = $1")
-            .bind(cred_id)
-            .fetch_optional(db)
-            .await?;
-    let Some((cred_type, scope)) = row else {
+    let row: Option<(String, String, Vec<String>)> = sqlx::query_as(
+        "SELECT c.cred_type, c.scope, ct.capabilities \
+         FROM credentials c \
+         JOIN credential_types ct ON ct.type_key = c.cred_type \
+         WHERE c.id = $1",
+    )
+    .bind(cred_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((cred_type, scope, capabilities)) = row else {
         return Err(AppError::Validation(format!(
             "关联凭证 {cred_id} 不存在"
         )));
@@ -212,9 +216,9 @@ async fn verify_credential_type(
             "执行环境只能绑定全局作用域（global）凭证".into(),
         ));
     }
-    if cred_type != expected_type {
+    if !capabilities.iter().any(|cap| cap == required_capability) {
         return Err(AppError::Validation(format!(
-            "凭证类型不匹配：期望 '{expected_type}'，实际为 '{cred_type}'"
+            "凭证能力不匹配：要求具备 '{required_capability}' 能力，当前类型 '{cred_type}' 不支持"
         )));
     }
     Ok(())

@@ -9,7 +9,7 @@ use crate::event::{EventBus, PipelineEvent};
 use crate::log_capture::{LogCapture, SecretMasker};
 use crate::steps;
 use sqlx::PgPool;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use sunmao_shared::config::ExecutorConfig;
 use sunmao_shared::models::BuildStatus;
 use sunmao_shared::pipeline::{NotificationChannel, PipelineDef, StepDef};
@@ -1427,12 +1427,31 @@ impl PipelineRunner {
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
                 let template = substitute_env(template, env);
                 let output = substitute_env(output, env);
+                let (plain_env, resolved_env_secrets) = self
+                    .extract_env_creds(build_id, project_id, masker, env)
+                    .await?;
+                let mut render_env = plain_env;
+                for (k, v) in resolved_env_secrets {
+                    render_env.insert(k, v);
+                }
+                let resolved_vars = if let Some(var_map) = vars {
+                    let mut out_vars = HashMap::with_capacity(var_map.len());
+                    for (k, v) in var_map {
+                        let (rv, _is_sec) = self
+                            .resolve_template_and_creds(build_id, project_id, masker, &render_env, v)
+                            .await?;
+                        out_vars.insert(k.clone(), rv);
+                    }
+                    Some(out_vars)
+                } else {
+                    None
+                };
                 steps::render_template::execute(
                     &work_dir,
                     &template,
                     &output,
-                    vars.as_ref(),
-                    env,
+                    resolved_vars.as_ref(),
+                    &render_env,
                     log,
                 )
                 .await?;
@@ -1715,15 +1734,19 @@ impl PipelineRunner {
                 Ok(None)
             }
             StepDef::Notification { name: _, url, channel, title, message, secret, payload, .. } => {
-                let url = substitute_env(url, env);
+                let (url, _) = self.resolve_template_and_creds(build_id, project_id, masker, env, url).await?;
                 let title = title.as_deref().map(|t| substitute_env(t, env));
                 let message = message.as_deref().map(|m| substitute_env(m, env));
-                let secret = secret.as_deref().map(|s| substitute_env(s, env));
-                if let Some(ref sec) = secret {
-                    if !sec.is_empty() {
-                        masker.register(sec);
+                let secret = match secret.as_deref() {
+                    Some(s) => {
+                        let (rs, _) = self.resolve_template_and_creds(build_id, project_id, masker, env, s).await?;
+                        if !rs.is_empty() {
+                            masker.register(&rs);
+                        }
+                        Some(rs)
                     }
-                }
+                    None => None,
+                };
                 let payload = payload.as_ref().map(|p| substitute_env(p, env));
                 let params = steps::notification::NotificationParams {
                     url: &url,
@@ -1737,11 +1760,22 @@ impl PipelineRunner {
                 Ok(None)
             }
             StepDef::HttpRequest { name: _, url, method, headers, body, expect_status, .. } => {
-                let url = substitute_env(url, env);
-                let body = body.as_ref().map(|b| substitute_env(b, env));
-                let headers_sub: Option<HashMap<String, String>> = headers.as_ref().map(|h| {
-                    h.iter().map(|(k, v)| (k.clone(), substitute_env(v, env))).collect()
-                });
+                let (url, _) = self.resolve_template_and_creds(build_id, project_id, masker, env, url).await?;
+                let body = match body.as_ref() {
+                    Some(b) => Some(self.resolve_template_and_creds(build_id, project_id, masker, env, b).await?.0),
+                    None => None,
+                };
+                let headers_sub: Option<HashMap<String, String>> = match headers.as_ref() {
+                    Some(h) => {
+                        let mut out = HashMap::with_capacity(h.len());
+                        for (k, v) in h {
+                            let (rv, _) = self.resolve_template_and_creds(build_id, project_id, masker, env, v).await?;
+                            out.insert(k.clone(), rv);
+                        }
+                        Some(out)
+                    }
+                    None => None,
+                };
                 steps::http_request::execute(
                     &url,
                     method.as_deref(),
@@ -1762,26 +1796,39 @@ impl PipelineRunner {
                 image,
                 kubeconfig_credential,
                 registry_credential,
+                env: step_env,
+                credentials: step_credentials,
                 resources,
                 timeout_secs,
                 workspace,
                 ..
             } => {
-                let script = substitute_env(script, env);
+                let (plain_global_env, resolved_shell) = self
+                    .resolve_shell_env_and_credentials(
+                        build_id,
+                        project_id,
+                        masker,
+                        env,
+                        step_env.as_ref(),
+                        step_credentials,
+                    )
+                    .await?;
+                // 仅用非敏感环境变量渲染脚本文本，严禁把密码直接拼接进脚本源码或命令行参数
+                let script = substitute_env(script, &plain_global_env);
                 let step_image = image
                     .as_deref()
-                    .map(|s| substitute_env(s, env))
+                    .map(|s| substitute_env(s, &plain_global_env))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let pipeline_default_image = run_settings
                     .default_image
                     .as_deref()
-                    .map(|s| substitute_env(s, env))
+                    .map(|s| substitute_env(s, &plain_global_env))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let kubeconfig = match kubeconfig_credential
                     .as_deref()
-                    .map(|s| substitute_env(s, env))
+                    .map(|s| substitute_env(s, &plain_global_env))
                     .filter(|s| !s.trim().is_empty())
                 {
                     Some(cred_name) => Some(self.load_kubeconfig_credential(build_id, project_id, masker, &cred_name).await?),
@@ -1789,7 +1836,7 @@ impl PipelineRunner {
                 };
                 let explicit_reg_cred = registry_credential
                     .as_deref()
-                    .map(|s| substitute_env(s, env))
+                    .map(|s| substitute_env(s, &plain_global_env))
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
                 let workspace_host_path = if *workspace {
@@ -1825,8 +1872,20 @@ impl PipelineRunner {
                         "[shell] execution environment: host ({})\n",
                         shell.display()
                     ));
+                    let _sec_guard = prepare_host_shell_files(&resolved_shell.mounted_files)?;
                     let mut cmd = tokio::process::Command::new(&shell);
                     cmd.args(["-c", &script]);
+                    for (k, v) in &resolved_shell.plain_env {
+                        cmd.env(k, v);
+                    }
+                    for (k, v) in &resolved_shell.secret_env {
+                        cmd.env(k, v);
+                    }
+                    if let Some(ref guard) = _sec_guard {
+                        for (env_k, host_path) in &guard.file_env_paths {
+                            cmd.env(env_k, host_path);
+                        }
+                    }
                     if let Some(dir) = workspace_host_path.as_deref() {
                         cmd.current_dir(dir);
                     }
@@ -1895,30 +1954,60 @@ impl PipelineRunner {
                         let ready_image = self
                             .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &img_res, log)
                             .await?;
-                        let plan = crate::clients::docker::plan_shell_run(
+                        return execute_local_docker_shell_with_secrets(
                             &choice,
+                            auth_ctx.as_ref(),
                             &ready_image,
                             &script,
                             workspace_host_path.as_deref(),
-                        )
-                        .map_err(|err| anyhow::anyhow!(err))?;
-                        return finish_shell_output(
-                            crate::clients::docker::run_planned(&plan, auth_ctx.as_ref(), log).await?,
+                            &resolved_shell,
                             "local docker",
                             log,
-                        );
+                        )
+                        .await;
                     }
-                    crate::clients::docker::RuntimeChoice::RemoteDocker { name, .. } => {
+                    crate::clients::docker::RuntimeChoice::RemoteDocker { name, runtime_adapter, .. } => {
                         let env_label = name.clone();
                         log.append(&format!("[shell] execution environment: remote docker {env_label}\n"));
                         let ready_image = self
                             .ensure_docker_image_ready(&choice, auth_ctx.as_ref(), &img_res, log)
                             .await?;
-                        let plan = crate::clients::docker::plan_shell_run(
+                        if runtime_adapter.is_ssh_cli() {
+                            let combined_env = resolved_shell.combined_container_env();
+                            let remote_files: Vec<crate::clients::docker::RemoteShellFilePayload> = resolved_shell
+                                .mounted_files
+                                .iter()
+                                .map(|mf| crate::clients::docker::RemoteShellFilePayload {
+                                    key: mf.key.clone(),
+                                    container_path: mf.mount_path.clone(),
+                                    content: mf.content.clone(),
+                                })
+                                .collect();
+                            let output = crate::clients::docker::run_ssh_cli_shell_with_secrets(
+                                &choice,
+                                auth_ctx.as_ref(),
+                                &ready_image,
+                                &script,
+                                &combined_env,
+                                &remote_files,
+                                log,
+                            )
+                            .await?;
+                            return finish_shell_output(output, &env_label, log);
+                        }
+                        if !resolved_shell.mounted_files.is_empty() {
+                            return Err(anyhow::anyhow!(
+                                "远程 Docker TLS (docker_socket) 不支持将本地只读凭证文件绑定挂载到远端容器；请改用 ssh_cli 适配器或通过环境变量注入"
+                            ));
+                        }
+                        let _sec_guard = prepare_docker_env_file_only(&resolved_shell)?;
+                        let plan = crate::clients::docker::plan_shell_run_with_secrets(
                             &choice,
                             &ready_image,
                             &script,
                             workspace_host_path.as_deref(),
+                            _sec_guard.as_ref().and_then(|g| g.env_file.as_deref()),
+                            &[],
                         )
                         .map_err(|err| anyhow::anyhow!(err))?;
                         return finish_shell_output(
@@ -1983,6 +2072,9 @@ impl PipelineRunner {
                     kubeconfig,
                     image_pull_secret,
                     node_name: if workspace_host_path.is_some() { pod_node_name() } else { None },
+                    plain_env: resolved_shell.plain_env.clone(),
+                    secret_env: resolved_shell.secret_env.clone(),
+                    mounted_files: resolved_shell.mounted_files.clone(),
                 };
                 let kube_result = steps::shell::execute(kube, &params, log).await;
                 if let Some(sec_name) = ephemeral_pull_secret.as_deref() {
@@ -2005,15 +2097,17 @@ impl PipelineRunner {
                     let ready_image = self
                         .ensure_docker_image_ready(&fallback, fallback_auth.as_ref(), &img_res, log)
                         .await?;
-                    let plan = crate::clients::docker::plan_shell_run(
+                    return execute_local_docker_shell_with_secrets(
                         &fallback,
+                        fallback_auth.as_ref(),
                         &ready_image,
                         &script,
                         workspace_host_path.as_deref(),
+                        &resolved_shell,
+                        "local docker",
+                        log,
                     )
-                    .map_err(|err| anyhow::anyhow!(err))?;
-                    let output = crate::clients::docker::run_planned(&plan, fallback_auth.as_ref(), log).await?;
-                    return finish_shell_output(output, "local docker", log);
+                    .await;
                 }
                 kube_result?;
                 Ok(None)
@@ -2151,8 +2245,9 @@ impl PipelineRunner {
                 let mut sub_set_secrets = std::collections::BTreeMap::new();
                 for (k, v) in set_secrets {
                     let key = substitute_env(k, env);
-                    let raw_val = substitute_env(v, env);
-                    let resolved_val = self.resolve_secret_value(build_id, project_id, masker, &raw_val).await?;
+                    let (resolved_val, _) = self
+                        .resolve_template_and_creds(build_id, project_id, masker, env, v)
+                        .await?;
                     masker.register(&resolved_val);
                     sub_set_secrets.insert(key, resolved_val);
                 }
@@ -2613,9 +2708,13 @@ impl PipelineRunner {
         .bind(detail)
         .execute(&self.db)
         .await;
+        let _ = sqlx::query("UPDATE credentials SET last_used_at = now() WHERE id = $1")
+            .bind(cred_id)
+            .execute(&self.db)
+            .await;
     }
 
-    /// 统一凭证解析入口：强制执行项目级/全局作用域隔离、AES-GCM 解密、日志掩码注册与使用审计。
+    /// 统一凭证解析入口：强制执行项目级/全局作用域隔离、AES-GCM 解密、显式 `secret_keys` 日志掩码注册与使用审计。
     async fn resolve_credential_by_name(
         &self,
         build_id: Uuid,
@@ -2624,9 +2723,9 @@ impl PipelineRunner {
         masker: &SecretMasker,
     ) -> anyhow::Result<(Uuid, String, serde_json::Value)> {
         let name = cred_name.trim();
-        let row: Option<(Uuid, String, serde_json::Value, String)> = if let Some(pid) = project_id {
+        let row: Option<(Uuid, String, serde_json::Value, Vec<String>, String)> = if let Some(pid) = project_id {
             sqlx::query_as(
-                "SELECT id, cred_type, data, scope FROM credentials \
+                "SELECT id, cred_type, data, secret_keys, scope FROM credentials \
                  WHERE name = $1 AND ((scope = 'project' AND project_id = $2) OR scope = 'global') \
                  ORDER BY (scope = 'project') DESC LIMIT 1",
             )
@@ -2636,7 +2735,7 @@ impl PipelineRunner {
             .await?
         } else {
             sqlx::query_as(
-                "SELECT id, cred_type, data, scope FROM credentials \
+                "SELECT id, cred_type, data, secret_keys, scope FROM credentials \
                  WHERE name = $1 AND scope = 'global' LIMIT 1",
             )
             .bind(name)
@@ -2644,7 +2743,7 @@ impl PipelineRunner {
             .await?
         };
 
-        let Some((id, cred_type, mut data, scope)) = row else {
+        let Some((id, cred_type, mut data, secret_keys, scope)) = row else {
             let exists_elsewhere: Option<(i64,)> =
                 sqlx::query_as("SELECT 1::bigint FROM credentials WHERE name = $1 LIMIT 1")
                     .bind(name)
@@ -2664,7 +2763,7 @@ impl PipelineRunner {
             sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
                 .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", name, e))?;
         }
-        masker.register_json_secrets(&data);
+        masker.register_json_secrets_with_keys(&data, &secret_keys);
         self.record_credential_audit(build_id, project_id, id, name, &scope).await;
         Ok((id, cred_type, data))
     }
@@ -2676,14 +2775,14 @@ impl PipelineRunner {
         cred_id: Uuid,
         masker: &SecretMasker,
     ) -> anyhow::Result<(String, String, serde_json::Value)> {
-        let row: Option<(String, String, serde_json::Value, String, Option<Uuid>)> = sqlx::query_as(
-            "SELECT name, cred_type, data, scope, project_id FROM credentials WHERE id = $1",
+        let row: Option<(String, String, serde_json::Value, Vec<String>, String, Option<Uuid>)> = sqlx::query_as(
+            "SELECT name, cred_type, data, secret_keys, scope, project_id FROM credentials WHERE id = $1",
         )
         .bind(cred_id)
         .fetch_optional(&self.db)
         .await?;
 
-        let Some((name, cred_type, mut data, scope, cred_project_id)) = row else {
+        let Some((name, cred_type, mut data, secret_keys, scope, cred_project_id)) = row else {
             return Err(anyhow::anyhow!("Credential '{}' not found", cred_id));
         };
 
@@ -2700,7 +2799,7 @@ impl PipelineRunner {
             sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
                 .map_err(|e| anyhow::anyhow!("Failed to decrypt credential '{}': {}", name, e))?;
         }
-        masker.register_json_secrets(&data);
+        masker.register_json_secrets_with_keys(&data, &secret_keys);
         self.record_credential_audit(build_id, project_id, cred_id, &name, &scope).await;
         Ok((name, cred_type, data))
     }
@@ -3459,7 +3558,7 @@ impl PipelineRunner {
         let (_name, cred_type, data) = self
             .resolve_credential_by_id(build_id, project_id, cred_id, masker)
             .await?;
-        let username = git_username(&cred_type, data["username"].as_str());
+        let username = git_username(&cred_type, &data);
         let token = data["token"]
             .as_str()
             .or_else(|| data["password"].as_str())
@@ -3490,7 +3589,7 @@ impl PipelineRunner {
             .resolve_credential_by_name(build_id, project_id, cred_name, masker)
             .await?;
 
-        let username = git_username(&cred_type, data["username"].as_str());
+        let username = git_username(&cred_type, &data);
         let token = data["token"]
             .as_str()
             .or_else(|| data["password"].as_str())
@@ -3584,7 +3683,7 @@ impl PipelineRunner {
         Ok(Some((host, username, password)))
     }
 
-    /// 解析 `set_secrets` 中的值：支持 `cred:<凭证名>.<字段名>` 引用 DB 加密凭证，否则原样返回
+    /// 解析 `cred:<凭证名>.<字段名>`，支持 string/bool/number 字段值；否则原样返回。
     async fn resolve_secret_value(
         &self,
         build_id: Uuid,
@@ -3606,11 +3705,378 @@ impl PipelineRunner {
             .await?;
         let val = data
             .get(field.trim())
-            .and_then(|v| v.as_str())
+            .and_then(json_scalar_to_string)
             .ok_or_else(|| {
                 anyhow::anyhow!("Field '{}' not found in credential '{}'", field, cred_name)
             })?;
-        Ok(val.to_string())
+        masker.register(&val);
+        Ok(val)
+    }
+
+    /// 将构建全局 `env` 拆分为非敏感 `plain_env` 与解析后的 `secret_env`（任何 `cred:` 引用绝不留存进 `plain_env`）
+    async fn extract_env_creds(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        env: &HashMap<String, String>,
+    ) -> anyhow::Result<(HashMap<String, String>, BTreeMap<String, String>)> {
+        let mut plain = HashMap::new();
+        let mut secrets = BTreeMap::new();
+        for (k, v) in env {
+            if v.trim().starts_with("cred:") {
+                let resolved = self.resolve_secret_value(build_id, project_id, masker, v).await?;
+                secrets.insert(k.clone(), resolved);
+            } else {
+                plain.insert(k.clone(), v.clone());
+            }
+        }
+        Ok((plain, secrets))
+    }
+
+    /// 先执行 `${VAR}` 替换（若替换结果变成 `cred:<name>.<field>`），再自动从凭证库解出真实密文并注册脱敏。
+    async fn resolve_template_and_creds(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        env: &HashMap<String, String>,
+        raw: &str,
+    ) -> anyhow::Result<(String, bool)> {
+        let substituted = substitute_env(raw, env);
+        if substituted.trim().starts_with("cred:") {
+            let secret = self
+                .resolve_secret_value(build_id, project_id, masker, &substituted)
+                .await?;
+            Ok((secret, true))
+        } else {
+            Ok((substituted, false))
+        }
+    }
+
+    /// 为 Shell 步骤安全解析：全局/步骤 `env` 里的 `cred:` 引用 + `shell.credentials` 声明式绑定
+    async fn resolve_shell_env_and_credentials(
+        &self,
+        build_id: Uuid,
+        project_id: Option<Uuid>,
+        masker: &SecretMasker,
+        global_env: &HashMap<String, String>,
+        step_env: Option<&HashMap<String, String>>,
+        bindings: &[sunmao_shared::pipeline::ShellCredentialBinding],
+    ) -> anyhow::Result<(HashMap<String, String>, ResolvedShellInjections)> {
+        let (mut plain_global, mut secret_env) = self
+            .extract_env_creds(build_id, project_id, masker, global_env)
+            .await?;
+        let mut plain_env = BTreeMap::new();
+
+        if let Some(s_env) = step_env {
+            for (k, v) in s_env {
+                let sub = substitute_env(v, &plain_global);
+                if sub.trim().starts_with("cred:") {
+                    let resolved = self
+                        .resolve_secret_value(build_id, project_id, masker, &sub)
+                        .await?;
+                    plain_env.remove(k);
+                    plain_global.remove(k);
+                    secret_env.insert(k.clone(), resolved);
+                } else if v.trim().starts_with("cred:") {
+                    let resolved = self
+                        .resolve_secret_value(build_id, project_id, masker, v)
+                        .await?;
+                    plain_env.remove(k);
+                    plain_global.remove(k);
+                    secret_env.insert(k.clone(), resolved);
+                } else {
+                    secret_env.remove(k);
+                    plain_env.insert(k.clone(), sub.clone());
+                    plain_global.insert(k.clone(), sub);
+                }
+            }
+        }
+
+        let mut mounted_files = Vec::new();
+        for (idx, binding) in bindings.iter().enumerate() {
+            let cred_name = substitute_env(&binding.credential, &plain_global);
+            let cred_name = cred_name.trim();
+            if cred_name.is_empty() {
+                continue;
+            }
+            let (_id, _ctype, data) = self
+                .resolve_credential_by_name(build_id, project_id, cred_name, masker)
+                .await?;
+            let Some(obj) = data.as_object() else {
+                anyhow::bail!("Credential '{}' payload must be a JSON object", cred_name);
+            };
+
+            let is_file_mode = binding.file_env.is_some() || binding.mount_path.is_some();
+            if is_file_mode {
+                let field_key = if let Some(ref f) = binding.field {
+                    f.trim().to_string()
+                } else if obj.contains_key("content") {
+                    "content".to_string()
+                } else if obj.contains_key("private_key") {
+                    "private_key".to_string()
+                } else {
+                    obj.keys()
+                        .find(|k| !sunmao_shared::credential_types::INTERNAL_CREDENTIAL_DATA_KEYS.contains(&k.as_str()) && k.as_str() != "filename")
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("Credential '{}' has no readable file field", cred_name))?
+                };
+                let content_str = obj
+                    .get(&field_key)
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("Field '{}' not found or not text in credential '{}'", field_key, cred_name))?;
+                masker.register(content_str);
+
+                let default_filename = obj
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .map(sanitize_cred_filename)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| sanitize_cred_filename(&format!("{}_{}", cred_name, field_key)));
+                let mount_path = binding
+                    .mount_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("/var/run/sunmao-creds/{default_filename}"));
+                let secret_key = format!("f{}_{}", idx, default_filename);
+
+                mounted_files.push(steps::shell::ShellMountedFile {
+                    key: secret_key,
+                    mount_path,
+                    content: content_str.as_bytes().to_vec(),
+                    env_var: binding
+                        .file_env
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string),
+                });
+            } else if let Some(ref map) = binding.env {
+                for (target_env, field_name) in map {
+                    let val = obj
+                        .get(field_name.trim())
+                        .and_then(json_scalar_to_string)
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Field '{}' not found in credential '{}'",
+                                field_name,
+                                cred_name
+                            )
+                        })?;
+                    masker.register(&val);
+                    secret_env.insert(target_env.clone(), val);
+                }
+            } else {
+                let prefix = binding.env_prefix.as_deref().unwrap_or("");
+                for (k, v) in obj {
+                    if sunmao_shared::credential_types::INTERNAL_CREDENTIAL_DATA_KEYS.contains(&k.as_str()) {
+                        continue;
+                    }
+                    if let Some(val) = json_scalar_to_string(v) {
+                        let env_key = format!("{}{}", prefix, sanitize_env_key(k));
+                        masker.register(&val);
+                        secret_env.insert(env_key, val);
+                    }
+                }
+            }
+        }
+
+        Ok((
+            plain_global,
+            ResolvedShellInjections {
+                plain_env,
+                secret_env,
+                mounted_files,
+            },
+        ))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ResolvedShellInjections {
+    plain_env: BTreeMap<String, String>,
+    secret_env: BTreeMap<String, String>,
+    mounted_files: Vec<steps::shell::ShellMountedFile>,
+}
+
+impl ResolvedShellInjections {
+    fn combined_container_env(&self) -> BTreeMap<String, String> {
+        let mut out = self.plain_env.clone();
+        for (k, v) in &self.secret_env {
+            out.insert(k.clone(), v.clone());
+        }
+        for mf in &self.mounted_files {
+            if let Some(ref ev) = mf.env_var {
+                out.insert(ev.clone(), mf.mount_path.clone());
+            }
+        }
+        out
+    }
+}
+
+struct ShellTempGuard {
+    dir: std::path::PathBuf,
+    env_file: Option<String>,
+    file_mounts: Vec<crate::clients::docker::ShellMountSpec>,
+    file_env_paths: Vec<(String, String)>,
+}
+
+impl Drop for ShellTempGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &std::path::Path, _mode: u32) {}
+
+fn prepare_host_shell_files(
+    mounted_files: &[steps::shell::ShellMountedFile],
+) -> anyhow::Result<Option<ShellTempGuard>> {
+    if mounted_files.is_empty() {
+        return Ok(None);
+    }
+    let dir = std::env::temp_dir().join(format!("sunmao-host-sec-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    set_mode(&dir, 0o700);
+    let mut guard = ShellTempGuard {
+        dir: dir.clone(),
+        env_file: None,
+        file_mounts: Vec::new(),
+        file_env_paths: Vec::new(),
+    };
+    for mf in mounted_files {
+        let host_path = dir.join(&mf.key);
+        std::fs::write(&host_path, &mf.content)?;
+        set_mode(&host_path, 0o400);
+        if let Some(ref ev) = mf.env_var {
+            guard
+                .file_env_paths
+                .push((ev.clone(), host_path.to_string_lossy().to_string()));
+        }
+    }
+    Ok(Some(guard))
+}
+
+fn prepare_docker_env_file_only(
+    inj: &ResolvedShellInjections,
+) -> anyhow::Result<Option<ShellTempGuard>> {
+    let combined = inj.combined_container_env();
+    if combined.is_empty() && inj.mounted_files.is_empty() {
+        return Ok(None);
+    }
+    let dir = std::env::temp_dir().join(format!("sunmao-docker-sec-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir)?;
+    set_mode(&dir, 0o700);
+    let mut guard = ShellTempGuard {
+        dir: dir.clone(),
+        env_file: None,
+        file_mounts: Vec::new(),
+        file_env_paths: Vec::new(),
+    };
+    if !combined.is_empty() {
+        let env_path = dir.join(".env");
+        let mut content = String::new();
+        for (k, v) in &combined {
+            if v.contains('\n') || v.contains('\r') {
+                anyhow::bail!("环境变量 '{k}' 包含换行符，无法写入 Docker env-file；请改用文件挂载模式");
+            }
+            content.push_str(&format!("{k}={v}\n"));
+        }
+        std::fs::write(&env_path, content)?;
+        set_mode(&env_path, 0o600);
+        guard.env_file = Some(env_path.to_string_lossy().to_string());
+    }
+    for mf in &inj.mounted_files {
+        let host_path = dir.join(&mf.key);
+        std::fs::write(&host_path, &mf.content)?;
+        set_mode(&host_path, 0o400);
+        guard.file_mounts.push(crate::clients::docker::ShellMountSpec {
+            host_path: host_path.to_string_lossy().to_string(),
+            container_path: mf.mount_path.clone(),
+        });
+    }
+    Ok(Some(guard))
+}
+
+async fn execute_local_docker_shell_with_secrets(
+    choice: &crate::clients::docker::RuntimeChoice,
+    auth: Option<&crate::clients::docker::DockerAuthContext>,
+    ready_image: &str,
+    script: &str,
+    workspace_host_path: Option<&str>,
+    inj: &ResolvedShellInjections,
+    label: &str,
+    log: &mut LogCapture,
+) -> anyhow::Result<Option<steps::kaniko_build::CommitInfo>> {
+    let _guard = prepare_docker_env_file_only(inj)?;
+    let env_file_path = _guard.as_ref().and_then(|g| g.env_file.as_deref());
+    let file_mounts: &[crate::clients::docker::ShellMountSpec] =
+        _guard.as_ref().map_or(&[], |g| g.file_mounts.as_slice());
+    let plan = crate::clients::docker::plan_shell_run_with_secrets(
+        choice,
+        ready_image,
+        script,
+        workspace_host_path,
+        env_file_path,
+        file_mounts,
+    )
+    .map_err(|err| anyhow::anyhow!(err))?;
+    finish_shell_output(
+        crate::clients::docker::run_planned(&plan, auth, log).await?,
+        label,
+        log,
+    )
+}
+
+fn json_scalar_to_string(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn sanitize_env_key(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn sanitize_cred_filename(raw: &str) -> String {
+    let base = raw.trim().rsplit(['/', '\\']).next().unwrap_or(raw.trim());
+    let sanitized: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "secret.txt".to_string()
+    } else {
+        sanitized
     }
 }
 
@@ -3660,16 +4126,23 @@ fn pod_node_name() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
-fn git_username(cred_type: &str, username: Option<&str>) -> Option<String> {
-    let trimmed = username.map(str::trim).filter(|value| !value.is_empty());
+fn git_username(cred_type: &str, data: &serde_json::Value) -> Option<String> {
+    let trimmed = data
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     if let Some(value) = trimmed {
         return Some(value.to_string());
     }
-    match cred_type {
-        "github_token" => Some("x-access-token".to_string()),
-        "gitee_token" => Some("oauth2".to_string()),
-        _ => None,
+    if cred_type == "git_token" {
+        return match data.get("provider").and_then(|v| v.as_str()).map(str::trim) {
+            Some("github") => Some("x-access-token".to_string()),
+            Some("gitee") | Some("gitlab") => Some("oauth2".to_string()),
+            _ => None,
+        };
     }
+    None
 }
 
 /// 判断 Helm `chart` 是否为代码仓本地路径（无 `repo_url` 且非 `oci://` / `http(s)://` / `platform://`）。
@@ -4187,5 +4660,27 @@ mod host_shell_tests {
             resolved.effective_image,
             "harbor.corp/cache/library/node:22-alpine"
         );
+    }
+
+    #[test]
+    fn test_git_username_and_sanitize_helpers() {
+        assert_eq!(
+            super::git_username("git_token", &serde_json::json!({ "provider": "github" })),
+            Some("x-access-token".to_string())
+        );
+        assert_eq!(
+            super::git_username("git_token", &serde_json::json!({ "provider": "gitlab" })),
+            Some("oauth2".to_string())
+        );
+        assert_eq!(
+            super::git_username("git_token", &serde_json::json!({ "provider": "generic" })),
+            None
+        );
+        assert_eq!(
+            super::git_username("git_token", &serde_json::json!({ "provider": "generic", "username": "ci" })),
+            Some("ci".to_string())
+        );
+        assert_eq!(super::sanitize_env_key("oss-ak.id"), "OSS_AK_ID");
+        assert_eq!(super::sanitize_cred_filename("../../evil.pem"), "evil.pem");
     }
 }

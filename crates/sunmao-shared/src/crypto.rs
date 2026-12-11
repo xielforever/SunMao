@@ -110,7 +110,30 @@ pub fn decrypt(encoded: &str, key: &[u8; 32]) -> Result<String, CryptoError> {
     String::from_utf8(plaintext).map_err(|_| CryptoError::DecryptionFailed)
 }
 
-/// 加密 JSON 中的敏感字段（password, token, secret）
+/// 按显式敏感键名清单加密 JSON 中的敏感字段（不再依赖键名子串猜测）
+///
+/// 对于 `secret_keys` 中列出的每个键，若其值为非空字符串且未带有 `"enc:"` 前缀，则进行 AES-256-GCM 加密。
+pub fn encrypt_fields_by_keys(
+    data: &mut serde_json::Value,
+    secret_keys: &[String],
+    key: &[u8; 32],
+) -> Result<(), CryptoError> {
+    if let Some(obj) = data.as_object_mut() {
+        for secret_key in secret_keys {
+            if let Some(v) = obj.get_mut(secret_key) {
+                if let Some(plain) = v.as_str() {
+                    if !plain.is_empty() && !plain.starts_with("enc:") {
+                        let encrypted = encrypt(plain, key)?;
+                        *v = serde_json::Value::String(format!("enc:{}", encrypted));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 加密 JSON 中的敏感字段（按常见敏感词匹配，兼容无显式清单的调用方）
 ///
 /// 遍历 JSON 对象，对包含敏感关键词的字符串值进行加密。
 pub fn encrypt_sensitive_fields(
@@ -232,6 +255,32 @@ mod tests {
         assert_eq!(bytes[0], 0);
         assert_eq!(bytes[31], 0xff);
         assert!(hex_to_bytes_32("short").is_none());
+    }
+
+    #[test]
+    fn test_encrypt_fields_by_keys_custom_names() {
+        let key = test_key();
+        let pre_encrypted = format!("enc:{}", encrypt("keep-me", &key).unwrap());
+        let mut data = serde_json::json!({
+            "endpoint": "https://oss-cn-hangzhou.aliyuncs.com",
+            "ak": "LTAI5tTestKey",
+            "sk": "super-secret-value-not-matching-keyword",
+            "dsn": "postgres://user:pass@db:5432/app",
+            "already": pre_encrypted
+        });
+        let secret_keys = vec!["sk".to_string(), "dsn".to_string(), "already".to_string()];
+        encrypt_fields_by_keys(&mut data, &secret_keys, &key).unwrap();
+
+        assert_eq!(data["endpoint"], "https://oss-cn-hangzhou.aliyuncs.com");
+        assert_eq!(data["ak"], "LTAI5tTestKey");
+        assert_eq!(data["already"], pre_encrypted);
+        assert!(data["sk"].as_str().unwrap().starts_with("enc:"));
+        assert!(data["dsn"].as_str().unwrap().starts_with("enc:"));
+
+        decrypt_sensitive_fields(&mut data, &key).unwrap();
+        assert_eq!(data["sk"], "super-secret-value-not-matching-keyword");
+        assert_eq!(data["dsn"], "postgres://user:pass@db:5432/app");
+        assert_eq!(data["already"], "keep-me");
     }
 
     #[test]

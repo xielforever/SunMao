@@ -138,6 +138,15 @@ export interface RollbackDef {
   script: string;
 }
 
+export interface ShellCredentialBinding {
+  credential: string;
+  env_prefix?: string;
+  env?: Record<string, string>;
+  field?: string;
+  file_env?: string;
+  mount_path?: string;
+}
+
 export type StepDef =
   | ({ type: 'git_clone'; name: string; url: string; branch?: string; credential?: string } & StepCommon)
   | ({ type: 'kaniko_build' | 'image_build'; name: string; dockerfile: string; context: string; destination: string; credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
@@ -155,7 +164,18 @@ export type StepDef =
     } & StepCommon)
   | ({ type: 'http_request'; name: string; url: string; method?: string; headers?: Record<string, string>; body?: string; expect_status?: number } & StepCommon)
   | ({ type: 'wait'; name: string; duration_secs: number } & StepCommon)
-  | ({ type: 'shell'; name: string; script: string; image?: string; kubeconfig_credential?: string; registry_credential?: string; resources?: ResourceDef; timeout_secs?: number } & StepCommon)
+  | ({
+      type: 'shell';
+      name: string;
+      script: string;
+      image?: string;
+      kubeconfig_credential?: string;
+      registry_credential?: string;
+      env?: Record<string, string>;
+      credentials?: ShellCredentialBinding[];
+      resources?: ResourceDef;
+      timeout_secs?: number;
+    } & StepCommon)
   | ({
       type: 'manual_approval';
       name: string;
@@ -268,16 +288,87 @@ export interface PipelineSchedule {
   updated_at: string;
 }
 
+export type CredentialInputType =
+  | 'text'
+  | 'password'
+  | 'textarea'
+  | 'select'
+  | 'boolean'
+  | 'file'
+  | 'kv';
+
+export interface CredentialFieldOption {
+  value: string;
+  label: string;
+}
+
+export interface CredentialFieldVisibility {
+  field: string;
+  values: string[];
+}
+
+export interface CredentialFieldDef {
+  key: string;
+  label: string;
+  input_type: CredentialInputType;
+  required?: boolean;
+  secret?: boolean;
+  default?: unknown;
+  options?: CredentialFieldOption[];
+  placeholder?: string;
+  help?: string;
+  visible_when?: CredentialFieldVisibility;
+  env_name?: string;
+  filename_field?: string;
+}
+
+export interface CredentialType {
+  type_key: string;
+  label: string;
+  category: 'git' | 'registry' | 'infra' | 'generic' | 'custom' | string;
+  tone: string;
+  description: string;
+  capabilities: string[];
+  schema_version: number;
+  fields: CredentialFieldDef[];
+  injection_defaults?: Record<string, unknown>;
+  test_driver?: string | null;
+  is_builtin: boolean;
+  credential_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface Credential {
   id: string;
   name: string;
   cred_type: string;
+  type_label?: string;
+  category?: string;
+  tone?: string;
+  capabilities?: string[];
+  description?: string;
   account_url?: string | null;
   public_key?: string | null;
+  field_keys?: string[];
+  secret_keys?: string[];
+  plain_fields?: Record<string, unknown>;
   scope?: 'global' | 'project';
   project_id?: string | null;
   project_name?: string | null;
+  expires_at?: string | null;
+  expiring_soon?: boolean;
+  last_used_at?: string | null;
   created_at: string;
+  updated_at?: string;
+}
+
+export interface CredentialReferences {
+  credential_id: string;
+  credential_name: string;
+  projects: { id: string; name: string }[];
+  execution_environments: { id: string; name: string }[];
+  pipelines: { id: string; name: string; project_id: string; project_name: string }[];
 }
 
 export interface GenerateSshKeyResponse {
@@ -286,12 +377,20 @@ export interface GenerateSshKeyResponse {
   install_command: string;
 }
 
-export interface TestRegistryResult {
+export interface TestCredentialResult {
   ok: boolean;
   message: string;
+  driver: string;
+  details?: Record<string, unknown> | null;
+  login?: string | null;
+  name?: string | null;
+  account_url?: string | null;
   registry?: string | null;
   status_code?: number | null;
+  latency_ms?: number | null;
 }
+
+export type TestRegistryResult = TestCredentialResult;
 
 export interface EnvRegistryBindingInput {
   credential_id: string;

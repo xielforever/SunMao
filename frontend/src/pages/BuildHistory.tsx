@@ -96,7 +96,7 @@ const BuildHistory: React.FC = () => {
       title: '触发',
       dataIndex: 'triggered_by',
       key: 'triggered_by',
-      width: 80,
+      width: 96,
       render: (v: string) => (v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v),
     },
     {
@@ -104,7 +104,13 @@ const BuildHistory: React.FC = () => {
       dataIndex: 'started_at',
       key: 'started_at',
       width: 145,
-      render: (v: string | null) => (v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm:ss')}</span> : '-'),
+      render: (v: string | null) => (
+        v ? (
+          <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+            {dayjs(v).format('MM-DD HH:mm')}
+          </span>
+        ) : '-'
+      ),
     },
     {
       title: '耗时',
@@ -151,7 +157,7 @@ const BuildHistory: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 860 }}
+          size="small"
           columns={columns}
           dataSource={data?.items}
           loading={isLoading}

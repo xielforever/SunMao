@@ -46,7 +46,6 @@ const FieldTable: React.FC<{ data: FieldDoc[] }> = ({ data }) => (
   <Table
     size="small"
     rowKey="name"
-    scroll={{ x: 600 }}
     columns={fieldColumns}
     dataSource={data}
     pagination={false}
@@ -91,7 +90,6 @@ const PipelineHelpContent: React.FC = () => {
       <Table
         size="small"
         rowKey="name"
-        scroll={{ x: 520 }}
         pagination={false}
         style={{ marginBottom: 12 }}
         columns={[
@@ -172,7 +170,6 @@ const PipelineHelpContent: React.FC = () => {
       <Table
         size="small"
         pagination={false}
-        scroll={{ x: 560 }}
         rowKey="name"
         dataSource={DSL_FUNCTIONS}
         columns={[

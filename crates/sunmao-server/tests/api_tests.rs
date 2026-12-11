@@ -186,9 +186,10 @@ async fn test_credential_crud() {
         "/api/credentials",
         &serde_json::json!({
             "name": format!("test-cred-{}", uuid::Uuid::new_v4()),
-            "cred_type": "docker_registry",
+            "cred_type": "registry",
             "data": {
                 "registry": "swr.cn-east-2.myhuaweicloud.com",
+                "auth_mode": "basic",
                 "username": "testuser",
                 "password": "testpass"
             }

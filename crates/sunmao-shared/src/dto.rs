@@ -446,6 +446,86 @@ impl From<crate::models::PipelineSchedule> for ScheduleResponse {
     }
 }
 
+// ─── Credential Types (元模型模板) ─────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct CredentialTypeQuery {
+    pub category: Option<String>,
+    pub capability: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateCredentialTypeRequest {
+    pub type_key: String,
+    pub label: String,
+    #[serde(default = "default_custom_category")]
+    pub category: String,
+    #[serde(default = "default_custom_tone")]
+    pub tone: String,
+    #[serde(default)]
+    pub description: String,
+    pub fields: Vec<crate::credential_types::CredentialFieldDef>,
+    #[serde(default)]
+    pub injection_defaults: Option<serde_json::Value>,
+}
+
+fn default_custom_category() -> String {
+    "custom".to_string()
+}
+
+fn default_custom_tone() -> String {
+    "slate".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateCredentialTypeRequest {
+    pub label: Option<String>,
+    pub tone: Option<String>,
+    pub description: Option<String>,
+    pub fields: Option<Vec<crate::credential_types::CredentialFieldDef>>,
+    pub injection_defaults: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CredentialTypeResponse {
+    pub type_key: String,
+    pub label: String,
+    pub category: String,
+    pub tone: String,
+    pub description: String,
+    pub capabilities: Vec<String>,
+    pub schema_version: i16,
+    pub fields: Vec<crate::credential_types::CredentialFieldDef>,
+    pub injection_defaults: serde_json::Value,
+    pub test_driver: Option<String>,
+    pub is_builtin: bool,
+    pub credential_count: i64,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl CredentialTypeResponse {
+    pub fn from_model(t: crate::credential_types::CredentialType, credential_count: i64) -> Self {
+        let fields = t.parsed_fields().unwrap_or_default();
+        Self {
+            type_key: t.type_key,
+            label: t.label,
+            category: t.category,
+            tone: t.tone,
+            description: t.description,
+            capabilities: t.capabilities,
+            schema_version: t.schema_version,
+            fields,
+            injection_defaults: t.injection_defaults,
+            test_driver: t.test_driver,
+            is_builtin: t.is_builtin,
+            credential_count,
+            created_at: t.created_at,
+            updated_at: t.updated_at,
+        }
+    }
+}
+
 // ─── Credentials ────────────────────────────────────────
 
 /// 创建凭证请求
@@ -453,13 +533,39 @@ impl From<crate::models::PipelineSchedule> for ScheduleResponse {
 pub struct CreateCredentialRequest {
     pub name: String,
     pub cred_type: String,
+    #[serde(default)]
+    pub description: Option<String>,
     pub data: serde_json::Value,
+    /// 可选显式敏感字段清单（主要用于 secret_kv 动态字段）
+    #[serde(default)]
+    pub secret_keys: Option<Vec<String>>,
     /// 作用域：`global`（默认）或 `project`
     #[serde(default)]
     pub scope: Option<String>,
     /// 当 scope = "project" 时必填
     #[serde(default)]
     pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// 更新 / 轮换凭证请求
+#[derive(Debug, Deserialize)]
+pub struct UpdateCredentialRequest {
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub data: Option<serde_json::Value>,
+    #[serde(default)]
+    pub secret_keys: Option<Vec<String>>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub clear_expires_at: bool,
 }
 
 /// 调整凭证作用域请求（仅全局凭证管理员）
@@ -479,6 +585,10 @@ pub struct CredentialQuery {
     pub page_size: i64,
     pub scope: Option<String>,
     pub project_id: Option<Uuid>,
+    pub category: Option<String>,
+    pub capability: Option<String>,
+    pub cred_type: Option<String>,
+    pub q: Option<String>,
 }
 
 impl CredentialQuery {
@@ -491,21 +601,96 @@ impl CredentialQuery {
     }
 }
 
-/// 凭证响应（不暴露 data 字段）
+/// 凭证响应（默认安全关闭：只回传白名单内的非敏感字段与键名列表）
 #[derive(Debug, Serialize)]
 pub struct CredentialResponse {
     pub id: Uuid,
     pub name: String,
     pub cred_type: String,
+    pub type_label: String,
+    pub category: String,
+    pub tone: String,
+    pub capabilities: Vec<String>,
+    pub description: String,
     /// 代码托管账号地址，例如 `https://github.com/xielforever`。不含令牌。
     pub account_url: Option<String>,
     /// SSH 密钥凭证对应的公钥文本（非敏感，仅 ssh_key 凭证生成时填充）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_key: Option<String>,
+    pub field_keys: Vec<String>,
+    pub secret_keys: Vec<String>,
+    pub plain_fields: serde_json::Map<String, serde_json::Value>,
     pub scope: String,
     pub project_id: Option<Uuid>,
     pub project_name: Option<String>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub expiring_soon: bool,
+    pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 凭证引用条目
+#[derive(Debug, Serialize)]
+pub struct CredentialRefItem {
+    pub id: Uuid,
+    pub name: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CredentialPipelineRefItem {
+    pub id: Uuid,
+    pub name: String,
+    pub project_id: Uuid,
+    pub project_name: String,
+}
+
+/// 凭证影响面引用查询响应
+#[derive(Debug, Serialize)]
+pub struct CredentialReferencesResponse {
+    pub credential_id: Uuid,
+    pub credential_name: String,
+    pub projects: Vec<CredentialRefItem>,
+    pub execution_environments: Vec<CredentialRefItem>,
+    pub pipelines: Vec<CredentialPipelineRefItem>,
+}
+
+/// 统一测试已保存凭证请求
+#[derive(Debug, Default, Deserialize)]
+pub struct TestCredentialRequest {
+    #[serde(default)]
+    pub repo_url: Option<String>,
+}
+
+/// 未保存表单草稿连通性测试请求
+#[derive(Debug, Deserialize)]
+pub struct TestDraftCredentialRequest {
+    pub cred_type: String,
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub repo_url: Option<String>,
+}
+
+/// 统一凭证连通性测试响应（涵盖 git_host 与 registry 驱动结果）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestCredentialResponse {
+    pub ok: bool,
+    pub message: String,
+    pub driver: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub registry: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
 }
 
 /// 一键生成 SSH 密钥凭证请求
@@ -990,8 +1175,13 @@ pub struct UpdateProjectPermissionsRequest {
     pub entries: Vec<ProjectPermissionInput>,
 }
 
-impl From<crate::models::Credential> for CredentialResponse {
-    fn from(c: crate::models::Credential) -> Self {
+impl CredentialResponse {
+    /// 结合凭证实例与类型元模型构造脱敏响应（严格默认关闭：`plain_fields` 仅含白名单非敏感字段）
+    pub fn from_credential_and_type(
+        c: crate::models::Credential,
+        ctype: Option<&crate::credential_types::CredentialType>,
+        project_name: Option<String>,
+    ) -> Self {
         let account_url = ["account_url", "repo_url", "registry"]
             .iter()
             .find_map(|key| {
@@ -1009,17 +1199,50 @@ impl From<crate::models::Credential> for CredentialResponse {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+
+        let schema_fields = ctype
+            .and_then(|t| t.parsed_fields().ok())
+            .unwrap_or_default();
+        let (field_keys, plain_fields) = crate::credential_types::compute_plain_fields(
+            &c.data,
+            &c.secret_keys,
+            &schema_fields,
+        );
+
+        let now = Utc::now();
+        let expiring_soon = c
+            .expires_at
+            .is_some_and(|exp| exp <= now + chrono::Duration::days(7));
+
         Self {
             id: c.id,
             name: c.name,
-            cred_type: c.cred_type,
+            cred_type: c.cred_type.clone(),
+            type_label: ctype.map_or_else(|| c.cred_type.clone(), |t| t.label.clone()),
+            category: ctype.map_or_else(|| "custom".to_string(), |t| t.category.clone()),
+            tone: ctype.map_or_else(|| "slate".to_string(), |t| t.tone.clone()),
+            capabilities: ctype.map_or_else(Vec::new, |t| t.capabilities.clone()),
+            description: c.description,
             account_url,
             public_key,
+            field_keys,
+            secret_keys: c.secret_keys,
+            plain_fields,
             scope: c.scope,
             project_id: c.project_id,
-            project_name: None,
+            project_name,
+            expires_at: c.expires_at,
+            expiring_soon,
+            last_used_at: c.last_used_at,
             created_at: c.created_at,
+            updated_at: c.updated_at,
         }
+    }
+}
+
+impl From<crate::models::Credential> for CredentialResponse {
+    fn from(c: crate::models::Credential) -> Self {
+        Self::from_credential_and_type(c, None, None)
     }
 }
 

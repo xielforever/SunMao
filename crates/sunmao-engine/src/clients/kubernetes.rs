@@ -658,11 +658,19 @@ pub fn build_kaniko_pod(
     }
 }
 
+/// Kubernetes Shell Pod 只读凭证文件挂载描述
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KubeCredFileMount {
+    pub secret_key: String,
+    pub mount_path: String,
+}
+
 /// 构建 Shell 执行 Pod
 ///
 /// 在指定镜像中通过 `/bin/sh -c` 执行脚本；若指定 workspace_host_path，
 /// 则挂载该宿主目录到 /workspace 并作为工作目录，实现产物跨步骤流转；
-/// 若指定 kubeconfig_secret_name，则只读挂载到 `/var/run/sunmao-shell`（0400）并注入 `KUBECONFIG`。
+/// 若指定 kubeconfig_secret_name，则只读挂载到 `/var/run/sunmao-shell`（0400）并注入 `KUBECONFIG`；
+/// 若指定 env_secret_name / cred_files_secret_name，则通过 `envFrom.secretRef` 和 `0400` 只读卷挂载注入凭证。
 pub fn build_shell_pod(
     name: &str,
     namespace: &str,
@@ -676,8 +684,14 @@ pub fn build_shell_pod(
     kubeconfig_secret_name: Option<&str>,
     image_pull_secret: Option<&str>,
     node_name: Option<&str>,
+    env_secret_name: Option<&str>,
+    extra_env: &[(String, String)],
+    cred_files_secret_name: Option<&str>,
+    cred_file_mounts: &[KubeCredFileMount],
 ) -> Pod {
-    use k8s_openapi::api::core::v1::{EnvVar, SecretVolumeSource, Volume, VolumeMount};
+    use k8s_openapi::api::core::v1::{
+        EnvFromSource, EnvVar, SecretEnvSource, SecretVolumeSource, Volume, VolumeMount,
+    };
 
     let (req_cpu, req_mem) = resolve_pod_requests(cpu, memory, requests_cpu, requests_memory);
     let mut requests = BTreeMap::new();
@@ -690,6 +704,7 @@ pub fn build_shell_pod(
     let mut volume_mounts = vec![];
     let mut volumes = vec![];
     let mut env_vars = vec![];
+    let mut env_from = vec![];
     let mut working_dir = None;
 
     if let Some(host_path) = workspace_host_path {
@@ -732,6 +747,47 @@ pub fn build_shell_pod(
         });
     }
 
+    if let Some(env_sec) = env_secret_name {
+        env_from.push(EnvFromSource {
+            secret_ref: Some(SecretEnvSource {
+                name: env_sec.to_string(),
+                optional: Some(false),
+            }),
+            ..Default::default()
+        });
+    }
+
+    for (k, v) in extra_env {
+        env_vars.push(EnvVar {
+            name: k.clone(),
+            value: Some(v.clone()),
+            ..Default::default()
+        });
+    }
+
+    if let Some(files_sec) = cred_files_secret_name {
+        if !cred_file_mounts.is_empty() {
+            volumes.push(Volume {
+                name: "shell-cred-files".to_string(),
+                secret: Some(SecretVolumeSource {
+                    secret_name: Some(files_sec.to_string()),
+                    default_mode: Some(0o400),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            for fm in cred_file_mounts {
+                volume_mounts.push(VolumeMount {
+                    name: "shell-cred-files".to_string(),
+                    mount_path: fm.mount_path.clone(),
+                    sub_path: Some(fm.secret_key.clone()),
+                    read_only: Some(true),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
     let container = Container {
         name: "shell".to_string(),
         image: Some(image.to_string()),
@@ -739,6 +795,7 @@ pub fn build_shell_pod(
         args: Some(vec![script.to_string()]),
         working_dir,
         env: if env_vars.is_empty() { None } else { Some(env_vars) },
+        env_from: if env_from.is_empty() { None } else { Some(env_from) },
         resources: Some(ResourceRequirements {
             limits: Some(limits),
             requests: Some(requests),
@@ -976,6 +1033,10 @@ mod tests {
             None,
             None,
             None,
+            None,
+            &[],
+            None,
+            &[],
         );
         attach_build_id_label(&mut pod, b1);
         assert!(resource_matches_build_ids(
@@ -1059,12 +1120,23 @@ mod tests {
             Some("shell-sec-1234"),
             None,
             None,
+            Some("shell-env-1234"),
+            &[("CERT_PATH".into(), "/var/run/secrets/cert.pem".into())],
+            Some("shell-files-1234"),
+            &[KubeCredFileMount {
+                secret_key: "f0".into(),
+                mount_path: "/var/run/secrets/cert.pem".into(),
+            }],
         );
         let spec = pod.spec.unwrap();
         assert_eq!(spec.automount_service_account_token, Some(false));
         let env = spec.containers[0].env.as_ref().unwrap();
         assert!(env.iter().any(|e| e.name == "KUBECONFIG" && e.value.as_deref() == Some("/var/run/sunmao-shell/kubeconfig")));
+        assert!(env.iter().any(|e| e.name == "CERT_PATH" && e.value.as_deref() == Some("/var/run/secrets/cert.pem")));
+        let env_from = spec.containers[0].env_from.as_ref().unwrap();
+        assert_eq!(env_from[0].secret_ref.as_ref().unwrap().name, "shell-env-1234");
         let mounts = spec.containers[0].volume_mounts.as_ref().unwrap();
         assert!(mounts.iter().any(|m| m.mount_path == "/var/run/sunmao-shell" && m.read_only == Some(true)));
+        assert!(mounts.iter().any(|m| m.mount_path == "/var/run/secrets/cert.pem" && m.sub_path.as_deref() == Some("f0") && m.read_only == Some(true)));
     }
 }

@@ -8,6 +8,7 @@
 //! - API DTO (dto)
 
 pub mod config;
+pub mod credential_types;
 pub mod crypto;
 pub mod dto;
 pub mod error;

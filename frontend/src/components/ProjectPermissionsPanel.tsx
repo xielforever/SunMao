@@ -10,6 +10,7 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
@@ -150,7 +151,7 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
     {
       title: '用户',
       key: 'user',
-      width: 185,
+      width: 168,
       render: (_: unknown, r: ProjectPermissionEntry) => {
         const display = r.display_name ? `${r.username} (${r.display_name})` : r.username;
         return (
@@ -170,12 +171,12 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
     {
       title: '快捷预设',
       key: 'preset',
-      width: 135,
+      width: 124,
       render: (_: unknown, r: ProjectPermissionEntry) => (
         <Select<string>
           size="small"
           placeholder="套用预设"
-          style={{ width: 118 }}
+          style={{ width: 108 }}
           value={undefined}
           onChange={(v) => {
             if (v) applyPreset(r.user_id, v);
@@ -190,10 +191,10 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
     ...(['项目', '管道', '构建'] as const).map((grpName) => ({
       title: grpName,
       children: PROJECT_PERM_DEFS.filter((d) => d.group === grpName).map((def) => ({
-        title: def.label,
+        title: <Tooltip title={def.label}>{def.label.length > 2 ? def.label.slice(0, 2) : def.label}</Tooltip>,
         key: def.key,
         align: 'center' as const,
-        width: 82,
+        width: 64,
         render: (_: unknown, r: ProjectPermissionEntry) => (
           <Checkbox
             checked={r.permissions.includes(def.key)}
@@ -205,7 +206,7 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
     {
       title: '操作',
       key: 'remove',
-      width: 76,
+      width: 68,
       align: 'center' as const,
       render: (_: unknown, r: ProjectPermissionEntry) => (
         <Popconfirm
@@ -277,7 +278,6 @@ const ProjectPermissionsPanel: React.FC<Props> = ({ projectId }) => {
         loading={isLoading}
         dataSource={entries}
         columns={columns}
-        scroll={{ x: 960 }}
         pagination={{
           pageSize: 20,
           showSizeChanger: true,

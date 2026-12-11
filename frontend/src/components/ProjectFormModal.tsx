@@ -3,8 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Modal, Form, Input, Select, Button, message } from 'antd';
 import { ApiOutlined } from '@ant-design/icons';
 import { createProject, updateProject } from '../api/projects';
-import { getCredentials } from '../api/credentials';
-import { testGiteeConnection } from '../api/gitee';
+import { getCredentials, testCredential } from '../api/credentials';
 import type { Project } from '../types';
 
 interface Props {
@@ -20,8 +19,8 @@ const ProjectFormModal: React.FC<Props> = ({ open, project, onClose }) => {
   const [testingConnection, setTestingConnection] = useState(false);
 
   const { data: creds } = useQuery({
-    queryKey: ['credentials-all'],
-    queryFn: () => getCredentials(1, 100),
+    queryKey: ['credentials-git'],
+    queryFn: () => getCredentials(1, 100, { capability: 'git_clone' }),
     enabled: open,
   });
 
@@ -89,7 +88,7 @@ const ProjectFormModal: React.FC<Props> = ({ open, project, onClose }) => {
           <Input placeholder="my-project" />
         </Form.Item>
         <Form.Item name="repo_url" label="仓库地址" rules={[{ required: true }]}>
-          <Input placeholder="https://github.com/owner/repo.git 或 https://gitee.com/owner/repo.git" />
+          <Input placeholder="https://github.com/owner/repo.git、https://gitee.com/owner/repo.git 或 GitLab 仓库地址" />
         </Form.Item>
         <Form.Item name="default_branch" label="默认分支" initialValue="master">
           <Input />
@@ -97,11 +96,14 @@ const ProjectFormModal: React.FC<Props> = ({ open, project, onClose }) => {
         <Form.Item name="credential_id" label="关联凭证">
           <Select
             allowClear
-            placeholder="选择关联的凭证（可选）"
-            options={(creds?.items ?? []).map((c) => ({
-              value: c.id,
-              label: c.account_url ? `${c.name} (${c.cred_type}) - ${c.account_url}` : `${c.name} (${c.cred_type})`,
-            }))}
+            placeholder="选择关联的 Git 凭证（可选）"
+            options={(creds?.items ?? []).map((c) => {
+              const typeName = c.type_label || c.cred_type;
+              return {
+                value: c.id,
+                label: c.account_url ? `${c.name} (${typeName}) - ${c.account_url}` : `${c.name} (${typeName})`,
+              };
+            })}
           />
         </Form.Item>
         <Button
@@ -111,19 +113,18 @@ const ProjectFormModal: React.FC<Props> = ({ open, project, onClose }) => {
           onClick={async () => {
             const repoUrl = form.getFieldValue('repo_url');
             const credentialId = form.getFieldValue('credential_id');
-            if (!repoUrl || !/github\.com|gitee\.com/i.test(String(repoUrl))) {
-              message.error('请填写 GitHub 或 Gitee 仓库地址');
+            if (!repoUrl || !String(repoUrl).trim()) {
+              message.error('请填写仓库地址');
               return;
             }
             if (!credentialId) {
-              message.error('请选择 GitHub 或 Gitee 凭证');
+              message.error('请选择 Git 访问令牌凭证');
               return;
             }
             setTestingConnection(true);
             try {
-              const result = await testGiteeConnection({
-                credential_id: credentialId,
-                repo_url: repoUrl,
+              const result = await testCredential(credentialId, {
+                repo_url: String(repoUrl).trim(),
               });
               if (result.ok) message.success(result.message);
               else message.error(result.message);

@@ -15,13 +15,13 @@ pub use sunmao_plan::{
     normalize_registry_host_token, normalize_target_platform, parse_auth_mode,
     parse_image_auth_policy, parse_image_pull_policy, parse_kind, parse_runtime_adapter,
     plan_container_deploy, plan_container_run, plan_docker_login, plan_image_build,
-    plan_shell_run, redact_docker_host, registry_of_image, resolve_image, select_runtime,
-    validate_image_profile_plan, validate_image_ref, validate_mirror_prefix,
-    validate_registry_host, ContainerDeployPlans, ContainerDeploySpec, DeploymentCapabilities,
-    DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment, ImageAuthPolicy,
-    ImageDependencyKind, ImageProfilePlan, ImagePullPolicy, NormalizedImageRef,
+    plan_shell_run, plan_shell_run_with_secrets, redact_docker_host, registry_of_image,
+    resolve_image, select_runtime, validate_image_profile_plan, validate_image_ref,
+    validate_mirror_prefix, validate_registry_host, ContainerDeployPlans, ContainerDeploySpec,
+    DeploymentCapabilities, DockerAuthMode, DockerRunPlan, EnvKind, ExecutionEnvironment,
+    ImageAuthPolicy, ImageDependencyKind, ImageProfilePlan, ImagePullPolicy, NormalizedImageRef,
     PipelineImageAnalysisItem, PipelineImageInput, RegistryBindingPlan, ResolvedAuth,
-    ResolvedImage, RuntimeAdapter, RuntimeChoice,
+    ResolvedImage, RuntimeAdapter, RuntimeChoice, ShellMountSpec,
 };
 
 /// 远程 Docker / 本地隔离认证材料
@@ -626,6 +626,100 @@ pub async fn run_ssh_cli_with_ephemeral_auth(
         .wait_with_output()
         .await
         .map_err(|err| anyhow::anyhow!("Failed to wait for remote authenticated container command: {err}"))
+}
+
+/// 远端 SSH Shell 文件挂载规格
+#[derive(Debug, Clone)]
+pub struct RemoteShellFilePayload {
+    pub key: String,
+    pub container_path: String,
+    pub content: Vec<u8>,
+}
+
+/// 在远端 `ssh_cli_*` 主机上以零命令行泄密方式运行 Shell 容器：
+/// 通过 SSH `stdin` 传输 base64 编码的环境变量与只读挂载文件，写入远端 `mktemp -d`（0600 `.env` + 0400 文件），
+/// 执行完毕由 `trap` 原子清理。
+pub async fn run_ssh_cli_shell_with_secrets(
+    choice: &RuntimeChoice,
+    auth: Option<&DockerAuthContext>,
+    image: &str,
+    script: &str,
+    env_vars: &std::collections::BTreeMap<String, String>,
+    files: &[RemoteShellFilePayload],
+    log: &mut LogCapture,
+) -> anyhow::Result<std::process::Output> {
+    use base64::Engine as _;
+
+    let (docker_host, adapter) = match choice {
+        RuntimeChoice::RemoteDocker {
+            docker_host,
+            runtime_adapter,
+            ..
+        } => (docker_host.as_str(), *runtime_adapter),
+        _ => anyhow::bail!("run_ssh_cli_shell_with_secrets requires RemoteDocker"),
+    };
+    let prefix = adapter
+        .ssh_cli_prefix()
+        .ok_or_else(|| anyhow::anyhow!("适配器 '{}' 不支持 ssh_cli_* 模式", adapter.as_str()))?;
+
+    let prefix_str = prefix.join(" ");
+    let q_image = shell_single_quote(image);
+    let q_script = shell_single_quote(script);
+
+    let mut mount_flags = String::new();
+    let mut stdin_blob = String::new();
+    for (idx, f) in files.iter().enumerate() {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&f.content);
+        let q_cpath = shell_single_quote(&f.container_path);
+        stdin_blob.push_str(&format!("FILE\t{idx}\t{b64}\n"));
+        mount_flags.push_str(&format!(" -v \"$TMP_SEC/f_{idx}\":{q_cpath}:ro"));
+    }
+    let env_flag = if !env_vars.is_empty() {
+        let mut env_text = String::new();
+        for (k, v) in env_vars {
+            if v.contains('\n') || v.contains('\r') {
+                anyhow::bail!("环境变量 '{k}' 包含换行符，无法通过 docker --env-file 安全传递；请改用文件型凭证挂载");
+            }
+            env_text.push_str(&format!("{k}={v}\n"));
+        }
+        let env_b64 = base64::engine::general_purpose::STANDARD.encode(env_text.as_bytes());
+        stdin_blob.push_str(&format!("ENV\t{env_b64}\n"));
+        " --env-file \"$TMP_SEC/.env\""
+    } else {
+        ""
+    };
+
+    let remote_script = format!(
+        "TMP_SEC=$(mktemp -d /tmp/sunmao-sec-XXXXXX) && chmod 700 \"$TMP_SEC\" && \
+         trap 'sudo -n rm -rf \"$TMP_SEC\" 2>/dev/null || rm -rf \"$TMP_SEC\"' EXIT && \
+         while IFS='\t' read -r kind a b; do \
+           case \"$kind\" in \
+             ENV) printf '%s' \"$a\" | base64 -d > \"$TMP_SEC/.env\" && chmod 600 \"$TMP_SEC/.env\" ;; \
+             FILE) printf '%s' \"$b\" | base64 -d > \"$TMP_SEC/f_$a\" && chmod 400 \"$TMP_SEC/f_$a\" ;; \
+           esac; \
+         done && \
+         {prefix_str} run --rm{env_flag}{mount_flags} {q_image} sh -c {q_script}"
+    );
+
+    log.append(&format!(
+        "[runtime] adapter={} target={} (ephemeral stdin secrets)\n",
+        adapter.as_str(),
+        redact_docker_host(docker_host)
+    ));
+
+    let mut cmd = build_ssh_base_command(docker_host, auth, &remote_script)?;
+    cmd.stdin(std::process::Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| anyhow::anyhow!("Failed to spawn ssh shell with secrets: {err}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        stdin.write_all(stdin_blob.as_bytes()).await?;
+    }
+    child
+        .wait_with_output()
+        .await
+        .map_err(|err| anyhow::anyhow!("Failed to wait for remote shell with secrets: {err}"))
 }
 
 pub fn friendly_docker_error(raw: &str, is_remote: bool) -> String {

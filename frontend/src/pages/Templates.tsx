@@ -287,7 +287,11 @@ const Templates: React.FC = () => {
       dataIndex: 'created_at',
       key: 'created_at',
       width: 155,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
+      render: (v: string) => (
+        <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+          {dayjs(v).format('MM-DD HH:mm')}
+        </span>
+      ),
     },
     {
       title: '操作',
@@ -349,7 +353,11 @@ const Templates: React.FC = () => {
       dataIndex: 'updated_at',
       key: 'updated_at',
       width: 155,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
+      render: (v: string) => (
+        <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+          {dayjs(v).format('MM-DD HH:mm')}
+        </span>
+      ),
     },
     {
       title: '操作',
@@ -406,7 +414,7 @@ const Templates: React.FC = () => {
                 <Table
                   rowKey="id"
                   tableLayout="fixed"
-                  scroll={{ x: 760 }}
+                  size="small"
                   columns={columns}
                   dataSource={templates}
                   loading={isLoading}
@@ -431,7 +439,7 @@ const Templates: React.FC = () => {
                   <Table
                     rowKey="id"
                     tableLayout="fixed"
-                    scroll={{ x: 860 }}
+                    size="small"
                     columns={chartColumns}
                     dataSource={helmCharts}
                     loading={chartsLoading}

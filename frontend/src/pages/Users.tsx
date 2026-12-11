@@ -4,10 +4,10 @@ import {
   Button,
   Card,
   Checkbox,
+  Dropdown,
   Form,
   Input,
   Modal,
-  Popconfirm,
   Space,
   Switch,
   Table,
@@ -16,7 +16,7 @@ import {
   Typography,
   message,
 } from 'antd';
-import { KeyOutlined, PlusOutlined, SearchOutlined, UserOutlined } from '@ant-design/icons';
+import { KeyOutlined, MoreOutlined, PlusOutlined, SearchOutlined, UserOutlined } from '@ant-design/icons';
 import dayjs from 'dayjs';
 import {
   createUser,
@@ -222,7 +222,7 @@ const Users: React.FC = () => {
     {
       title: '全局权限',
       key: 'permissions',
-      width: 170,
+      width: 156,
       render: (_: unknown, r: UserItem) => {
         if (r.is_admin) {
           return (
@@ -256,10 +256,12 @@ const Users: React.FC = () => {
       title: '最近登录',
       dataIndex: 'last_login_at',
       key: 'last_login_at',
-      width: 155,
+      width: 108,
       render: (v: string | null) =>
         v ? (
-          <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>
+          <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+            {dayjs(v).format('MM-DD HH:mm')}
+          </span>
         ) : (
           <Typography.Text type="secondary">从未登录</Typography.Text>
         ),
@@ -267,33 +269,48 @@ const Users: React.FC = () => {
     {
       title: '操作',
       key: 'actions',
-      width: 260,
+      width: 112,
       render: (_: unknown, r: UserItem) => {
         const isSelf = currentUser?.id === r.id;
         return (
           <Space size={4}>
             <Button size="small" onClick={() => openEdit(r)}>
-              编辑权限
+              编辑
             </Button>
-            <Button
-              size="small"
-              icon={<KeyOutlined />}
-              onClick={() => {
-                setResetTarget(r);
-                resetForm.resetFields();
+            <Dropdown
+              trigger={['click']}
+              menu={{
+                items: [
+                  {
+                    key: 'reset',
+                    icon: <KeyOutlined />,
+                    label: '重置密码',
+                    onClick: () => {
+                      setResetTarget(r);
+                      resetForm.resetFields();
+                    },
+                  },
+                  {
+                    key: 'delete',
+                    danger: true,
+                    disabled: isSelf,
+                    label: '删除',
+                    onClick: () => {
+                      if (isSelf) return;
+                      Modal.confirm({
+                        title: `确认删除用户「${r.username}」？`,
+                        okText: '删除',
+                        okButtonProps: { danger: true },
+                        cancelText: '取消',
+                        onOk: () => deleteMut.mutateAsync(r.id),
+                      });
+                    },
+                  },
+                ],
               }}
             >
-              重置密码
-            </Button>
-            <Popconfirm
-              title={`确认删除用户「${r.username}」？`}
-              disabled={isSelf}
-              onConfirm={() => deleteMut.mutate(r.id)}
-            >
-              <Button size="small" danger disabled={isSelf}>
-                删除
-              </Button>
-            </Popconfirm>
+              <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+            </Dropdown>
           </Space>
         );
       },
@@ -334,7 +351,7 @@ const Users: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 860 }}
+          size="small"
           loading={isLoading}
           dataSource={users}
           columns={columns}

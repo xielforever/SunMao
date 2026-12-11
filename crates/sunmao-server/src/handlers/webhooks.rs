@@ -1,4 +1,4 @@
-//! Webhook 处理端点（Gitee / GitHub）
+//! Webhook 处理端点（Gitee / GitHub / GitLab）
 //!
 //! 支持 Push（多分支/路径过滤）、Tag 与 Pull/Merge Request 事件，
 //! 按 Pipeline `triggers` 声明精确匹配并注入上下文变量。
@@ -19,6 +19,7 @@ use sunmao_shared::pipeline::{PipelineDef, TriggerConfig};
 pub enum GitProvider {
     Gitee,
     Github,
+    Gitlab,
 }
 
 impl GitProvider {
@@ -26,6 +27,7 @@ impl GitProvider {
         match self {
             Self::Gitee => "gitee",
             Self::Github => "github",
+            Self::Gitlab => "gitlab",
         }
     }
 }
@@ -366,6 +368,212 @@ pub async fn github_webhook(
             let payload: PushPayload = serde_json::from_slice(&body)
                 .map_err(|e| AppError::Validation(format!("invalid GitHub push payload: {e}")))?;
             normalize_push_payload(GitProvider::Github, payload)
+        }
+        _ => return Ok(StatusCode::NO_CONTENT),
+    };
+
+    let Some(event) = event else {
+        return Ok(StatusCode::NO_CONTENT);
+    };
+
+    dispatch_normalized_webhook(&state, &event).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct GitlabProject {
+    #[serde(default)]
+    web_url: Option<String>,
+    #[serde(default)]
+    git_http_url: Option<String>,
+    #[serde(default)]
+    http_url: Option<String>,
+    #[serde(default)]
+    git_ssh_url: Option<String>,
+    #[serde(default)]
+    ssh_url: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitlabPushPayload {
+    #[serde(default)]
+    project: GitlabProject,
+    #[serde(default)]
+    r#ref: String,
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    commits: Vec<WebhookCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitlabLastCommit {
+    #[serde(default)]
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitlabMergeRequestAttrs {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    iid: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    source_branch: Option<String>,
+    #[serde(default)]
+    target_branch: Option<String>,
+    #[serde(default)]
+    last_commit: Option<GitlabLastCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitlabMergeRequestPayload {
+    #[serde(default)]
+    project: GitlabProject,
+    object_attributes: GitlabMergeRequestAttrs,
+}
+
+fn collect_gitlab_repo_candidates(proj: &GitlabProject) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for raw in [
+        proj.web_url.as_deref(),
+        proj.git_http_url.as_deref(),
+        proj.http_url.as_deref(),
+        proj.url.as_deref(),
+        proj.git_ssh_url.as_deref(),
+        proj.ssh_url.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let no_git = trimmed.strip_suffix(".git").unwrap_or(trimmed);
+        for candidate in [no_git.to_string(), format!("{no_git}.git")] {
+            if seen.insert(candidate.clone()) {
+                out.push(candidate);
+            }
+        }
+    }
+    out
+}
+
+fn normalize_gitlab_push_payload(payload: GitlabPushPayload) -> Option<NormalizedGitEvent> {
+    if payload
+        .after
+        .as_deref()
+        .is_some_and(|sha| !sha.is_empty() && sha.chars().all(|c| c == '0'))
+    {
+        return None;
+    }
+
+    let (event_kind, branch) = if let Some(tag) = payload.r#ref.strip_prefix("refs/tags/") {
+        (GitEventKind::Tag, tag.to_string())
+    } else if let Some(b) = payload.r#ref.strip_prefix("refs/heads/") {
+        (GitEventKind::Push, b.to_string())
+    } else {
+        (GitEventKind::Push, payload.r#ref.clone())
+    };
+    if branch.trim().is_empty() {
+        return None;
+    }
+
+    let last = payload.commits.last();
+    let commit_sha = last
+        .map(|c| c.id.clone())
+        .filter(|s| !s.is_empty())
+        .or(payload.after);
+    let commit_msg = last.and_then(|c| c.message.clone());
+    let changed_files = collect_changed_files(&payload.commits);
+
+    Some(NormalizedGitEvent {
+        provider: GitProvider::Gitlab,
+        repo_urls: collect_gitlab_repo_candidates(&payload.project),
+        event_kind,
+        branch,
+        target_branch: None,
+        pr_number: None,
+        commit_sha,
+        commit_msg,
+        changed_files,
+    })
+}
+
+fn normalize_gitlab_mr_payload(payload: GitlabMergeRequestPayload) -> Option<NormalizedGitEvent> {
+    let attrs = payload.object_attributes;
+    let action = attrs.action.trim().to_ascii_lowercase();
+    if !matches!(action.as_str(), "open" | "opened" | "update" | "synchronize" | "reopen" | "reopened") {
+        return None;
+    }
+    let head_branch = attrs.source_branch.unwrap_or_default();
+    if head_branch.trim().is_empty() {
+        return None;
+    }
+    let target_branch = attrs.target_branch.filter(|s| !s.trim().is_empty());
+    let commit_sha = attrs
+        .last_commit
+        .map(|c| c.id)
+        .filter(|s| !s.trim().is_empty());
+
+    Some(NormalizedGitEvent {
+        provider: GitProvider::Gitlab,
+        repo_urls: collect_gitlab_repo_candidates(&payload.project),
+        event_kind: GitEventKind::PullRequest,
+        branch: head_branch,
+        target_branch,
+        pr_number: attrs.iid,
+        commit_sha,
+        commit_msg: attrs.title,
+        changed_files: Vec::new(),
+    })
+}
+
+/// POST /api/webhooks/gitlab
+///
+/// 接收 GitLab Push / Tag Push / Merge Request 事件（支持 `X-Gitlab-Token` 验签）。
+pub async fn gitlab_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<StatusCode> {
+    let cfg = state.current_config();
+    let secret = if !cfg.gitlab.webhook_secret.is_empty() {
+        cfg.gitlab.webhook_secret.as_str()
+    } else {
+        cfg.gitee.webhook_secret.as_str()
+    };
+
+    if !secret.is_empty() {
+        let token = headers
+            .get("X-Gitlab-Token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+            return Err(AppError::Unauthorized("Invalid GitLab webhook token".into()));
+        }
+    }
+
+    let event_header = headers
+        .get("X-Gitlab-Event")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("Push Hook");
+
+    let event = match event_header {
+        "Merge Request Hook" => {
+            let payload: GitlabMergeRequestPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid GitLab MR payload: {e}")))?;
+            normalize_gitlab_mr_payload(payload)
+        }
+        "Push Hook" | "Tag Push Hook" => {
+            let payload: GitlabPushPayload = serde_json::from_slice(&body)
+                .map_err(|e| AppError::Validation(format!("invalid GitLab push payload: {e}")))?;
+            normalize_gitlab_push_payload(payload)
         }
         _ => return Ok(StatusCode::NO_CONTENT),
     };
@@ -745,5 +953,67 @@ mod tests {
         assert_eq!(ev.pr_number, Some(12));
         assert_eq!(ev.commit_sha.as_deref(), Some("deadbeef"));
         assert!(ev.repo_urls.contains(&"https://github.com/org/app.git".to_string()));
+    }
+
+    #[test]
+    fn test_normalize_gitlab_push_and_mr_payloads() {
+        let push_raw = r#"{
+            "ref": "refs/heads/main",
+            "after": "abcdef1234567890",
+            "project": {
+                "web_url": "https://gitlab.example.com/group/sub/app",
+                "git_http_url": "https://gitlab.example.com/group/sub/app.git",
+                "git_ssh_url": "git@gitlab.example.com:group/sub/app.git"
+            },
+            "commits": [
+                {
+                    "id": "abcdef1234567890",
+                    "message": "feat: gitlab support",
+                    "added": ["src/lib.rs"],
+                    "modified": [],
+                    "removed": []
+                }
+            ]
+        }"#;
+        let push_payload: GitlabPushPayload = serde_json::from_str(push_raw).unwrap();
+        let ev = normalize_gitlab_push_payload(push_payload).unwrap();
+        assert_eq!(ev.provider, GitProvider::Gitlab);
+        assert_eq!(ev.event_kind, GitEventKind::Push);
+        assert_eq!(ev.branch, "main");
+        assert_eq!(ev.commit_sha.as_deref(), Some("abcdef1234567890"));
+        assert!(ev.repo_urls.contains(&"https://gitlab.example.com/group/sub/app.git".to_string()));
+        assert_eq!(ev.changed_files, vec!["src/lib.rs".to_string()]);
+
+        let deleted_raw = r#"{
+            "ref": "refs/heads/old",
+            "after": "0000000000000000000000000000000000000000",
+            "project": { "web_url": "https://gitlab.example.com/group/app" },
+            "commits": []
+        }"#;
+        let deleted_payload: GitlabPushPayload = serde_json::from_str(deleted_raw).unwrap();
+        assert!(normalize_gitlab_push_payload(deleted_payload).is_none());
+
+        let mr_raw = r#"{
+            "project": {
+                "web_url": "https://gitlab.example.com/group/sub/app",
+                "git_http_url": "https://gitlab.example.com/group/sub/app.git"
+            },
+            "object_attributes": {
+                "action": "open",
+                "iid": 18,
+                "title": "Add GitLab MR",
+                "source_branch": "feat/gl",
+                "target_branch": "main",
+                "last_commit": { "id": "11223344" }
+            }
+        }"#;
+        let mr_payload: GitlabMergeRequestPayload = serde_json::from_str(mr_raw).unwrap();
+        let mr_ev = normalize_gitlab_mr_payload(mr_payload).unwrap();
+        assert_eq!(mr_ev.provider, GitProvider::Gitlab);
+        assert_eq!(mr_ev.event_kind, GitEventKind::PullRequest);
+        assert_eq!(mr_ev.branch, "feat/gl");
+        assert_eq!(mr_ev.target_branch.as_deref(), Some("main"));
+        assert_eq!(mr_ev.pr_number, Some(18));
+        assert_eq!(mr_ev.commit_sha.as_deref(), Some("11223344"));
     }
 }

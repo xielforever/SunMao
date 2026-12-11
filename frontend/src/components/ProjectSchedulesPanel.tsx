@@ -4,10 +4,10 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Button,
   Card,
+  Dropdown,
   Form,
   Input,
   Modal,
-  Popconfirm,
   Select,
   Space,
   Switch,
@@ -16,7 +16,7 @@ import {
   Typography,
   message,
 } from 'antd';
-import { ClockCircleOutlined, EditOutlined, PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
+import { ClockCircleOutlined, EditOutlined, MoreOutlined, PlayCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import {
   getProjectSchedules,
   createSchedule,
@@ -175,7 +175,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '关联管道',
       dataIndex: 'pipeline_name',
       key: 'pipeline_name',
-      width: 125,
+      width: 108,
       render: (name: string | null | undefined, r: PipelineSchedule) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {name || r.pipeline_id.slice(0, 8)}
@@ -185,11 +185,15 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
     {
       title: 'Cron / 时区',
       key: 'cron',
-      width: 155,
+      width: 132,
       render: (_: unknown, r: PipelineSchedule) => (
-        <div>
-          <Typography.Text code>{r.cron_expr}</Typography.Text>
-          <div style={{ fontSize: 12, color: palette.textSecondary }}>{r.timezone}</div>
+        <div style={{ minWidth: 0 }}>
+          <Typography.Text code ellipsis={{ tooltip: r.cron_expr }} style={{ maxWidth: '100%' }}>
+            {r.cron_expr}
+          </Typography.Text>
+          <div style={{ fontSize: 12, color: palette.textSecondary, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={r.timezone}>
+            {r.timezone}
+          </div>
         </div>
       ),
     },
@@ -197,7 +201,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '目标分支',
       dataIndex: 'branch',
       key: 'branch',
-      width: 96,
+      width: 88,
       render: (b: string) => (
         <Tag bordered={false} style={{ ...tintStyle('gray'), maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {b || '默认分支'}
@@ -208,14 +212,14 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
       title: '下次执行',
       dataIndex: 'next_run_at',
       key: 'next_run_at',
-      width: 125,
+      width: 148,
       render: (v: string | null) =>
-        v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm:ss')}</span> : '-',
+        v ? <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm')}</span> : '-',
     },
     {
       title: '最近执行',
       key: 'last_run',
-      width: 135,
+      width: 148,
       render: (_: unknown, r: PipelineSchedule) =>
         r.last_run_at ? (
           <Space size={6}>
@@ -243,33 +247,53 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
     {
       title: '操作',
       key: 'actions',
-      width: 196,
-      render: (_: unknown, r: PipelineSchedule) => (
-        <Space size={4}>
-          {canTriggerBuild && (
-            <Button
-              size="small"
-              icon={<PlayCircleOutlined />}
-              loading={triggerMut.isPending}
-              onClick={() => triggerMut.mutate(r.id)}
-            >
-              执行
-            </Button>
-          )}
-          {canManagePipeline && (
-            <>
-              <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>
-                编辑
+      width: 120,
+      render: (_: unknown, r: PipelineSchedule) => {
+        const menuItems = [
+          canManagePipeline
+            ? {
+                key: 'edit',
+                icon: <EditOutlined />,
+                label: '编辑',
+                onClick: () => openEdit(r),
+              }
+            : null,
+          canManagePipeline
+            ? {
+                key: 'delete',
+                danger: true,
+                label: '删除',
+                onClick: () =>
+                  Modal.confirm({
+                    title: '确认删除该定时调度？',
+                    okText: '删除',
+                    okButtonProps: { danger: true },
+                    cancelText: '取消',
+                    onOk: () => deleteMut.mutateAsync(r.id),
+                  }),
+              }
+            : null,
+        ].filter((item): item is NonNullable<typeof item> => item !== null);
+        return (
+          <Space size={4}>
+            {canTriggerBuild && (
+              <Button
+                size="small"
+                icon={<PlayCircleOutlined />}
+                loading={triggerMut.isPending}
+                onClick={() => triggerMut.mutate(r.id)}
+              >
+                执行
               </Button>
-              <Popconfirm title="确认删除该定时调度？" onConfirm={() => deleteMut.mutate(r.id)}>
-                <Button size="small" danger>
-                  删除
-                </Button>
-              </Popconfirm>
-            </>
-          )}
-        </Space>
-      ),
+            )}
+            {menuItems.length > 0 && (
+              <Dropdown menu={{ items: menuItems }} trigger={['click']}>
+                <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+              </Dropdown>
+            )}
+          </Space>
+        );
+      },
     },
   ];
 
@@ -295,7 +319,7 @@ const ProjectSchedulesPanel: React.FC<ProjectSchedulesPanelProps> = ({
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 960 }}
+          size="small"
           columns={columns}
           dataSource={schedules ?? []}
           loading={isLoading}

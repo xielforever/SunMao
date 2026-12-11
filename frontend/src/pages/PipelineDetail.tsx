@@ -10,7 +10,6 @@ import {
   Dropdown,
   Empty,
   Form,
-  Grid,
   Input,
   Modal,
   Select,
@@ -33,7 +32,7 @@ import {
   deletePipeline,
   validatePipelineDefinition,
 } from '../api/pipelines';
-import { getBranches } from '../api/gitee';
+import { getBranches } from '../api/git';
 import { getProjectPermissions } from '../api/users';
 import { useAuth } from '../hooks/useAuth';
 import ProjectFormModal from '../components/ProjectFormModal';
@@ -61,7 +60,6 @@ const PipelineDetail: React.FC = () => {
   const queryClient = useQueryClient();
   const { modal } = App.useApp();
   const { isAdmin } = useAuth();
-  const screens = Grid.useBreakpoint();
   const [triggerForm] = Form.useForm();
   const [triggerTarget, setTriggerTarget] = React.useState<Pipeline | null>(null);
   const [triggerPreflight, setTriggerPreflight] = React.useState<PipelineValidateResult | null>(null);
@@ -118,15 +116,17 @@ const PipelineDetail: React.FC = () => {
       q.state.data?.items?.some((p) => RUNNING_STATUSES.has(p.last_build?.status ?? '')) ? 10_000 : false,
   });
 
-  // 远端分支列表（GitHub / Gitee）
+  // 远端分支列表（GitHub / Gitee / GitLab）
   const {
     data: branches,
     isLoading: branchesLoading,
     isError: branchesError,
   } = useQuery({
-    queryKey: ['gitee-branches', project?.repo_url, project?.credential_id],
+    queryKey: ['git-branches', project?.repo_url, project?.credential_id],
     queryFn: () => getBranches(project!.repo_url, project?.credential_id),
-    enabled: !!project?.repo_url && /github\.com|gitee\.com/i.test(project.repo_url),
+    enabled:
+      !!project?.repo_url &&
+      (/github\.com|gitee\.com|gitlab/i.test(project.repo_url) || !!project?.credential_id),
   });
 
   const triggerMut = useMutation({
@@ -236,8 +236,6 @@ const PipelineDetail: React.FC = () => {
 
   const noWrapCell = () => ({ style: { whiteSpace: 'nowrap' as const } });
 
-  const showEditInline = screens.md !== false;
-
   const columns = [
     {
       title: '名称',
@@ -263,7 +261,7 @@ const PipelineDetail: React.FC = () => {
     {
       title: '最近构建',
       key: 'last_build',
-      width: 175,
+      width: 148,
       render: (_: unknown, record: Pipeline) => <LastBuildCell build={record.last_build} />,
     },
     {
@@ -287,28 +285,31 @@ const PipelineDetail: React.FC = () => {
       title: '更新时间',
       dataIndex: 'updated_at',
       key: 'updated_at',
-      width: 150,
+      width: 136,
       onHeaderCell: noWrapCell,
       onCell: noWrapCell,
-      render: (v: string) => dayjs(v).format('YYYY-MM-DD HH:mm'),
+      render: (v: string) => (
+        <span title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>{dayjs(v).format('MM-DD HH:mm')}</span>
+      ),
     },
     {
       title: '操作',
       key: 'actions',
-      width: showEditInline ? 236 : 186,
+      width: 128,
       render: (_: unknown, record: Pipeline) => {
         const moreItems: MenuProps['items'] = [
-          ...(!showEditInline && canManagePipeline
+          {
+            key: 'history',
+            label: '构建历史',
+            onClick: () => navigate(`/pipelines/${record.id}/builds`),
+          },
+          ...(canManagePipeline
             ? [
                 {
                   key: 'edit',
                   label: '编辑',
                   onClick: () => navigate(`/pipelines/${record.id}/edit`),
                 },
-              ]
-            : []),
-          ...(canManagePipeline
-            ? [
                 {
                   key: 'delete',
                   label: '删除',
@@ -328,22 +329,12 @@ const PipelineDetail: React.FC = () => {
                 icon={<PlayCircleOutlined />}
                 onClick={() => onTrigger(record)}
               >
-                触发构建
+                触发
               </Button>
             )}
-            <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/builds`)}>
-              历史
-            </Button>
-            {showEditInline && canManagePipeline && (
-              <Button size="small" onClick={() => navigate(`/pipelines/${record.id}/edit`)}>
-                编辑
-              </Button>
-            )}
-            {moreItems.length > 0 && (
-              <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
-                <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
-              </Dropdown>
-            )}
+            <Dropdown menu={{ items: moreItems }} trigger={['click']} placement="bottomRight">
+              <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+            </Dropdown>
           </Space>
         );
       },
@@ -472,7 +463,7 @@ const PipelineDetail: React.FC = () => {
               <Table
                 rowKey="id"
                 tableLayout="fixed"
-                scroll={{ x: 860 }}
+                size="small"
                 columns={columns}
                 dataSource={filteredPipelines}
                 loading={isLoading}

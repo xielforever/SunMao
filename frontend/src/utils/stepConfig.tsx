@@ -30,7 +30,18 @@ export interface FormFieldDef {
   name: string;
   label: string;
   /** 控件类型 */
-  control: 'input' | 'number' | 'switch' | 'select' | 'tags' | 'textarea' | 'keyvalue' | 'imageOverrides' | 'resourceDef' | 'substruct';
+  control:
+    | 'input'
+    | 'number'
+    | 'switch'
+    | 'select'
+    | 'tags'
+    | 'textarea'
+    | 'keyvalue'
+    | 'imageOverrides'
+    | 'resourceDef'
+    | 'substruct'
+    | 'shellCredentials';
   required?: boolean;
   placeholder?: string;
   tooltip?: string;
@@ -39,6 +50,10 @@ export interface FormFieldDef {
   options?: string[];
   /** 针对 ssh_deploy 子结构引用 */
   substruct?: string;
+  /** 按凭证能力筛选下拉/补全候选（例如 git_clone / registry_auth / kubeconfig / ssh） */
+  credCapability?: string;
+  /** 是否提供快捷插入 `cred:<凭证名>.<字段>` 按钮 */
+  allowCredRef?: boolean;
 }
 
 /** 子结构定义 */
@@ -74,7 +89,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'clone' },
       { name: 'url', label: '仓库地址', control: 'input', required: true, placeholder: 'https://gitee.com/owner/repo.git' },
       { name: 'branch', label: '分支', control: 'input', placeholder: '默认使用构建分支' },
-      { name: 'credential', label: '凭证名', control: 'input', placeholder: '私有仓库凭证' },
+      { name: 'credential', label: '凭证名', control: 'input', credCapability: 'git_clone', placeholder: '私有仓库凭证' },
     ],
   },
   kaniko_build: {
@@ -90,7 +105,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'dockerfile', label: 'Dockerfile 路径', control: 'input', required: true, placeholder: 'Dockerfile' },
       { name: 'context', label: '构建上下文', control: 'input', required: true, placeholder: '.' },
       { name: 'destination', label: '镜像目标地址', control: 'input', required: true, placeholder: 'registry/org/app:tag' },
-      { name: 'credential', label: '仓库凭证（可选）', control: 'input', placeholder: '留空自动继承执行环境关联镜像仓' },
+      { name: 'credential', label: '仓库凭证（可选）', control: 'input', credCapability: 'registry_auth', placeholder: '留空自动继承执行环境关联镜像仓' },
       { name: 'resources', label: '资源限制', control: 'resourceDef', tooltip: 'CPU 和内存限制' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
     ],
@@ -122,7 +137,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'verify' },
       { name: 'namespace', label: '命名空间（可选）', control: 'input', placeholder: '仅检查 Deployment 时必填，如 dbhub' },
       { name: 'deployment', label: 'Deployment 名称（可选）', control: 'input', placeholder: '留空则仅执行 HTTP 轮询探活' },
-      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '跨集群/跨命名空间检查 Deployment 时填写' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', credCapability: 'kubeconfig', placeholder: '跨集群/跨命名空间检查 Deployment 时填写' },
       { name: 'http_url', label: 'HTTP 检查地址', control: 'input', placeholder: 'http://service:8080/healthz' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '120' },
       { name: 'poll_interval_secs', label: '轮询间隔秒数', control: 'number', placeholder: '5' },
@@ -138,11 +153,11 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     default: { name: 'notify', url: '', channel: 'auto' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'notify' },
-      { name: 'url', label: 'Webhook 地址', control: 'input', required: true, placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
+      { name: 'url', label: 'Webhook 地址', control: 'input', required: true, allowCredRef: true, placeholder: 'https://open.feishu.cn/... 或 cred:<凭证>.<字段>' },
       { name: 'channel', label: '通知渠道', control: 'select', options: ['auto', 'feishu', 'dingtalk', 'wecom', 'slack', 'generic'], defaultValue: 'auto' },
       { name: 'title', label: '卡片标题', control: 'input', placeholder: '构建完成 #${BUILD_NUMBER}' },
       { name: 'message', label: '卡片正文 (Markdown)', control: 'textarea', placeholder: '状态: ${BUILD_STATUS}' },
-      { name: 'secret', label: '加签密钥 (飞书/钉钉)', control: 'input', placeholder: '可选，支持 ${SECRET} 变量' },
+      { name: 'secret', label: '加签密钥 (飞书/钉钉)', control: 'input', allowCredRef: true, placeholder: '可选，支持 ${SECRET} 或 cred:<凭证>.<字段>' },
       { name: 'payload', label: '自定义 JSON (generic)', control: 'textarea', placeholder: '{"status":"ok"}' },
     ],
   },
@@ -156,9 +171,9 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     default: { name: 'http-req', url: '', method: 'GET' },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'http-request' },
-      { name: 'url', label: '请求地址', control: 'input', required: true, placeholder: 'https://api.example.com/...' },
+      { name: 'url', label: '请求地址', control: 'input', required: true, allowCredRef: true, placeholder: 'https://api.example.com/... 或 cred:<凭证>.<字段>' },
       { name: 'method', label: 'HTTP 方法', control: 'select', options: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'], defaultValue: 'GET' },
-      { name: 'headers', label: '请求头', control: 'keyvalue', tooltip: '自定义 HTTP 头' },
+      { name: 'headers', label: '请求头', control: 'keyvalue', allowCredRef: true, tooltip: '自定义 HTTP 头，支持 cred:<凭证>.<字段>' },
       { name: 'body', label: '请求体', control: 'textarea', placeholder: '{"key": "value"}' },
       { name: 'expect_status', label: '期望状态码', control: 'number', placeholder: '200' },
     ],
@@ -188,8 +203,10 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'run-script' },
       { name: 'script', label: '脚本内容', control: 'textarea', required: true, placeholder: '#!/bin/sh\necho hello' },
       { name: 'image', label: '执行镜像', control: 'input', placeholder: '留空自动继承 default_image / 环境默认镜像（默认 alpine:3.19）' },
-      { name: 'registry_credential', label: '镜像仓库凭证（可选）', control: 'input', placeholder: '留空自动继承执行环境关联镜像仓' },
-      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '可选，只读挂载并注入 KUBECONFIG 环境变量' },
+      { name: 'env', label: '步骤环境变量', control: 'keyvalue', allowCredRef: true, tooltip: '注入容器/进程环境变量；支持 cred:<凭证名>.<字段>' },
+      { name: 'credentials', label: '挂载/注入凭证', control: 'shellCredentials', tooltip: '声明式整组/字段/文件挂载注入任意内置或自定义凭证' },
+      { name: 'registry_credential', label: '镜像仓库凭证（可选）', control: 'input', credCapability: 'registry_auth', placeholder: '留空自动继承执行环境关联镜像仓' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', credCapability: 'kubeconfig', placeholder: '可选，只读挂载并注入 KUBECONFIG 环境变量' },
       { name: 'resources', label: '资源限制', control: 'resourceDef' },
       { name: 'timeout_secs', label: '超时秒数', control: 'number', placeholder: '600' },
     ],
@@ -221,7 +238,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
     default: { name: 'rolling-deploy', credential: '', user: 'root', hosts: '', artifact: { src: '', dest: '' } },
     fields: [
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'rolling-deploy' },
-      { name: 'credential', label: 'SSH 凭证', control: 'input', required: true, placeholder: 'prod-ssh-key' },
+      { name: 'credential', label: 'SSH 凭证', control: 'input', required: true, credCapability: 'ssh', placeholder: 'prod-ssh-key' },
       { name: 'user', label: 'SSH 用户', control: 'input', required: true, placeholder: 'root' },
       { name: 'hosts', label: '主机列表', control: 'textarea', required: true, placeholder: '10.0.0.1,10.0.0.2' },
       { name: 'artifact', label: '产物 Artifact', control: 'substruct', substruct: 'artifact' },
@@ -291,7 +308,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'name', label: '步骤名称', control: 'input', required: true, placeholder: 'render-cfg' },
       { name: 'template', label: '模板路径', control: 'input', required: true, placeholder: 'tpl/app.conf.j2（相对 work_dir）' },
       { name: 'output', label: '输出路径', control: 'input', required: true, placeholder: 'out/app.conf（相对 work_dir，不能含 ..）' },
-      { name: 'vars', label: '额外变量', control: 'keyvalue', placeholder: '覆盖 env 中的同名变量' },
+      { name: 'vars', label: '额外变量', control: 'keyvalue', allowCredRef: true, placeholder: '覆盖 env 中的同名变量，支持 cred:<凭证>.<字段>' },
     ],
   },
   for_each: {
@@ -394,7 +411,7 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
         options: ['always', 'if_not_present', 'never'],
         defaultValue: 'always',
       },
-      { name: 'registry_credential', label: '私有镜像仓库凭证名', control: 'input', placeholder: '可选，如 registry-auth' },
+      { name: 'registry_credential', label: '私有镜像仓库凭证名', control: 'input', credCapability: 'registry_auth', placeholder: '可选，如 harbor-cred' },
       { name: 'health_check_secs', label: '启动验活等待秒数', control: 'number', placeholder: '3 (0-120)', defaultValue: 3 },
     ],
   },
@@ -448,10 +465,10 @@ export const STEP_TYPE_CONFIG: Record<string, StepTypeMeta> = {
       { name: 'values_inline', label: '内联 Values (YAML)', control: 'textarea', placeholder: 'replicaCount: 2' },
       { name: 'set', label: '键值覆盖 (--set)', control: 'keyvalue', tooltip: '原生类型键值覆盖（自动识别数值/布尔），支持 ${VAR}' },
       { name: 'set_string', label: '字符串键值覆盖 (--set-string)', control: 'keyvalue', tooltip: '强制按字符串传入（适用于纯数字镜像 Tag 或短 SHA），支持 ${VAR}' },
-      { name: 'set_secrets', label: '敏感键值覆盖（脱敏）', control: 'keyvalue', tooltip: '支持 ${VAR} 或 cred:<凭证名>.<字段>，优先级最高，通过临时 Secret 挂载并脱敏日志' },
+      { name: 'set_secrets', label: '敏感键值覆盖（脱敏）', control: 'keyvalue', allowCredRef: true, tooltip: '支持 ${VAR} 或 cred:<凭证名>.<字段>，优先级最高，通过临时 Secret 挂载并脱敏日志' },
       { name: 'dependency_update', label: '更新子 Chart 依赖', control: 'switch', defaultValue: false },
-      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', placeholder: '跨集群或跨命名空间发布时填写；留空使用当前集群 SA' },
-      { name: 'registry_credential', label: 'Chart 仓库凭证名', control: 'input', placeholder: '私有 OCI / HTTP Helm 仓库凭证（如 swr_auth）' },
+      { name: 'kubeconfig_credential', label: 'Kubeconfig 凭证名', control: 'input', credCapability: 'kubeconfig', placeholder: '跨集群或跨命名空间发布时填写；留空使用当前集群 SA' },
+      { name: 'registry_credential', label: 'Chart 仓库凭证名', control: 'input', credCapability: 'registry_auth', placeholder: '私有 OCI / HTTP Helm 仓库凭证' },
       { name: 'service_account', label: 'ServiceAccount（可选）', control: 'input', placeholder: '留空默认 sunmao-server' },
       { name: 'create_namespace', label: '自动创建命名空间', control: 'switch', defaultValue: false },
       { name: 'atomic', label: '失败自动回滚 (--atomic)', control: 'switch', defaultValue: true },

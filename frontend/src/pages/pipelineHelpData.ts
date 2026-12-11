@@ -239,6 +239,8 @@ export const STEP_DOCS: StepDoc[] = [
       { name: 'name', type: 'string', required: true, desc: '步骤名' },
       { name: 'script', type: 'string', required: true, desc: 'shell 脚本内容' },
       { name: 'image', type: 'string', required: false, desc: '执行镜像（支持 ${VAR} 变量替换；优先级：步骤 image > 流水线 default_image > 环境 image_profile > 全局默认 alpine:3.19）' },
+      { name: 'env', type: 'map<string,string>', required: false, desc: '步骤级环境变量；值支持 ${VAR} 或 cred:<凭证名>.<字段>（敏感值通过临时 Secret / 0600 env-file 安全注入）' },
+      { name: 'credentials', type: 'list<ShellCredentialBinding>', required: false, desc: '声明式凭证绑定：支持 env_prefix 整组大写注入、env 字段映射，或 field/file_env/mount_path 0400 只读文件挂载' },
       { name: 'registry_credential', type: 'string', required: false, desc: '镜像仓库凭证名（支持 ${VAR}，留空按环境关联仓库自动匹配）' },
       { name: 'kubeconfig_credential', type: 'string', required: false, desc: 'Kubeconfig 凭证名（只读挂载到 /var/run/sunmao-shell/kubeconfig）' },
       { name: 'resources', type: '{cpu,memory}', required: false, desc: '资源限制' },
@@ -248,10 +250,18 @@ export const STEP_DOCS: StepDoc[] = [
   name: build
   image: \${BUILD_REGISTRY}/golang:1.22
   registry_credential: harbor-cred
+  env:
+    API_KEY: cred:internal-api.value
+  credentials:
+    - credential: aliyun-oss
+      env_prefix: OSS_
+    - credential: sign-cert
+      field: content
+      file_env: SIGN_CERT_PATH
   workspace: true
   script: |
-    CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -o app ./cmd/server
-    go test ./...`,
+    ./tool --cert "$SIGN_CERT_PATH" --ak "$OSS_ACCESS_KEY_ID"
+    CGO_ENABLED=0 GOOS=linux GOARCH=\${GOARCH} go build -o app ./cmd/server`,
   },
   {
     type: 'manual_approval',

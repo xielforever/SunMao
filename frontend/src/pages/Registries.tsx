@@ -4,20 +4,21 @@ import {
   Alert,
   Button,
   Card,
+  Dropdown,
   Form,
   Input,
   Modal,
-  Popconfirm,
   Radio,
   Select,
   Space,
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   message,
 } from 'antd';
-import { ApiOutlined, CloudServerOutlined, EditOutlined, PlusOutlined } from '@ant-design/icons';
+import { ApiOutlined, CloudServerOutlined, EditOutlined, MoreOutlined, PlusOutlined } from '@ant-design/icons';
 import {
   createCredential,
   deleteCredential,
@@ -31,8 +32,6 @@ import type { Credential } from '../types';
 import { palette, tintStyle, tokens } from '../theme';
 import dayjs from 'dayjs';
 
-const REGISTRY_CRED_TYPES = new Set(['swr_auth', 'docker_registry']);
-
 const Registries: React.FC = () => {
   const queryClient = useQueryClient();
   const { hasGlobalPerm } = useAuth();
@@ -41,7 +40,7 @@ const Registries: React.FC = () => {
   const [modalOpen, setModalOpen] = useState(false);
   const [scopeModalCred, setScopeModalCred] = useState<Credential | null>(null);
   const [createScope, setCreateScope] = useState<'global' | 'project'>(canManageGlobal ? 'global' : 'project');
-  const [authMode, setAuthMode] = useState<'credentials' | 'anonymous'>('credentials');
+  const [authMode, setAuthMode] = useState<'basic' | 'anonymous'>('basic');
   const [scopeFilter, setScopeFilter] = useState<'global' | 'project' | undefined>();
   const [projectFilter, setProjectFilter] = useState<string | undefined>();
   const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
@@ -57,11 +56,19 @@ const Registries: React.FC = () => {
 
   const { data, isLoading } = useQuery({
     queryKey: ['credentials', 'registries', scopeFilter, projectFilter],
-    queryFn: () => getCredentials(1, 100, { scope: scopeFilter, project_id: projectFilter }),
+    queryFn: () =>
+      getCredentials(1, 100, {
+        scope: scopeFilter,
+        project_id: projectFilter,
+        capability: 'registry_auth',
+      }),
   });
 
   const registries = useMemo(
-    () => (data?.items ?? []).filter((item) => REGISTRY_CRED_TYPES.has(item.cred_type)),
+    () =>
+      (data?.items ?? []).filter(
+        (item) => item.capabilities?.includes('registry_auth') || item.cred_type === 'registry'
+      ),
     [data?.items]
   );
 
@@ -73,7 +80,7 @@ const Registries: React.FC = () => {
       queryClient.invalidateQueries({ queryKey: ['credentials-all'] });
       setModalOpen(false);
       form.resetFields();
-      setAuthMode('credentials');
+      setAuthMode('basic');
       setCreateScope(canManageGlobal ? 'global' : 'project');
     },
     onError: (e: Error) => message.error(e.message),
@@ -127,23 +134,29 @@ const Registries: React.FC = () => {
       title: '仓库凭证名称',
       dataIndex: 'name',
       key: 'name',
-      width: 190,
+      ellipsis: true,
       render: (name: string) => (
-        <Space size={6} style={{ maxWidth: '100%' }}>
+        <span style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
           <CloudServerOutlined style={{ color: palette.primary, flex: 'none' }} />
-          <Typography.Text className="sm-mono" strong ellipsis={{ tooltip: true }} style={{ maxWidth: 145 }}>
+          <Typography.Text
+            className="sm-mono"
+            strong
+            ellipsis={{ tooltip: name }}
+            style={{ flex: '1 1 auto', minWidth: 0 }}
+          >
             {name}
           </Typography.Text>
-        </Space>
+        </span>
       ),
     },
     {
-      title: '镜像仓库地址 (Registry)',
+      title: '仓库地址',
       dataIndex: 'account_url',
       key: 'account_url',
+      ellipsis: true,
       render: (url: string | null) =>
         url ? (
-          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          <Typography.Text className="sm-mono sm-cell-ellipsis" ellipsis={{ tooltip: url }}>
             {url}
           </Typography.Text>
         ) : (
@@ -154,7 +167,7 @@ const Registries: React.FC = () => {
       title: '作用域',
       dataIndex: 'scope',
       key: 'scope',
-      width: 165,
+      width: 132,
       render: (scope: string | undefined, record: Credential) =>
         scope === 'project' ? (
           <Tag bordered={false} style={tintStyle('blue')}>
@@ -167,29 +180,69 @@ const Registries: React.FC = () => {
         ),
     },
     {
-      title: '认证类型',
-      dataIndex: 'cred_type',
-      key: 'cred_type',
-      width: 155,
-      render: (t: string) => (
-        <Tag bordered={false} style={tintStyle('blue')}>
-          {t === 'docker_registry' ? 'Docker Registry' : 'SWR / Registry 认证'}
-        </Tag>
-      ),
+      title: '认证方式',
+      dataIndex: 'plain_fields',
+      key: 'auth_mode',
+      width: 112,
+      render: (pf: Record<string, unknown> | undefined, record: Credential) => {
+        const mode = String(pf?.auth_mode || 'basic');
+        return (
+          <Tooltip title={record.type_label || record.cred_type}>
+            <Tag bordered={false} style={tintStyle(mode === 'anonymous' ? 'gray' : 'blue')}>
+              {mode === 'anonymous' ? '匿名访问' : '账号密码'}
+            </Tag>
+          </Tooltip>
+        );
+      },
     },
     {
       title: '创建时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 145,
-      render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('YYYY-MM-DD HH:mm')}</span>,
+      width: 108,
+      render: (v: string) => (
+        <span style={{ whiteSpace: 'nowrap' }} title={dayjs(v).format('YYYY-MM-DD HH:mm:ss')}>
+          {dayjs(v).format('MM-DD HH:mm')}
+        </span>
+      ),
     },
     {
       title: '操作',
       key: 'actions',
-      width: 235,
+      width: 112,
       render: (_: unknown, record: Credential) => {
         const canModifyThis = canManageGlobal || record.scope === 'project';
+        const menuItems = [
+          canManageGlobal
+            ? {
+                key: 'scope',
+                icon: <EditOutlined />,
+                label: '调整作用域',
+                onClick: () => {
+                  setScopeModalCred(record);
+                  scopeForm.setFieldsValue({
+                    scope: record.scope || 'global',
+                    project_id: record.project_id || undefined,
+                  });
+                },
+              }
+            : null,
+          canModifyThis
+            ? {
+                key: 'delete',
+                danger: true,
+                label: '删除',
+                onClick: () =>
+                  Modal.confirm({
+                    title: '确认删除该镜像仓库认证？',
+                    okText: '删除',
+                    okButtonProps: { danger: true },
+                    cancelText: '取消',
+                    onOk: () => deleteMut.mutateAsync(record.id),
+                  }),
+              }
+            : null,
+        ].filter((item): item is NonNullable<typeof item> => item !== null);
         return (
           <Space size={4}>
             <Button
@@ -200,27 +253,10 @@ const Registries: React.FC = () => {
             >
               测试
             </Button>
-            {canManageGlobal && (
-              <Button
-                size="small"
-                icon={<EditOutlined />}
-                onClick={() => {
-                  setScopeModalCred(record);
-                  scopeForm.setFieldsValue({
-                    scope: record.scope || 'global',
-                    project_id: record.project_id || undefined,
-                  });
-                }}
-              >
-                作用域
-              </Button>
-            )}
-            {canModifyThis && (
-              <Popconfirm title="确认删除该镜像仓库认证？" onConfirm={() => deleteMut.mutate(record.id)}>
-                <Button size="small" danger>
-                  删除
-                </Button>
-              </Popconfirm>
+            {menuItems.length > 0 && (
+              <Dropdown menu={{ items: menuItems }} trigger={['click']}>
+                <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+              </Dropdown>
             )}
           </Space>
         );
@@ -256,9 +292,9 @@ const Registries: React.FC = () => {
             onClick={() => {
               const defaultScope = canManageGlobal ? 'global' : 'project';
               setCreateScope(defaultScope);
-              setAuthMode('credentials');
+              setAuthMode('basic');
               form.resetFields();
-              form.setFieldsValue({ scope: defaultScope, auth_mode: 'credentials', tls_verify: true });
+              form.setFieldsValue({ scope: defaultScope, auth_mode: 'basic', tls_verify: true });
               setModalOpen(true);
             }}
           >
@@ -301,7 +337,7 @@ const Registries: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 960 }}
+          size="small"
           columns={columns}
           dataSource={registries}
           loading={isLoading}
@@ -340,12 +376,10 @@ const Registries: React.FC = () => {
             scope: 'global' | 'project';
             project_id?: string;
             registry: string;
-            repo_prefix?: string;
-            auth_mode?: 'credentials' | 'anonymous';
+            auth_mode?: 'basic' | 'anonymous';
             username?: string;
             password?: string;
             tls_verify?: boolean;
-            ca_cert?: string;
           }) => {
             const targetScope = values.scope || createScope;
             const mode = values.auth_mode || authMode;
@@ -354,19 +388,13 @@ const Registries: React.FC = () => {
               auth_mode: mode,
               tls_verify: values.tls_verify !== false,
             };
-            if (values.repo_prefix?.trim()) {
-              data.repo_prefix = values.repo_prefix.trim();
-            }
-            if (mode === 'credentials') {
+            if (mode === 'basic') {
               data.username = (values.username || '').trim();
               data.password = values.password || '';
             }
-            if (values.ca_cert?.trim()) {
-              data.ca_cert = values.ca_cert.trim();
-            }
             createMut.mutate({
               name: values.name.trim(),
-              cred_type: 'swr_auth',
+              cred_type: 'registry',
               scope: targetScope,
               project_id: targetScope === 'project' ? values.project_id : undefined,
               data,
@@ -401,25 +429,20 @@ const Registries: React.FC = () => {
               <Select showSearch optionFilterProp="label" placeholder="选择绑定项目" options={projectOptions} />
             </Form.Item>
           )}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
-            <Form.Item
-              name="registry"
-              label="Registry 地址"
-              rules={[{ required: true, message: '请输入镜像仓库域名' }]}
-            >
-              <Input className="sm-mono" placeholder="ghcr.io / harbor.example.com:8443" />
-            </Form.Item>
-            <Form.Item name="repo_prefix" label="命名空间前缀（可选）">
-              <Input className="sm-mono" placeholder="如 team-a（用于同域名多仓区分）" />
-            </Form.Item>
-          </div>
-          <Form.Item name="auth_mode" label="认证模式" initialValue="credentials">
+          <Form.Item
+            name="registry"
+            label="Registry 地址"
+            rules={[{ required: true, message: '请输入镜像仓库域名' }]}
+          >
+            <Input className="sm-mono" placeholder="ghcr.io / harbor.example.com:8443" />
+          </Form.Item>
+          <Form.Item name="auth_mode" label="认证模式" initialValue="basic">
             <Radio.Group onChange={(e) => setAuthMode(e.target.value)}>
-              <Radio value="credentials">账号密码 / AK·SK</Radio>
+              <Radio value="basic">账号密码 / Token</Radio>
               <Radio value="anonymous">匿名公开仓库</Radio>
             </Radio.Group>
           </Form.Item>
-          {authMode === 'credentials' && (
+          {authMode === 'basic' && (
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 12 }}>
               <Form.Item name="username" label="用户名 (Username / AK)" rules={[{ required: true }]}>
                 <Input />
@@ -431,9 +454,6 @@ const Registries: React.FC = () => {
           )}
           <Form.Item name="tls_verify" label="校验 TLS 证书" valuePropName="checked" initialValue={true}>
             <Switch checkedChildren="开启" unCheckedChildren="跳过" />
-          </Form.Item>
-          <Form.Item name="ca_cert" label="自定义 CA 证书 PEM（可选，私有自签仓库）">
-            <Input.TextArea rows={3} className="sm-mono" placeholder="-----BEGIN CERTIFICATE-----" />
           </Form.Item>
         </Form>
       </Modal>

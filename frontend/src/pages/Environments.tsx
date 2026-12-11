@@ -7,10 +7,10 @@ import {
   Card,
   Collapse,
   Drawer,
+  Dropdown,
   Form,
   Input,
   Modal,
-  Popconfirm,
   Segmented,
   Select,
   Space,
@@ -34,6 +34,7 @@ import {
   ExportOutlined,
   InfoCircleOutlined,
   KeyOutlined,
+  MoreOutlined,
   PlusOutlined,
   StarOutlined,
   SyncOutlined,
@@ -836,39 +837,48 @@ const Environments: React.FC = () => {
 
   const filteredCredentials = (credsData?.items ?? []).filter((c) => {
     if (c.scope === 'project') return false;
-    if (kindWatch === 'kubernetes') return c.cred_type === 'kubeconfig';
-    if (kindWatch === 'remote_docker' && authModeWatch === 'tls') return c.cred_type === 'docker_tls';
-    if (kindWatch === 'remote_docker' && authModeWatch === 'ssh') return c.cred_type === 'ssh_key';
+    const caps = c.capabilities ?? [];
+    if (kindWatch === 'kubernetes') {
+      return caps.includes('kubeconfig') || c.cred_type === 'kubeconfig';
+    }
+    if (kindWatch === 'remote_docker' && authModeWatch === 'tls') {
+      return caps.includes('docker_tls') || c.cred_type === 'docker_tls';
+    }
+    if (kindWatch === 'remote_docker' && authModeWatch === 'ssh') {
+      return caps.includes('ssh') || c.cred_type === 'ssh_key';
+    }
     return false;
   });
 
   const globalRegistryCredentials = (credsData?.items ?? []).filter(
-    (c) => c.scope !== 'project' && (c.cred_type === 'swr_auth' || c.cred_type === 'docker_registry')
+    (c) =>
+      c.scope !== 'project' &&
+      ((c.capabilities?.includes('registry_auth') ?? false) || c.cred_type === 'registry')
   );
 
   const columns = [
     {
       title: '名称',
       key: 'name',
-      width: 145,
+      ellipsis: true,
       render: (_: unknown, r: ExecutionEnvironment) => (
-        <Space direction="vertical" size={2} style={{ width: '100%' }}>
-          <Space size={6} style={{ maxWidth: '100%' }}>
-            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: r.is_default ? 84 : 125 }}>
+        <div style={{ minWidth: 0, width: '100%' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ flex: '1 1 auto', minWidth: 0 }}>
               {r.name}
             </Typography.Text>
             {r.is_default && (
-              <Tag bordered={false} style={tintStyle('orange')}>
+              <Tag bordered={false} style={{ ...tintStyle('orange'), flex: 'none', margin: 0 }}>
                 默认
               </Tag>
             )}
-          </Space>
+          </div>
           {r.description && (
-            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, maxWidth: '100%' }}>
+            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, width: '100%' }}>
               {r.description}
             </Typography.Text>
           )}
-        </Space>
+        </div>
       ),
     },
     {
@@ -888,7 +898,7 @@ const Environments: React.FC = () => {
     {
       title: '目标地址 / 命名空间',
       key: 'target',
-      width: 220,
+      ellipsis: true,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const targetText =
           r.kind === 'kubernetes'
@@ -897,7 +907,7 @@ const Environments: React.FC = () => {
               : '默认命名空间'
             : r.docker_host || '本机 Docker';
         return (
-          <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
+          <Typography.Text className="sm-mono sm-cell-ellipsis" ellipsis={{ tooltip: true }}>
             {targetText}
           </Typography.Text>
         );
@@ -906,7 +916,7 @@ const Environments: React.FC = () => {
     {
       title: '认证与执行通道',
       key: 'auth',
-      width: 225,
+      ellipsis: true,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const mode = r.auth_mode || 'none';
         const effectiveAdapter =
@@ -917,27 +927,28 @@ const Environments: React.FC = () => {
           ? runtimeAdapterMeta[effectiveAdapter as RuntimeAdapter]
           : undefined;
         const boundCount = r.registries?.length ?? 0;
+        const adapterText =
+          r.kind === 'remote_docker'
+            ? r.runtime_adapter === 'auto' && adapterMeta
+              ? `auto → ${adapterMeta.short}`
+              : runtimeAdapterMeta[r.runtime_adapter || 'auto']?.short || r.runtime_adapter || 'auto'
+            : '';
         return (
-          <Space direction="vertical" size={4}>
-            <Space size={4} wrap>
-              <Tag bordered={false} style={tintStyle('gray')}>
-                {authModeLabel[mode] || mode}
-              </Tag>
-              {r.credential_name && <Typography.Text type="secondary">{r.credential_name}</Typography.Text>}
-            </Space>
-            {r.kind === 'remote_docker' && (
-              <Space size={4} wrap>
+          <Space size={4} wrap style={{ maxWidth: '100%' }}>
+            <Tag bordered={false} style={tintStyle('gray')}>
+              {authModeLabel[mode] || mode}
+            </Tag>
+            {adapterText && (
+              <Tooltip title={r.detected_runtime || adapterText}>
                 <Tag bordered={false} style={tintStyle(adapterMeta?.tone || 'blue')}>
-                  {r.runtime_adapter === 'auto' && adapterMeta
-                    ? `auto → ${adapterMeta.short}`
-                    : runtimeAdapterMeta[r.runtime_adapter || 'auto']?.short || r.runtime_adapter || 'auto'}
+                  {adapterText}
                 </Tag>
-                {r.detected_runtime && (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {r.detected_runtime}
-                  </Typography.Text>
-                )}
-              </Space>
+              </Tooltip>
+            )}
+            {r.credential_name && (
+              <Typography.Text type="secondary" ellipsis={{ tooltip: true }} className="sm-cell-ellipsis">
+                {r.credential_name}
+              </Typography.Text>
             )}
             {(r.default_registry_credential_name || boundCount > 0) && (
               <Space size={4} wrap>
@@ -954,7 +965,7 @@ const Environments: React.FC = () => {
     {
       title: '状态',
       key: 'enabled',
-      width: 68,
+      width: 72,
       render: (_: unknown, r: ExecutionEnvironment) => {
         const enabled = r.enabled !== false;
         return (
@@ -967,44 +978,43 @@ const Environments: React.FC = () => {
     {
       title: '最近探测',
       key: 'last_test',
-      width: 155,
+      width: 140,
       render: (_: unknown, r: ExecutionEnvironment) => {
         if (r.last_test_ok === undefined || r.last_test_ok === null) {
           return <Typography.Text type="secondary">未探测</Typography.Text>;
         }
         return (
-          <Space size={4} wrap>
-            <Tooltip title={r.last_test_message || ''}>
-              <Space size={4}>
-                <Tag
-                  bordered={false}
-                  style={{
-                    ...tintStyle(r.last_test_ok ? 'green' : 'red'),
-                    cursor: r.last_test_details ? 'pointer' : 'default',
-                  }}
-                  onClick={() => {
-                    if (r.last_test_details) setDetailEnv(r);
-                  }}
-                >
-                  {r.last_test_ok ? '连通' : '异常'}
-                </Tag>
-                {r.last_tested_at && (
-                  <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-                    {dayjs(r.last_tested_at).fromNow()}
-                  </Typography.Text>
-                )}
-              </Space>
-            </Tooltip>
-            {r.last_test_details && (
-              <Button
-                type="link"
-                size="small"
-                style={{ paddingInline: 4 }}
-                icon={<InfoCircleOutlined />}
-                onClick={() => setDetailEnv(r)}
+          <Space size={4} style={{ maxWidth: '100%' }}>
+            <Tooltip title={r.last_test_message || (r.last_test_ok ? '连通' : '异常')}>
+              <Tag
+                bordered={false}
+                style={{
+                  ...tintStyle(r.last_test_ok ? 'green' : 'red'),
+                  cursor: r.last_test_details ? 'pointer' : 'default',
+                  margin: 0,
+                }}
+                onClick={() => {
+                  if (r.last_test_details) setDetailEnv(r);
+                }}
               >
-                诊断详情
-              </Button>
+                {r.last_test_ok ? '连通' : '异常'}
+              </Tag>
+            </Tooltip>
+            {r.last_tested_at && (
+              <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, minWidth: 0 }}>
+                {dayjs(r.last_tested_at).fromNow()}
+              </Typography.Text>
+            )}
+            {r.last_test_details && (
+              <Tooltip title="诊断详情">
+                <Button
+                  type="text"
+                  size="small"
+                  aria-label="诊断详情"
+                  icon={<InfoCircleOutlined />}
+                  onClick={() => setDetailEnv(r)}
+                />
+              </Tooltip>
             )}
           </Space>
         );
@@ -1015,9 +1025,9 @@ const Environments: React.FC = () => {
           {
             title: '操作',
             key: 'actions',
-            width: 224,
+            width: 112,
             render: (_: unknown, r: ExecutionEnvironment) => (
-              <Space size={4} wrap>
+              <Space size={4}>
                 <Button
                   size="small"
                   icon={<ApiOutlined />}
@@ -1026,31 +1036,51 @@ const Environments: React.FC = () => {
                 >
                   测试
                 </Button>
-                {!r.is_default && (
-                  <Button
-                    size="small"
-                    icon={<StarOutlined />}
-                    onClick={() => {
-                      updateMut
-                        .mutateAsync({ id: r.id, payload: { is_default: true } })
-                        .then(() => {
-                          message.success(`已将「${r.name}」设为默认`);
-                          queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
-                        })
-                        .catch(() => {});
-                    }}
-                  >
-                    设默认
-                  </Button>
-                )}
-                <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)}>
-                  编辑
-                </Button>
-                <Popconfirm title={`确认删除执行环境「${r.name}」？`} onConfirm={() => handleDelete(r)}>
-                  <Button size="small" danger>
-                    删除
-                  </Button>
-                </Popconfirm>
+                <Dropdown
+                  trigger={['click']}
+                  menu={{
+                    items: [
+                      ...(!r.is_default
+                        ? [{
+                            key: 'default',
+                            icon: <StarOutlined />,
+                            label: '设为默认',
+                            onClick: () => {
+                              updateMut
+                                .mutateAsync({ id: r.id, payload: { is_default: true } })
+                                .then(() => {
+                                  message.success(`已将「${r.name}」设为默认`);
+                                  queryClient.invalidateQueries({ queryKey: ['execution-environments'] });
+                                })
+                                .catch(() => {});
+                            },
+                          }]
+                        : []),
+                      {
+                        key: 'edit',
+                        icon: <EditOutlined />,
+                        label: '编辑',
+                        onClick: () => openEdit(r),
+                      },
+                      {
+                        key: 'delete',
+                        danger: true,
+                        label: '删除',
+                        onClick: () => {
+                          modal.confirm({
+                            title: `确认删除执行环境「${r.name}」？`,
+                            okText: '删除',
+                            okButtonProps: { danger: true },
+                            cancelText: '取消',
+                            onOk: () => handleDelete(r),
+                          });
+                        },
+                      },
+                    ],
+                  }}
+                >
+                  <Button size="small" icon={<MoreOutlined />} aria-label="更多操作" />
+                </Dropdown>
               </Space>
             ),
           },
@@ -1134,7 +1164,7 @@ const Environments: React.FC = () => {
         <Table
           rowKey="id"
           tableLayout="fixed"
-          scroll={{ x: 960 }}
+          size="small"
           loading={isLoading}
           dataSource={environments}
           columns={columns}
@@ -1150,7 +1180,7 @@ const Environments: React.FC = () => {
       <Drawer
         title={editTarget ? `编辑执行环境：${editTarget.name}` : '登记执行环境'}
         open={drawerOpen}
-        width={680}
+        width="min(680px, calc(100vw - 24px))"
         onClose={closeDrawer}
         destroyOnClose={false}
         footer={

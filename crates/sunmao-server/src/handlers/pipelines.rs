@@ -233,29 +233,62 @@ async fn validate_pipeline_credentials(
     project_id: Uuid,
     pipeline_def: &PipelineDef,
 ) -> AppResult<()> {
-    let refs = pipeline_def.referenced_credential_names();
-    for cred_name in refs {
-        let accessible: Option<(Uuid,)> = sqlx::query_as(
-            "SELECT id FROM credentials \
-             WHERE name = $1 AND ((scope = 'project' AND project_id = $2) OR scope = 'global') \
+    let refs = pipeline_def.referenced_credential_refs();
+    for item in refs {
+        let accessible: Option<(Uuid, String, serde_json::Value, Vec<String>)> = sqlx::query_as(
+            "SELECT c.id, c.cred_type, c.data, ct.capabilities \
+             FROM credentials c \
+             JOIN credential_types ct ON ct.type_key = c.cred_type \
+             WHERE c.name = $1 AND ((c.scope = 'project' AND c.project_id = $2) OR c.scope = 'global') \
+             ORDER BY (c.scope = 'project') DESC \
              LIMIT 1",
         )
-        .bind(&cred_name)
+        .bind(&item.credential)
         .bind(project_id)
         .fetch_optional(db)
         .await?;
 
-        if accessible.is_none() {
+        let Some((_id, cred_type, data, capabilities)) = accessible else {
             let foreign: Option<(Uuid,)> = sqlx::query_as(
                 "SELECT id FROM credentials WHERE name = $1 LIMIT 1",
             )
-            .bind(&cred_name)
+            .bind(&item.credential)
             .fetch_optional(db)
             .await?;
             if foreign.is_some() {
                 return Err(sunmao_shared::AppError::Forbidden(format!(
                     "credential '{}' belongs to another project and cannot be used in this pipeline",
-                    cred_name
+                    item.credential
+                )));
+            }
+            return Err(sunmao_shared::AppError::Validation(format!(
+                "引用的凭证 '{}' 不存在或当前项目不可见",
+                item.credential
+            )));
+        };
+
+        if let Some(ref req_cap) = item.required_capability {
+            if !capabilities.iter().any(|c| c == req_cap) {
+                return Err(sunmao_shared::AppError::Validation(format!(
+                    "凭证 '{}' (类型 {}) 不具备所需能力 '{}'，无法绑定到该步骤",
+                    item.credential, cred_type, req_cap
+                )));
+            }
+        }
+
+        if let Some(ref field) = item.field {
+            let has_field = data.as_object().is_some_and(|m| m.contains_key(field));
+            if !has_field {
+                let mut available: Vec<String> = data
+                    .as_object()
+                    .map(|m| m.keys().filter(|k| k.as_str() != "account_url").cloned().collect())
+                    .unwrap_or_default();
+                available.sort();
+                return Err(sunmao_shared::AppError::Validation(format!(
+                    "凭证 '{}' 不包含字段 '{}'（可用字段: {}）",
+                    item.credential,
+                    field,
+                    if available.is_empty() { "无".to_string() } else { available.join(", ") }
                 )));
             }
         }

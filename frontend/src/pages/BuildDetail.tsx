@@ -150,8 +150,8 @@ const BuildDetail: React.FC = () => {
   );
 
   return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: tokens.space.md }}>
+    <div style={{ display: 'flex', flexDirection: 'column', flex: '1 1 0px', minHeight: 0, overflow: 'hidden' }}>
+      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, marginBottom: tokens.space.md, flexShrink: 0 }}>
         <Space>
           <Button icon={<ArrowLeftOutlined />} onClick={() => navigate(-1)}>
             返回
@@ -201,8 +201,8 @@ const BuildDetail: React.FC = () => {
       </div>
 
       {build && (
-        <Card className="sm-glass" size="small" style={{ marginBottom: tokens.space.md }}>
-          <Descriptions column={3} size="small">
+        <Card className="sm-glass" size="small" style={{ marginBottom: tokens.space.md, flexShrink: 0 }}>
+          <Descriptions column={{ xs: 1, sm: 2, md: 3 }} size="small">
             <Descriptions.Item label="分支">{build.branch}</Descriptions.Item>
             <Descriptions.Item label="Commit">
               <span className="sm-mono">{build.commit_sha?.slice(0, 8) || '-'}</span>
@@ -214,7 +214,11 @@ const BuildDetail: React.FC = () => {
             <Descriptions.Item label="结束时间">
               {build.finished_at ? dayjs(build.finished_at).format('HH:mm:ss') : '-'}
             </Descriptions.Item>
-            <Descriptions.Item label="提交信息">{build.commit_msg || '-'}</Descriptions.Item>
+            <Descriptions.Item label="提交信息">
+              <span title={build.commit_msg || undefined} style={{ display: 'inline-block', maxWidth: '100%', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', verticalAlign: 'bottom' }}>
+                {build.commit_msg || '-'}
+              </span>
+            </Descriptions.Item>
           </Descriptions>
         </Card>
       )}
@@ -223,7 +227,7 @@ const BuildDetail: React.FC = () => {
         <Alert
           type="warning"
           showIcon
-          style={{ marginBottom: tokens.space.md }}
+          style={{ marginBottom: tokens.space.md, flexShrink: 0 }}
           message={
             <Space wrap>
               <span>当前构建在步骤「{waitingStep.step_name}」等待人工审批</span>
@@ -244,11 +248,13 @@ const BuildDetail: React.FC = () => {
         />
       )}
 
-      <div className="sm-build-grid">
+      <div className="sm-build-grid" style={{ flex: 1, minHeight: 0 }}>
         {/* 左栏：紧凑纵向步骤树与耗时占比条 */}
         <Card
           className="sm-glass"
           size="small"
+          style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0 }}
+          styles={{ body: { flex: 1, minHeight: 0, overflow: 'auto' } }}
           title={<span className="sm-heading">步骤导航与耗时占比</span>}
           extra={
             focusedStep && (
@@ -263,7 +269,7 @@ const BuildDetail: React.FC = () => {
               暂无步骤记录
             </div>
           ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.space.xs, maxHeight: 620, overflowY: 'auto' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: tokens.space.xs }}>
               {build.steps.map((s) => {
                 const isSkipped = s.status === 'skipped';
                 const isFailed = s.status === 'failed';
@@ -311,6 +317,7 @@ const BuildDetail: React.FC = () => {
                         <span
                           className="sm-mono"
                           style={{
+                            minWidth: 0,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
@@ -386,8 +393,15 @@ const BuildDetail: React.FC = () => {
         </Card>
 
         {/* 右栏：结构化分步折叠终端 */}
-        <Card className="sm-glass" title={<span className="sm-heading">构建日志</span>} size="small">
+        <Card
+          className="sm-glass"
+          title={<span className="sm-heading">构建日志</span>}
+          size="small"
+          style={{ height: '100%', display: 'flex', flexDirection: 'column', minHeight: 0, overflow: 'hidden' }}
+          styles={{ body: { flex: 1, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column' } }}
+        >
           <LogViewer
+            fill
             lines={lines}
             steps={build?.steps}
             focusedStep={focusedStep}

@@ -104,12 +104,15 @@ async fn verify_project_credential_scope(
     cred_id: Uuid,
     target_project_id: Option<Uuid>,
 ) -> AppResult<()> {
-    let row: Option<(String, Option<Uuid>)> =
-        sqlx::query_as("SELECT scope, project_id FROM credentials WHERE id = $1")
-            .bind(cred_id)
-            .fetch_optional(db)
-            .await?;
-    let Some((scope, cred_pid)) = row else {
+    let row: Option<(String, Option<Uuid>, Vec<String>, String)> = sqlx::query_as(
+        "SELECT c.scope, c.project_id, ct.capabilities, c.cred_type \
+         FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type \
+         WHERE c.id = $1",
+    )
+    .bind(cred_id)
+    .fetch_optional(db)
+    .await?;
+    let Some((scope, cred_pid, capabilities, cred_type)) = row else {
         return Err(sunmao_shared::AppError::Validation(format!(
             "credential {cred_id} not found"
         )));
@@ -119,6 +122,11 @@ async fn verify_project_credential_scope(
         return Err(sunmao_shared::AppError::Forbidden(
             "cannot bind a credential scoped to another project".into(),
         ));
+    }
+    if !capabilities.iter().any(|c| c == "git_clone") {
+        return Err(sunmao_shared::AppError::Validation(format!(
+            "凭证类型 '{cred_type}' 不具备 git_clone 能力，不能绑定为项目代码库凭证"
+        )));
     }
     Ok(())
 }

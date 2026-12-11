@@ -57,7 +57,7 @@ const Dashboard: React.FC = () => {
       title: '#',
       dataIndex: 'number',
       key: 'number',
-      width: 58,
+      width: 48,
       render: (n: number, record: any) => (
         <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>
           #{n}
@@ -68,7 +68,7 @@ const Dashboard: React.FC = () => {
       title: '状态',
       dataIndex: 'status',
       key: 'status',
-      width: 92,
+      width: 84,
       render: (s: string) => <StatusBadge status={s} />,
     },
     {
@@ -85,7 +85,7 @@ const Dashboard: React.FC = () => {
       title: '项目',
       dataIndex: 'project_name',
       key: 'project_name',
-      width: 115,
+      width: 88,
       render: (v: string) => (
         <Typography.Text ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -96,7 +96,7 @@ const Dashboard: React.FC = () => {
       title: '分支',
       dataIndex: 'branch',
       key: 'branch',
-      width: 95,
+      width: 72,
       render: (v: string) => (
         <Typography.Text className="sm-mono" ellipsis={{ tooltip: true }} style={{ maxWidth: '100%' }}>
           {v}
@@ -107,14 +107,14 @@ const Dashboard: React.FC = () => {
       title: '触发',
       dataIndex: 'triggered_by',
       key: 'triggered_by',
-      width: 72,
+      width: 64,
       render: (v: string) => (v === 'manual' ? '手动' : v === 'webhook' ? 'Webhook' : v === 'retry' ? '重试' : v),
     },
     {
       title: '时间',
       dataIndex: 'created_at',
       key: 'created_at',
-      width: 115,
+      width: 96,
       render: (v: string) => <span style={{ whiteSpace: 'nowrap' }}>{dayjs(v).format('MM-DD HH:mm')}</span>,
     },
   ];
@@ -126,19 +126,17 @@ const Dashboard: React.FC = () => {
       key: 'pipeline',
       render: (_: any, record: any) => (
         <div style={{ minWidth: 0 }}>
-          <Space size={4} style={{ maxWidth: '100%' }}>
-            <Typography.Link className="sm-mono" onClick={() => navigate(`/builds/${record.id}`)}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0 }}>
+            <Typography.Link className="sm-mono" style={{ flex: 'none' }} onClick={() => navigate(`/builds/${record.id}`)}>
               #{record.number}
             </Typography.Link>
-            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ maxWidth: 140 }}>
+            <Typography.Text strong ellipsis={{ tooltip: true }} style={{ minWidth: 0 }}>
               {record.pipeline_name}
             </Typography.Text>
-          </Space>
-          <div>
-            <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, maxWidth: '100%' }}>
-              {[record.project_name, record.step_name].filter(Boolean).join(' · ')}
-            </Typography.Text>
           </div>
+          <Typography.Text type="secondary" ellipsis={{ tooltip: true }} style={{ fontSize: 12, maxWidth: '100%', display: 'block' }}>
+            {[record.project_name, record.step_name].filter(Boolean).join(' · ')}
+          </Typography.Text>
         </div>
       ),
     },
@@ -249,11 +247,10 @@ const Dashboard: React.FC = () => {
             <Table
               rowKey="id"
               tableLayout="fixed"
-              scroll={{ x: 640 }}
+              size="small"
               columns={recentBuildColumns}
               dataSource={stats?.recent_builds ?? []}
               pagination={false}
-              size="small"
               loading={isLoading}
             />
           </Card>

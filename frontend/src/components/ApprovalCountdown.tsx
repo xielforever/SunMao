@@ -43,8 +43,8 @@ const ApprovalCountdown: React.FC<ApprovalCountdownProps> = ({ deadline }) => {
   const remainingMs = targetMs - now;
   if (remainingMs <= 0) {
     return (
-      <Tag icon={<ClockCircleOutlined />} bordered={false} style={tintStyle('red')}>
-        已到期，等待系统处理
+      <Tag icon={<ClockCircleOutlined />} bordered={false} style={tintStyle('red')} title="等待系统处理">
+        已到期
       </Tag>
     );
   }

@@ -402,7 +402,8 @@ const AppLayout: React.FC = () => {
   return (
     <AntLayout
       style={{
-        minHeight: '100vh',
+        height: '100vh',
+        overflow: 'hidden',
         padding: outerSpace,
         gap: outerSpace,
       }}
@@ -419,9 +420,7 @@ const AppLayout: React.FC = () => {
             borderRadius: tokens.radiusLg,
             boxShadow: tokens.shadowSm,
             overflow: 'hidden',
-            height: `calc(100vh - ${outerSpace * 2}px)`,
-            position: 'sticky',
-            top: outerSpace,
+            height: '100%',
           }}
         >
           {renderNavContent(collapsed)}
@@ -439,7 +438,7 @@ const AppLayout: React.FC = () => {
           {renderNavContent(false, () => setNavOpen(false))}
         </Drawer>
       )}
-      <AntLayout style={{ gap: outerSpace, background: 'transparent', minWidth: 0 }}>
+      <AntLayout style={{ gap: outerSpace, background: 'transparent', minWidth: 0, minHeight: 0, flex: 1, overflow: 'hidden' }}>
         <Header
           style={{
             ...glass,
@@ -450,6 +449,7 @@ const AppLayout: React.FC = () => {
             justifyContent: 'space-between',
             gap: tokens.space.sm,
             padding: isMobile ? '0 12px' : '0 22px',
+            flex: 'none',
           }}
         >
           <div style={{ display: 'flex', alignItems: 'center', gap: tokens.space.xs, minWidth: 0, flex: 1 }}>
@@ -462,17 +462,7 @@ const AppLayout: React.FC = () => {
                 style={{ flex: 'none' }}
               />
             )}
-            <Breadcrumb
-              items={breadcrumbItems}
-              style={{
-                fontSize: 14,
-                color: palette.textBase,
-                maxWidth: isMobile ? '100%' : '70%',
-                overflow: 'hidden',
-                whiteSpace: 'nowrap',
-                textOverflow: 'ellipsis',
-              }}
-            />
+            <Breadcrumb className="sm-header-breadcrumb" items={breadcrumbItems} />
           </div>
           <Dropdown menu={{ items: userMenuItems }} placement="bottomRight">
             <Button
@@ -488,7 +478,19 @@ const AppLayout: React.FC = () => {
             >
               <Space size={6}>
                 <Avatar size="small" icon={<UserOutlined />} style={{ background: palette.primary }} />
-                <span style={{ fontSize: 13 }}>{displayName || username || '未登录'}</span>
+                <span
+                  style={{
+                    fontSize: 13,
+                    maxWidth: isMobile ? 88 : 140,
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                    display: 'inline-block',
+                    verticalAlign: 'bottom',
+                  }}
+                >
+                  {displayName || username || '未登录'}
+                </span>
               </Space>
             </Button>
           </Dropdown>
@@ -497,13 +499,28 @@ const AppLayout: React.FC = () => {
           style={{
             ...glass,
             background: palette.glassBgStrong,
-            padding: isMobile ? tokens.space.md : tokens.space.lg,
+            padding: 0,
             borderRadius: tokens.radiusLg,
             boxShadow: tokens.shadowSm,
-            overflow: 'auto',
+            overflow: 'hidden',
+            flex: 1,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
           }}
         >
-          <Outlet />
+          <div
+            style={{
+              flex: 1,
+              minHeight: 0,
+              overflow: 'auto',
+              display: 'flex',
+              flexDirection: 'column',
+              padding: isMobile ? tokens.space.md : tokens.space.lg,
+            }}
+          >
+            <Outlet />
+          </div>
         </Content>
       </AntLayout>
     </AntLayout>

@@ -149,6 +149,36 @@ pub struct ParamDef {
     pub description: Option<String>,
 }
 
+/// Shell 步骤声明式凭证绑定
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ShellCredentialBinding {
+    /// 凭证名称
+    pub credential: String,
+    /// 整组注入环境变量前缀（如 `OSS_` -> `OSS_ACCESS_KEY`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_prefix: Option<String>,
+    /// 指定环境变量映射（如 `{ DATABASE_URL: "dsn" }`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env: Option<HashMap<String, String>>,
+    /// 文件型凭证的字段名（默认取 `content` / `private_key` / 首个文件字段）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    /// 文件挂载后将该路径写入指定环境变量名（如 `SIGN_CERT_PATH`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_env: Option<String>,
+    /// 容器运行时可选指定挂载路径（如 `/var/run/secrets/cert.pem`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_path: Option<String>,
+}
+
+/// 流水线静态凭证引用条目（用于作用域、字段存在性与能力预检）
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CredentialReference {
+    pub credential: String,
+    pub field: Option<String>,
+    pub required_capability: Option<String>,
+}
+
 /// 步骤定义（通过 type 字段区分）
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -316,7 +346,7 @@ pub enum StepDef {
         #[serde(default)]
         retry_delay_secs: Option<u64>,
     },
-    /// Shell 脚本（在容器或宿主内执行，可选挂载 kubeconfig 与镜像仓库凭证）
+    /// Shell 脚本（在容器或宿主内执行，可选挂载 kubeconfig、镜像仓库凭证及声明式凭证环境变量/文件）
     Shell {
         name: String,
         script: String,
@@ -326,6 +356,10 @@ pub enum StepDef {
         kubeconfig_credential: Option<String>,
         #[serde(default)]
         registry_credential: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<HashMap<String, String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        credentials: Vec<ShellCredentialBinding>,
         #[serde(default)]
         resources: Option<ResourceDef>,
         #[serde(default)]
@@ -1308,6 +1342,47 @@ impl PipelineDef {
                     }
                 }
             }
+            // shell 声明式凭证挂载静态校验
+            if let StepDef::Shell { env: step_env, credentials, .. } = step {
+                if let Some(env_map) = step_env {
+                    for k in env_map.keys() {
+                        if k.trim().is_empty() || k.contains('=') || k.contains('\n') || k.contains('\r') {
+                            return Err(format!(
+                                "shell step '{}' has invalid env variable name '{}'",
+                                step.name(),
+                                k
+                            ));
+                        }
+                    }
+                }
+                for binding in credentials {
+                    if binding.credential.trim().is_empty() {
+                        return Err(format!(
+                            "shell step '{}' credential binding missing 'credential' name",
+                            step.name()
+                        ));
+                    }
+                    if let Some(mp) = binding.mount_path.as_deref() {
+                        let trimmed = mp.trim();
+                        if !trimmed.starts_with('/') || trimmed.contains("..") || trimmed.contains('\n') || trimmed.contains('\r') {
+                            return Err(format!(
+                                "shell step '{}' mount_path '{}' must be an absolute path without '..'",
+                                step.name(),
+                                mp
+                            ));
+                        }
+                    }
+                    if let Some(fe) = binding.file_env.as_deref() {
+                        if fe.trim().is_empty() || fe.contains('=') || fe.contains('\n') || fe.contains('\r') {
+                            return Err(format!(
+                                "shell step '{}' has invalid file_env '{}'",
+                                step.name(),
+                                fe
+                            ));
+                        }
+                    }
+                }
+            }
             // container_deploy 静态校验
             if let StepDef::ContainerDeploy {
                 image,
@@ -1363,48 +1438,153 @@ impl PipelineDef {
         Ok(())
     }
 
+    /// 提取流水线静态引用的完整凭证明细（名称 + 可选字段 + 可选要求能力）
+    pub fn referenced_credential_refs(&self) -> Vec<CredentialReference> {
+        let mut refs = std::collections::BTreeSet::new();
+        if let Some(env_map) = &self.env {
+            for val in env_map.values() {
+                Self::collect_cred_expr(val, None, &mut refs);
+            }
+        }
+        Self::collect_step_credential_refs(&self.steps, &mut refs);
+        if let Some(post) = &self.post {
+            Self::collect_step_credential_refs(&post.on_success, &mut refs);
+            Self::collect_step_credential_refs(&post.on_failure, &mut refs);
+            Self::collect_step_credential_refs(&post.always, &mut refs);
+        }
+        refs.into_iter().collect()
+    }
+
     /// 递归提取流水线静态引用的所有凭证名称（自动忽略包含 `${` 的动态模板与空串）
     pub fn referenced_credential_names(&self) -> Vec<String> {
         let mut set = std::collections::BTreeSet::new();
-        Self::collect_step_credentials(&self.steps, &mut set);
-        if let Some(post) = &self.post {
-            Self::collect_step_credentials(&post.on_success, &mut set);
-            Self::collect_step_credentials(&post.on_failure, &mut set);
-            Self::collect_step_credentials(&post.always, &mut set);
+        for item in self.referenced_credential_refs() {
+            set.insert(item.credential);
         }
         set.into_iter().collect()
     }
 
-    fn push_cred_name(out: &mut std::collections::BTreeSet<String>, raw: &str) {
-        let trimmed = raw.trim();
+    fn push_cred_ref(
+        out: &mut std::collections::BTreeSet<CredentialReference>,
+        raw_name: &str,
+        field: Option<String>,
+        required_capability: Option<&str>,
+    ) {
+        let trimmed = raw_name.trim();
         if !trimmed.is_empty() && !trimmed.contains("${") {
-            out.insert(trimmed.to_string());
+            out.insert(CredentialReference {
+                credential: trimmed.to_string(),
+                field: field.map(|f| f.trim().to_string()).filter(|f| !f.is_empty()),
+                required_capability: required_capability.map(str::to_string),
+            });
         }
     }
 
-    fn collect_step_credentials(
+    fn collect_cred_expr(
+        raw_value: &str,
+        required_capability: Option<&str>,
+        out: &mut std::collections::BTreeSet<CredentialReference>,
+    ) {
+        let trimmed = raw_value.trim();
+        if let Some(rest) = trimmed.strip_prefix("cred:") {
+            if let Some((cred_name, field)) = rest.split_once('.') {
+                if !field.contains("${") {
+                    Self::push_cred_ref(out, cred_name, Some(field.to_string()), required_capability);
+                } else {
+                    Self::push_cred_ref(out, cred_name, None, required_capability);
+                }
+            }
+        }
+    }
+
+    fn collect_step_credential_refs(
         steps: &[StepDef],
-        out: &mut std::collections::BTreeSet<String>,
+        out: &mut std::collections::BTreeSet<CredentialReference>,
     ) {
         for step in steps {
             match step {
-                StepDef::GitClone { credential: Some(c), .. } => Self::push_cred_name(out, c),
-                StepDef::KanikoBuild { credential: Some(c), .. } => Self::push_cred_name(out, c),
-                StepDef::SshDeploy { credential, .. } => Self::push_cred_name(out, credential),
+                StepDef::GitClone { credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("git_clone"));
+                }
+                StepDef::KanikoBuild { credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("registry_auth"));
+                }
+                StepDef::SshDeploy { credential, .. } => {
+                    Self::push_cred_ref(out, credential, None, Some("ssh"));
+                }
                 StepDef::Shell {
                     kubeconfig_credential,
                     registry_credential,
+                    env,
+                    credentials,
                     ..
                 } => {
                     if let Some(c) = kubeconfig_credential {
-                        Self::push_cred_name(out, c);
+                        Self::push_cred_ref(out, c, None, Some("kubeconfig"));
                     }
                     if let Some(c) = registry_credential {
-                        Self::push_cred_name(out, c);
+                        Self::push_cred_ref(out, c, None, Some("registry_auth"));
+                    }
+                    if let Some(env_map) = env {
+                        for val in env_map.values() {
+                            Self::collect_cred_expr(val, None, out);
+                        }
+                    }
+                    for binding in credentials {
+                        let is_file = binding.file_env.is_some() || binding.mount_path.is_some();
+                        let cap = if is_file {
+                            Some("pipeline_file")
+                        } else {
+                            None
+                        };
+                        if let Some(ref field) = binding.field {
+                            Self::push_cred_ref(out, &binding.credential, Some(field.clone()), cap);
+                        } else if let Some(ref map) = binding.env {
+                            if map.is_empty() {
+                                Self::push_cred_ref(out, &binding.credential, None, cap);
+                            } else {
+                                for field in map.values() {
+                                    Self::push_cred_ref(
+                                        out,
+                                        &binding.credential,
+                                        Some(field.clone()),
+                                        cap,
+                                    );
+                                }
+                            }
+                        } else {
+                            Self::push_cred_ref(out, &binding.credential, None, cap);
+                        }
                     }
                 }
-                StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => Self::push_cred_name(out, c),
-                StepDef::ContainerDeploy { registry_credential: Some(c), .. } => Self::push_cred_name(out, c),
+                StepDef::HealthCheck { kubeconfig_credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("kubeconfig"));
+                }
+                StepDef::ContainerDeploy { registry_credential: Some(c), .. } => {
+                    Self::push_cred_ref(out, c, None, Some("registry_auth"));
+                }
+                StepDef::Notification { url, secret, .. } => {
+                    Self::collect_cred_expr(url, None, out);
+                    if let Some(sec) = secret {
+                        Self::collect_cred_expr(sec, None, out);
+                    }
+                }
+                StepDef::HttpRequest { url, headers, body, .. } => {
+                    Self::collect_cred_expr(url, None, out);
+                    if let Some(hdrs) = headers {
+                        for v in hdrs.values() {
+                            Self::collect_cred_expr(v, None, out);
+                        }
+                    }
+                    if let Some(b) = body {
+                        Self::collect_cred_expr(b, None, out);
+                    }
+                }
+                StepDef::RenderTemplate { vars: Some(var_map), .. } => {
+                    for v in var_map.values() {
+                        Self::collect_cred_expr(v, None, out);
+                    }
+                }
                 StepDef::HelmDeploy {
                     kubeconfig_credential,
                     registry_credential,
@@ -1412,25 +1592,21 @@ impl PipelineDef {
                     ..
                 } => {
                     if let Some(c) = kubeconfig_credential {
-                        Self::push_cred_name(out, c);
+                        Self::push_cred_ref(out, c, None, Some("kubeconfig"));
                     }
                     if let Some(c) = registry_credential {
-                        Self::push_cred_name(out, c);
+                        Self::push_cred_ref(out, c, None, Some("registry_auth"));
                     }
                     for val in set_secrets.values() {
-                        if let Some(rest) = val.trim().strip_prefix("cred:") {
-                            if let Some((cred_name, _)) = rest.split_once('.') {
-                                Self::push_cred_name(out, cred_name);
-                            }
-                        }
+                        Self::collect_cred_expr(val, None, out);
                     }
                 }
                 StepDef::ForEach { steps: inner, .. } | StepDef::While { steps: inner, .. } => {
-                    Self::collect_step_credentials(inner, out);
+                    Self::collect_step_credential_refs(inner, out);
                 }
                 StepDef::If { then_steps, else_steps, .. } => {
-                    Self::collect_step_credentials(then_steps, out);
-                    Self::collect_step_credentials(else_steps, out);
+                    Self::collect_step_credential_refs(then_steps, out);
+                    Self::collect_step_credential_refs(else_steps, out);
                 }
                 _ => {}
             }
@@ -2628,5 +2804,66 @@ post:
 
         let injected_default = "name: bad\ndefault_image: \"alpine:3.19;rm -rf /\"\nsteps:\n  - type: wait\n    name: w\n    duration_secs: 1\n";
         assert!(PipelineDef::from_yaml(injected_default).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn test_shell_credentials_and_universal_cred_refs_collection_and_validation() {
+        let yaml = r#"
+name: custom-cred-pipeline
+env:
+  GLOBAL_API_KEY: cred:internal-api.value
+steps:
+  - type: shell
+    name: run-job
+    env:
+      OSS_SK: cred:oss-prod.sk
+    credentials:
+      - credential: oss-prod
+        env_prefix: OSS_
+      - credential: mch-cert
+        field: content
+        file_env: CERT_PATH
+        mount_path: /var/run/secrets/cert.pem
+    script: echo ok
+  - type: notification
+    name: notify
+    url: cred:feishu-bot.value
+    secret: cred:feishu-sign.value
+"#;
+        let p = PipelineDef::from_yaml(yaml).unwrap();
+        p.validate().unwrap();
+        let refs = p.referenced_credential_refs();
+        assert!(refs.contains(&CredentialReference {
+            credential: "internal-api".into(),
+            field: Some("value".into()),
+            required_capability: None,
+        }));
+        assert!(refs.contains(&CredentialReference {
+            credential: "oss-prod".into(),
+            field: Some("sk".into()),
+            required_capability: None,
+        }));
+        assert!(refs.contains(&CredentialReference {
+            credential: "mch-cert".into(),
+            field: Some("content".into()),
+            required_capability: Some("pipeline_file".into()),
+        }));
+        assert!(refs.contains(&CredentialReference {
+            credential: "feishu-bot".into(),
+            field: Some("value".into()),
+            required_capability: None,
+        }));
+
+        let bad_yaml = r#"
+name: bad-mount
+steps:
+  - type: shell
+    name: s
+    credentials:
+      - credential: cert
+        mount_path: ../etc/passwd
+    script: echo hi
+"#;
+        assert!(PipelineDef::from_yaml(bad_yaml).unwrap().validate().is_err());
     }
 }

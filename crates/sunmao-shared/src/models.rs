@@ -111,12 +111,24 @@ pub struct Credential {
     pub id: Uuid,
     pub name: String,
     pub cred_type: String,
+    #[serde(default)]
+    pub description: String,
     pub data: serde_json::Value,
+    #[serde(default)]
+    pub secret_keys: Vec<String>,
+    #[serde(default)]
+    pub metadata: serde_json::Value,
     #[serde(default = "default_credential_scope")]
     pub scope: String,
     #[serde(default)]
     pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub last_used_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
+    #[serde(default = "Utc::now")]
+    pub updated_at: DateTime<Utc>,
 }
 
 fn default_credential_scope() -> String {

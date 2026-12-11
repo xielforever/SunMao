@@ -153,9 +153,9 @@ fn rename_step_suffix(step: StepDef, suffix: &str) -> StepDef {
             name = format!("{}-{}", name, suffix);
             StepDef::Wait { name, duration_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
-        StepDef::Shell { mut name, script, image, kubeconfig_credential, registry_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
+        StepDef::Shell { mut name, script, image, kubeconfig_credential, registry_credential, env, credentials, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);
-            StepDef::Shell { name, script, image, kubeconfig_credential, registry_credential, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
+            StepDef::Shell { name, script, image, kubeconfig_credential, registry_credential, env, credentials, resources, timeout_secs, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs }
         }
         StepDef::ManualApproval { mut name, prompt, approvers, timeout_secs, notify_url, notify_channel, when, continue_on_error, workspace, parallel_group, retries, retry_delay_secs } => {
             name = format!("{}-{}", name, suffix);

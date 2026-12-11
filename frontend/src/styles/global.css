@@ -335,13 +335,61 @@ h6.ant-typography {
   display: grid;
   grid-template-columns: 280px minmax(0, 1fr);
   gap: 16px;
-  align-items: start;
+  align-items: stretch;
+  min-height: 0;
 }
 
 @media (max-width: 960px) {
   .sm-build-grid {
     grid-template-columns: 1fr;
+    grid-template-rows: minmax(200px, 0.8fr) minmax(280px, 1.2fr);
   }
+}
+
+.sm-header-breadcrumb {
+  min-width: 0;
+  overflow: hidden;
+  font-size: 14px;
+  color: var(--sm-text);
+}
+
+.sm-header-breadcrumb ol {
+  flex-wrap: nowrap;
+  overflow: hidden;
+}
+
+.sm-header-breadcrumb .ant-breadcrumb-item {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.sm-header-breadcrumb .ant-breadcrumb-link,
+.sm-header-breadcrumb .ant-breadcrumb-item > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+}
+
+.ant-table-wrapper {
+  max-width: 100%;
+}
+
+.ant-table-wrapper .ant-table-content > table,
+.ant-table-wrapper .ant-table-body > table,
+.ant-table-wrapper .ant-table-header > table {
+  width: 100% !important;
+  table-layout: fixed !important;
+}
+
+.sm-cell-ellipsis {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 summary.sm-log-summary {

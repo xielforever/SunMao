@@ -32,6 +32,8 @@ interface Props {
   autoScroll?: boolean;
   loading?: boolean;
   buildNumber?: number;
+  /** 填满父级剩余高度，由日志区自己滚动 */
+  fill?: boolean;
 }
 
 type LogLevel = 'error' | 'warn' | 'success' | 'muted' | 'info';
@@ -248,6 +250,7 @@ const LogViewer: React.FC<Props> = ({
   autoScroll = true,
   loading,
   buildNumber,
+  fill = false,
 }) => {
   const viewportRef = useRef<HTMLDivElement>(null);
   const [search, setSearch] = useState('');
@@ -633,7 +636,9 @@ const LogViewer: React.FC<Props> = ({
     borderRadius: fullscreen ? 0 : tokens.radius,
     border: `1px solid ${logTheme.border}`,
     boxShadow: logTheme.shadowInset,
-    height: fullscreen ? 'calc(100vh - 96px)' : 540,
+    height: fullscreen ? 'calc(100vh - 96px)' : fill ? 'auto' : 540,
+    flex: fill && !fullscreen ? 1 : undefined,
+    minHeight: fill && !fullscreen ? 0 : undefined,
     overflow: 'auto',
   };
 
@@ -648,7 +653,15 @@ const LogViewer: React.FC<Props> = ({
         flexDirection: 'column',
         gap: tokens.space.sm,
       }
-    : {};
+    : fill
+      ? {
+          display: 'flex',
+          flexDirection: 'column',
+          flex: 1,
+          minHeight: 0,
+          height: '100%',
+        }
+      : {};
 
   return (
     <div style={wrapperStyle}>
@@ -667,7 +680,7 @@ const LogViewer: React.FC<Props> = ({
           placeholder="搜索日志（保留 ANSI 色彩，支持上下跳转）"
           prefix={<SearchOutlined />}
           allowClear
-          style={{ width: 280 }}
+          style={{ flex: '1 1 160px', width: 'auto', maxWidth: 280, minWidth: 0 }}
           value={search}
           onChange={(e) => {
             setSearch(e.target.value);
@@ -879,6 +892,8 @@ const LogViewer: React.FC<Props> = ({
                     <span
                       className="sm-mono"
                       style={{
+                        flex: 1,
+                        minWidth: 0,
                         fontWeight: 600,
                         color: group.status === 'skipped' ? logTheme.textMuted : logTheme.textStrong,
                         overflow: 'hidden',

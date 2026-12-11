@@ -34,6 +34,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub github: GithubConfig,
 
+    /// GitLab 集成配置
+    #[serde(default)]
+    pub gitlab: GitlabConfig,
+
     /// 华为云 SWR 配置
     #[serde(default)]
     pub swr: SwrConfig,
@@ -284,6 +288,14 @@ fn default_gitee_api_base() -> String {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct GithubConfig {
     /// Webhook HMAC-SHA256 验证密钥（留空时回退复用 gitee.webhook_secret）
+    #[serde(default)]
+    pub webhook_secret: String,
+}
+
+/// GitLab 集成配置
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct GitlabConfig {
+    /// Webhook `X-Gitlab-Token` 验证密钥（留空时回退复用 gitee.webhook_secret）
     #[serde(default)]
     pub webhook_secret: String,
 }
@@ -630,6 +642,9 @@ impl AppConfig {
         if let Ok(secret) = std::env::var("SUNMAO_GITHUB_WEBHOOK_SECRET") {
             config.github.webhook_secret = secret;
         }
+        if let Ok(secret) = std::env::var("SUNMAO_GITLAB_WEBHOOK_SECRET") {
+            config.gitlab.webhook_secret = secret;
+        }
         if let Ok(url) = std::env::var("SUNMAO_PUBLIC_URL") {
             if !url.trim().is_empty() {
                 config.server.public_url = url.trim().to_string();
@@ -791,6 +806,7 @@ impl Default for AppConfig {
             executor: ExecutorConfig::default(),
             gitee: GiteeConfig::default(),
             github: GithubConfig::default(),
+            gitlab: GitlabConfig::default(),
             swr: SwrConfig::default(),
             auth: AuthConfig::default(),
             nacos: NacosConfig::default(),

@@ -1,8 +1,13 @@
 //! 凭证管理 API
+//!
+//! 基于 `credential_types` 元模型与显式 `secret_keys` 实现凭证的创建、编辑/轮换、
+//! 引用查询、作用域调整、统一连通性测试与一键生成 SSH 密钥对。
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::{Extension, Json};
+use chrono::{DateTime, Utc};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 use crate::app_state::AppState;
@@ -11,12 +16,22 @@ use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::{
     effective_project_perms, has_global_perm, require_global, visible_project_ids,
 };
+use sunmao_shared::credential_types::{validate_and_prepare_credential_data, CredentialType};
 use sunmao_shared::dto::{
-    CreateCredentialRequest, CredentialQuery, CredentialResponse, GenerateSshKeyRequest,
-    GenerateSshKeyResponse, ListResponse, UpdateCredentialScopeRequest,
+    CreateCredentialRequest, CredentialPipelineRefItem, CredentialQuery, CredentialRefItem,
+    CredentialReferencesResponse, CredentialResponse, GenerateSshKeyRequest,
+    GenerateSshKeyResponse, ListResponse, TestCredentialRequest, TestCredentialResponse,
+    TestDraftCredentialRequest, UpdateCredentialRequest, UpdateCredentialScopeRequest,
 };
 use sunmao_shared::error::{AppError, AppResult};
 use sunmao_shared::models::Credential;
+use sunmao_shared::pipeline::PipelineDef;
+
+const CREDENTIAL_SELECT_COLS: &str = "c.id, c.name, c.cred_type, c.description, c.data, c.secret_keys, \
+     c.metadata, c.scope, c.project_id, c.expires_at, c.last_used_at, c.created_at, c.updated_at";
+
+const CREDENTIAL_TYPE_SELECT_COLS: &str = "ct.type_key, ct.label, ct.category, ct.tone, ct.description, ct.capabilities, \
+     ct.schema_version, ct.fields, ct.injection_defaults, ct.test_driver, ct.is_builtin, ct.created_at, ct.updated_at";
 
 fn normalize_scope(scope: Option<&str>, project_id: Option<Uuid>) -> AppResult<(String, Option<Uuid>)> {
     let s = scope
@@ -52,7 +67,6 @@ async fn require_project_credential_manage(
         return Ok(());
     };
     if has_global_perm(user, "credential.manage") {
-        // 仍校验项目是否存在
         let exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM projects WHERE id = $1")
             .bind(project_id)
             .fetch_optional(db)
@@ -69,6 +83,126 @@ async fn require_project_credential_manage(
         Err(AppError::Forbidden(format!(
             "missing permission to manage credentials for project {project_id}"
         )))
+    }
+}
+
+async fn require_credential_read_access(
+    db: &sqlx::PgPool,
+    auth: Option<&AuthUser>,
+    scope: &str,
+    project_id: Option<Uuid>,
+) -> AppResult<()> {
+    let Some(user) = auth else {
+        return Ok(());
+    };
+    if scope == "global" {
+        return require_global(Some(user), "credential.read");
+    }
+    if let Some(pid) = project_id {
+        if !has_global_perm(user, "credential.read") {
+            if let Some(allowed) = visible_project_ids(db, Some(user)).await? {
+                if !allowed.contains(&pid) {
+                    return Err(AppError::Forbidden("no access to this project credential".into()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn load_credential_type(db: &sqlx::PgPool, type_key: &str) -> AppResult<CredentialType> {
+    let sql = format!("SELECT {CREDENTIAL_TYPE_SELECT_COLS} FROM credential_types ct WHERE ct.type_key = $1");
+    sqlx::query_as::<_, CredentialType>(&sql)
+        .bind(type_key.trim())
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(|| AppError::Validation(format!("未知凭证类型 '{}'", type_key)))
+}
+
+async fn load_credential_type_map(
+    db: &sqlx::PgPool,
+    type_keys: &[String],
+) -> AppResult<HashMap<String, CredentialType>> {
+    let mut map = HashMap::new();
+    if type_keys.is_empty() {
+        return Ok(map);
+    }
+    let sql = format!("SELECT {CREDENTIAL_TYPE_SELECT_COLS} FROM credential_types ct WHERE ct.type_key = ANY($1)");
+    let rows = sqlx::query_as::<_, CredentialType>(&sql)
+        .bind(type_keys)
+        .fetch_all(db)
+        .await?;
+    for ct in rows {
+        map.insert(ct.type_key.clone(), ct);
+    }
+    Ok(map)
+}
+
+async fn enrich_git_token_data(
+    api_base: &str,
+    data: &mut serde_json::Value,
+    enc_key: Option<[u8; 32]>,
+) {
+    let provider = data
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("gitlab")
+        .to_ascii_lowercase();
+    data["provider"] = serde_json::Value::String(provider.clone());
+
+    if provider == "gitlab" {
+        let normalized = crate::handlers::git_host::normalize_gitlab_base_url(
+            data.get("base_url").and_then(|v| v.as_str()),
+        );
+        data["base_url"] = serde_json::Value::String(normalized);
+    }
+
+    let username_empty = data
+        .get("username")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .is_none();
+    if username_empty {
+        let default_user = match provider.as_str() {
+            "github" => Some("x-access-token"),
+            "gitee" | "gitlab" => Some("oauth2"),
+            _ => None,
+        };
+        if let Some(u) = default_user {
+            data["username"] = serde_json::Value::String(u.to_string());
+        }
+    }
+
+    let raw_token = data
+        .get("token")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let plain_token = match raw_token {
+        Some(t) if t.starts_with("enc:") => {
+            if let Some(key) = enc_key {
+                t.strip_prefix("enc:")
+                    .and_then(|cipher| sunmao_shared::crypto::decrypt(cipher, &key).ok())
+            } else {
+                None
+            }
+        }
+        other => other,
+    };
+
+    if let Some(token) = plain_token.filter(|t| !t.trim().is_empty()) {
+        let base_url = data
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        if let Some(url) =
+            crate::handlers::git_host::lookup_account_url(api_base, &provider, &token, base_url).await
+        {
+            data["account_url"] = serde_json::Value::String(url);
+        }
     }
 }
 
@@ -121,18 +255,55 @@ pub async fn list(
             qb.push(" AND c.project_id = ");
             qb.push_bind(pid);
         }
+        if let Some(ref cat) = query.category {
+            let trimmed = cat.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                qb.push(" AND ct.category = ");
+                qb.push_bind(trimmed);
+            }
+        }
+        if let Some(ref cap) = query.capability {
+            let trimmed = cap.trim().to_string();
+            if !trimmed.is_empty() {
+                qb.push(" AND ");
+                qb.push_bind(trimmed);
+                qb.push(" = ANY(ct.capabilities)");
+            }
+        }
+        if let Some(ref ct_filter) = query.cred_type {
+            let trimmed = ct_filter.trim().to_string();
+            if !trimmed.is_empty() {
+                qb.push(" AND c.cred_type = ");
+                qb.push_bind(trimmed);
+            }
+        }
+        if let Some(ref q) = query.q {
+            let trimmed = q.trim();
+            if !trimmed.is_empty() {
+                let pattern = format!("%{trimmed}%");
+                qb.push(" AND (c.name ILIKE ");
+                qb.push_bind(pattern.clone());
+                qb.push(" OR c.description ILIKE ");
+                qb.push_bind(pattern);
+                qb.push(")");
+            }
+        }
     };
 
-    let mut count_qb = sqlx::QueryBuilder::new("SELECT COUNT(*) FROM credentials c");
+    let mut count_qb = sqlx::QueryBuilder::new(
+        "SELECT COUNT(*) FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type",
+    );
     push_filters(&mut count_qb);
     let (total,): (i64,) = count_qb.build_query_as().fetch_one(&state.db).await?;
 
-    let mut qb = sqlx::QueryBuilder::new(
-        "SELECT c.id, c.name, c.cred_type, c.data, c.scope, c.project_id, c.created_at, p.name AS project_name \
-         FROM credentials c LEFT JOIN projects p ON p.id = c.project_id",
-    );
+    let mut qb = sqlx::QueryBuilder::new(format!(
+        "SELECT {CREDENTIAL_SELECT_COLS}, p.name AS project_name \
+         FROM credentials c \
+         JOIN credential_types ct ON ct.type_key = c.cred_type \
+         LEFT JOIN projects p ON p.id = c.project_id"
+    ));
     push_filters(&mut qb);
-    qb.push(" ORDER BY c.created_at DESC LIMIT ");
+    qb.push(" ORDER BY c.updated_at DESC, c.created_at DESC LIMIT ");
     qb.push_bind(query.limit());
     qb.push(" OFFSET ");
     qb.push_bind(query.offset());
@@ -142,39 +313,69 @@ pub async fn list(
             Uuid,
             String,
             String,
+            String,
+            serde_json::Value,
+            Vec<String>,
             serde_json::Value,
             String,
             Option<Uuid>,
-            chrono::DateTime<chrono::Utc>,
+            Option<DateTime<Utc>>,
+            Option<DateTime<Utc>>,
+            DateTime<Utc>,
+            DateTime<Utc>,
             Option<String>,
         )>()
         .fetch_all(&state.db)
         .await?;
 
+    let mut type_keys: HashSet<String> = HashSet::new();
     let mut project_names = Vec::with_capacity(raw_rows.len());
     let mut rows = Vec::with_capacity(raw_rows.len());
-    for (id, name, cred_type, data, scope, project_id, created_at, project_name) in raw_rows {
+    for (
+        id,
+        name,
+        cred_type,
+        description,
+        data,
+        secret_keys,
+        metadata,
+        scope,
+        project_id,
+        expires_at,
+        last_used_at,
+        created_at,
+        updated_at,
+        project_name,
+    ) in raw_rows
+    {
+        type_keys.insert(cred_type.clone());
         project_names.push(project_name);
         rows.push(Credential {
             id,
             name,
             cred_type,
+            description,
             data,
+            secret_keys,
+            metadata,
             scope,
             project_id,
+            expires_at,
+            last_used_at,
             created_at,
+            updated_at,
         });
     }
 
-    backfill_missing_account_urls(&state, &mut rows).await;
+    let type_key_vec: Vec<String> = type_keys.into_iter().collect();
+    let type_map = load_credential_type_map(&state.db, &type_key_vec).await?;
 
     let items = rows
         .into_iter()
         .zip(project_names)
         .map(|(c, pname)| {
-            let mut resp = CredentialResponse::from(c);
-            resp.project_name = pname;
-            resp
+            let ct = type_map.get(&c.cred_type);
+            CredentialResponse::from_credential_and_type(c, ct, pname)
         })
         .collect();
 
@@ -184,105 +385,6 @@ pub async fn list(
         page: query.page,
         page_size: query.limit(),
     }))
-}
-
-/// 为早期创建、尚未记录 `account_url` 的 GitHub/Gitee 凭证做一次懒回填（最多并发 5 条，单条超时 5s）。
-async fn backfill_missing_account_urls(state: &AppState, rows: &mut [Credential]) {
-    let cfg = state.current_config();
-    let enc_key = cfg.auth.resolved_encryption_key();
-    let api_base = cfg.gitee.api_base.clone();
-
-    let mut targets: Vec<(usize, Uuid, String, String)> = Vec::new();
-    for (idx, row) in rows.iter().enumerate() {
-        if targets.len() >= 5 {
-            break;
-        }
-        if !matches!(row.cred_type.as_str(), "github_token" | "gitee_token") {
-            continue;
-        }
-        let has_url = row
-            .data
-            .get("account_url")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .is_some();
-        if has_url {
-            continue;
-        }
-        let mut decrypted = row.data.clone();
-        if let Some(ref key) = enc_key {
-            if sunmao_shared::crypto::decrypt_sensitive_fields(&mut decrypted, key).is_err() {
-                continue;
-            }
-        }
-        if let Some(token) = decrypted
-            .get("token")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            targets.push((idx, row.id, row.cred_type.clone(), token.to_string()));
-        }
-    }
-
-    if targets.is_empty() {
-        return;
-    }
-
-    let results = futures_util::future::join_all(targets.into_iter().map(|(idx, id, orig_type, token)| {
-        let api_base = api_base.clone();
-        async move {
-            let effective_type = crate::handlers::gitee::effective_git_cred_type(&orig_type, &token).to_string();
-            let url = crate::handlers::gitee::lookup_account_url(&api_base, &effective_type, &token).await;
-            (idx, id, orig_type, effective_type, url)
-        }
-    }))
-    .await;
-
-    for (idx, id, orig_type, effective_type, url) in results {
-        let Some(url) = url else { continue };
-        let upgraded = effective_type != orig_type;
-        let persisted = if upgraded {
-            sqlx::query(
-                "UPDATE credentials
-                 SET cred_type = $2,
-                     data = jsonb_set(
-                         jsonb_set(data, '{account_url}', to_jsonb($3::text), true),
-                         '{username}',
-                         CASE
-                             WHEN NULLIF(BTRIM(COALESCE(data->>'username', '')), '') IS NULL
-                             THEN to_jsonb('x-access-token'::text)
-                             ELSE data->'username'
-                         END,
-                         true
-                     )
-                 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(&effective_type)
-            .bind(&url)
-            .execute(&state.db)
-            .await
-        } else {
-            sqlx::query(
-                "UPDATE credentials SET data = jsonb_set(data, '{account_url}', to_jsonb($2::text), true) WHERE id = $1",
-            )
-            .bind(id)
-            .bind(&url)
-            .execute(&state.db)
-            .await
-        };
-
-        if persisted.is_ok() {
-            if upgraded {
-                rows[idx].cred_type = effective_type;
-            }
-            if let Some(obj) = rows[idx].data.as_object_mut() {
-                obj.insert("account_url".to_string(), serde_json::Value::String(url));
-            }
-        }
-    }
 }
 
 /// POST /api/credentials
@@ -299,88 +401,63 @@ pub async fn create(
         require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
     }
 
-    if req.name.trim().is_empty() {
-        return Err(sunmao_shared::AppError::Validation("name is required".into()));
+    let name = req.name.trim();
+    if name.is_empty() {
+        return Err(AppError::Validation("name is required".into()));
     }
-    if req.cred_type.trim().is_empty() {
-        return Err(sunmao_shared::AppError::Validation("cred_type is required".into()));
+    let cred_type = req.cred_type.trim();
+    if cred_type.is_empty() {
+        return Err(AppError::Validation("cred_type is required".into()));
     }
 
-    // 加密敏感字段（如果配置了加密密钥）
-    let mut data = req.data.clone();
-    let mut cred_type = req.cred_type.trim().to_string();
+    let ctype = load_credential_type(&state.db, cred_type).await?;
+    let (mut data, secret_keys) = validate_and_prepare_credential_data(
+        &ctype,
+        &req.data,
+        req.secret_keys.as_deref(),
+        None,
+        None,
+    )?;
+
     let cfg = state.current_config();
-    if matches!(cred_type.as_str(), "github_token" | "gitee_token") {
-        let token = data
-            .get("token")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        if let Some(token) = token {
-            cred_type = crate::handlers::gitee::effective_git_cred_type(&cred_type, &token).to_string();
-            if let Some(url) = crate::handlers::gitee::lookup_account_url(
-                &cfg.gitee.api_base,
-                &cred_type,
-                &token,
-            )
-            .await
-            {
-                data["account_url"] = serde_json::Value::String(url);
-            }
-        }
+    let enc_key = cfg.auth.resolved_encryption_key();
+    if ctype.type_key == "git_token" {
+        enrich_git_token_data(&cfg.gitee.api_base, &mut data, enc_key).await;
     }
-    if cred_type == "github_token" {
-        let username = data
-            .get("username")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
-        if username.is_none() {
-            data["username"] = serde_json::Value::String("x-access-token".into());
-        }
+
+    if let Some(key) = enc_key {
+        sunmao_shared::crypto::encrypt_fields_by_keys(&mut data, &secret_keys, &key)
+            .map_err(|e| AppError::Internal(format!("encryption error: {}", e)))?;
     }
-    if let Some(key) = cfg.auth.resolved_encryption_key() {
-        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
-            .map_err(|e| sunmao_shared::AppError::Internal(format!("encryption error: {}", e)))?;
-        if cred_type == "kubeconfig" {
-            if let Some(obj) = data.as_object_mut() {
-                if let Some(plain) = obj.get("content").and_then(|v| v.as_str()).map(str::to_string) {
-                    if !plain.starts_with("enc:") {
-                        let encrypted = sunmao_shared::crypto::encrypt(&plain, &key).map_err(|e| {
-                            sunmao_shared::AppError::Internal(format!("encryption error: {}", e))
-                        })?;
-                        obj.insert(
-                            "content".to_string(),
-                            serde_json::Value::String(format!("enc:{}", encrypted)),
-                        );
-                    }
+
+    let description = req.description.as_deref().unwrap_or("").trim().to_string();
+    let sql = format!(
+        "INSERT INTO credentials (name, cred_type, description, data, secret_keys, scope, project_id, expires_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+         RETURNING id, name, cred_type, description, data, secret_keys, metadata, scope, project_id, expires_at, last_used_at, created_at, updated_at"
+    );
+    let credential = sqlx::query_as::<_, Credential>(&sql)
+        .bind(name)
+        .bind(&ctype.type_key)
+        .bind(&description)
+        .bind(&data)
+        .bind(&secret_keys)
+        .bind(&scope)
+        .bind(project_id)
+        .bind(req.expires_at)
+        .fetch_one(&state.db)
+        .await
+        .map_err(|e| {
+            if let Some(db_err) = e.as_database_error() {
+                if db_err.code().as_deref() == Some("23505") {
+                    return AppError::Conflict(format!(
+                        "credential name '{}' already exists in this scope",
+                        name
+                    ));
                 }
             }
-        }
-    }
-
-    let credential = sqlx::query_as::<_, Credential>(
-        r#"INSERT INTO credentials (name, cred_type, data, scope, project_id)
-           VALUES ($1, $2, $3, $4, $5)
-           RETURNING id, name, cred_type, data, scope, project_id, created_at"#
-    )
-    .bind(req.name.trim())
-    .bind(&cred_type)
-    .bind(&data)
-    .bind(&scope)
-    .bind(project_id)
-    .fetch_one(&state.db)
-    .await
-    .map_err(|e| {
-        if let Some(db_err) = e.as_database_error() {
-            if db_err.code().as_deref() == Some("23505") {
-                return sunmao_shared::AppError::Conflict(format!(
-                    "credential name '{}' already exists in this scope",
-                    req.name
-                ));
-            }
-        }
-        sunmao_shared::AppError::from(e)
-    })?;
+            AppError::from(e)
+        })?;
 
     let project_name: Option<String> = if let Some(pid) = credential.project_id {
         sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
@@ -391,8 +468,10 @@ pub async fn create(
         None
     };
 
-    // 审计日志
-    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
     log_audit_full(
         &state,
         "create_credential",
@@ -400,13 +479,204 @@ pub async fn create(
         Some(&credential.id.to_string()),
         &username,
         "",
-        serde_json::json!({ "name": credential.name, "scope": credential.scope, "project_id": credential.project_id }),
+        serde_json::json!({
+            "name": credential.name,
+            "cred_type": credential.cred_type,
+            "scope": credential.scope,
+            "project_id": credential.project_id
+        }),
     )
     .await;
 
-    let mut resp = CredentialResponse::from(credential);
-    resp.project_name = project_name;
-    Ok((StatusCode::CREATED, Json(resp)))
+    Ok((
+        StatusCode::CREATED,
+        Json(CredentialResponse::from_credential_and_type(
+            credential,
+            Some(&ctype),
+            project_name,
+        )),
+    ))
+}
+
+/// PUT /api/credentials/{id} （编辑/密钥轮换：敏感字段留空保留原密文）
+pub async fn update(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
+    Json(req): Json<UpdateCredentialRequest>,
+) -> AppResult<Json<CredentialResponse>> {
+    let existing: Option<Credential> = sqlx::query_as(
+        "SELECT id, name, cred_type, description, data, secret_keys, metadata, scope, project_id, expires_at, last_used_at, created_at, updated_at \
+         FROM credentials WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some(existing) = existing else {
+        return Err(AppError::NotFound(format!("credential {id} not found")));
+    };
+
+    // 原所属权校验
+    if existing.scope == "global" {
+        require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+    } else if let Some(pid) = existing.project_id {
+        require_project_credential_manage(&state.db, auth.as_ref().map(|e| &e.0), pid).await?;
+    }
+
+    // 若调整了 scope，需要全局权限并检查执行环境引用
+    let (new_scope, new_project_id) = if req.scope.is_some() || req.project_id.is_some() {
+        require_global(auth.as_ref().map(|e| &e.0), "credential.manage")?;
+        let target_scope = req.scope.as_deref().unwrap_or(&existing.scope);
+        let target_pid = if target_scope.eq_ignore_ascii_case("global") {
+            None
+        } else {
+            req.project_id.or(existing.project_id)
+        };
+        let (ns, npid) = normalize_scope(Some(target_scope), target_pid)?;
+        if existing.scope == "global" && ns == "project" {
+            let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
+            if !refs.is_empty() {
+                return Err(AppError::Conflict(format!(
+                    "该凭证正被执行环境（{}）引用，无法降级为项目私有",
+                    refs.join("、")
+                )));
+            }
+        }
+        (ns, npid)
+    } else {
+        (existing.scope.clone(), existing.project_id)
+    };
+
+    let ctype = load_credential_type(&state.db, &existing.cred_type).await?;
+    let cfg = state.current_config();
+    let enc_key = cfg.auth.resolved_encryption_key();
+
+    let (mut new_data, new_secret_keys, rotated_keys) = if let Some(ref raw_data) = req.data {
+        let (mut prepared, sec_keys) = validate_and_prepare_credential_data(
+            &ctype,
+            raw_data,
+            req.secret_keys.as_deref(),
+            Some(&existing.data),
+            Some(&existing.secret_keys),
+        )?;
+        let rotated: Vec<String> = sec_keys
+            .iter()
+            .filter(|k| {
+                raw_data
+                    .get(*k)
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty())
+            })
+            .cloned()
+            .collect();
+        if ctype.type_key == "git_token" {
+            enrich_git_token_data(&cfg.gitee.api_base, &mut prepared, enc_key).await;
+        }
+        if let Some(key) = enc_key {
+            sunmao_shared::crypto::encrypt_fields_by_keys(&mut prepared, &sec_keys, &key)
+                .map_err(|e| AppError::Internal(format!("encryption error: {}", e)))?;
+        }
+        (prepared, sec_keys, rotated)
+    } else {
+        (existing.data.clone(), existing.secret_keys.clone(), Vec::new())
+    };
+
+    // 若仅更新 secret_keys 未重传 data，则同步更新 secret_keys 清单并加密新标密字段
+    let new_secret_keys = if req.data.is_none() {
+        if let Some(ref req_secs) = req.secret_keys {
+            let mut filtered: Vec<String> = if let Some(obj) = new_data.as_object() {
+                req_secs
+                    .iter()
+                    .map(|k| k.trim().to_string())
+                    .filter(|k| !k.is_empty() && obj.contains_key(k))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            filtered.sort();
+            filtered.dedup();
+            if let Some(key) = enc_key {
+                sunmao_shared::crypto::encrypt_fields_by_keys(&mut new_data, &filtered, &key)
+                    .map_err(|e| AppError::Internal(format!("encryption error: {}", e)))?;
+            }
+            filtered
+        } else {
+            new_secret_keys
+        }
+    } else {
+        new_secret_keys
+    };
+
+    let new_description = req
+        .description
+        .map(|d| d.trim().to_string())
+        .unwrap_or(existing.description);
+    let new_expires_at = if req.clear_expires_at {
+        None
+    } else {
+        req.expires_at.or(existing.expires_at)
+    };
+
+    let updated = sqlx::query_as::<_, Credential>(
+        "UPDATE credentials \
+         SET description = $2, data = $3, secret_keys = $4, scope = $5, project_id = $6, \
+             expires_at = $7, updated_at = now() \
+         WHERE id = $1 \
+         RETURNING id, name, cred_type, description, data, secret_keys, metadata, scope, project_id, expires_at, last_used_at, created_at, updated_at",
+    )
+    .bind(id)
+    .bind(&new_description)
+    .bind(&new_data)
+    .bind(&new_secret_keys)
+    .bind(&new_scope)
+    .bind(new_project_id)
+    .bind(new_expires_at)
+    .fetch_one(&state.db)
+    .await
+    .map_err(|e| {
+        if let Some(db_err) = e.as_database_error() {
+            if db_err.code().as_deref() == Some("23505") {
+                return AppError::Conflict("target scope already has a credential with the same name".into());
+            }
+        }
+        AppError::from(e)
+    })?;
+
+    let project_name: Option<String> = if let Some(pid) = updated.project_id {
+        sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
+            .bind(pid)
+            .fetch_optional(&state.db)
+            .await?
+    } else {
+        None
+    };
+
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
+    log_audit_full(
+        &state,
+        "update_credential",
+        "credential",
+        Some(&updated.id.to_string()),
+        &username,
+        "",
+        serde_json::json!({
+            "name": updated.name,
+            "scope": updated.scope,
+            "rotated_keys": rotated_keys
+        }),
+    )
+    .await;
+
+    Ok(Json(CredentialResponse::from_credential_and_type(
+        updated,
+        Some(&ctype),
+        project_name,
+    )))
 }
 
 /// PUT /api/credentials/:id/scope
@@ -442,9 +712,9 @@ pub async fn update_scope(
 
     let credential = sqlx::query_as::<_, Credential>(
         r#"UPDATE credentials
-           SET scope = $2, project_id = $3
+           SET scope = $2, project_id = $3, updated_at = now()
            WHERE id = $1
-           RETURNING id, name, cred_type, data, scope, project_id, created_at"#,
+           RETURNING id, name, cred_type, description, data, secret_keys, metadata, scope, project_id, expires_at, last_used_at, created_at, updated_at"#,
     )
     .bind(id)
     .bind(&scope)
@@ -461,6 +731,7 @@ pub async fn update_scope(
     })?
     .ok_or_else(|| AppError::NotFound(format!("credential {} not found", id)))?;
 
+    let ctype = load_credential_type(&state.db, &credential.cred_type).await.ok();
     let project_name: Option<String> = if let Some(pid) = credential.project_id {
         sqlx::query_scalar("SELECT name FROM projects WHERE id = $1")
             .bind(pid)
@@ -470,7 +741,10 @@ pub async fn update_scope(
         None
     };
 
-    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
     log_audit_full(
         &state,
         "update_credential_scope",
@@ -482,9 +756,223 @@ pub async fn update_scope(
     )
     .await;
 
-    let mut resp = CredentialResponse::from(credential);
-    resp.project_name = project_name;
-    Ok(Json(resp))
+    Ok(Json(CredentialResponse::from_credential_and_type(
+        credential,
+        ctype.as_ref(),
+        project_name,
+    )))
+}
+
+/// GET /api/credentials/{id}/references
+pub async fn references(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<CredentialReferencesResponse>> {
+    let row: Option<(String, String, Option<Uuid>)> =
+        sqlx::query_as("SELECT name, scope, project_id FROM credentials WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+
+    let Some((cred_name, scope, project_id)) = row else {
+        return Err(AppError::NotFound(format!("credential {id} not found")));
+    };
+    require_credential_read_access(&state.db, auth.as_ref().map(|e| &e.0), &scope, project_id).await?;
+
+    let project_rows: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, name FROM projects WHERE credential_id = $1 ORDER BY name")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
+    let projects = project_rows
+        .into_iter()
+        .map(|(pid, pname)| CredentialRefItem { id: pid, name: pname })
+        .collect();
+
+    let env_rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT DISTINCT e.id, e.name \
+         FROM execution_environments e \
+         LEFT JOIN execution_environment_registries r ON r.environment_id = e.id \
+         WHERE e.credential_id = $1 OR e.default_registry_credential_id = $1 OR r.credential_id = $1 \
+         ORDER BY e.name",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    let execution_environments = env_rows
+        .into_iter()
+        .map(|(eid, ename)| CredentialRefItem { id: eid, name: ename })
+        .collect();
+
+    let pipeline_rows: Vec<(Uuid, String, Uuid, String, serde_json::Value)> = if let Some(pid) = project_id {
+        sqlx::query_as(
+            "SELECT pl.id, pl.name, p.id, p.name, pl.definition \
+             FROM pipelines pl JOIN projects p ON p.id = pl.project_id \
+             WHERE pl.project_id = $1 ORDER BY pl.name",
+        )
+        .bind(pid)
+        .fetch_all(&state.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT pl.id, pl.name, p.id, p.name, pl.definition \
+             FROM pipelines pl JOIN projects p ON p.id = pl.project_id \
+             ORDER BY p.name, pl.name",
+        )
+        .fetch_all(&state.db)
+        .await?
+    };
+
+    let mut pipelines = Vec::new();
+    for (pl_id, pl_name, pid, pname, def_json) in pipeline_rows {
+        if let Ok(def) = PipelineDef::from_json(&def_json) {
+            if def.referenced_credential_names().iter().any(|n| n == &cred_name) {
+                pipelines.push(CredentialPipelineRefItem {
+                    id: pl_id,
+                    name: pl_name,
+                    project_id: pid,
+                    project_name: pname,
+                });
+            }
+        }
+    }
+
+    Ok(Json(CredentialReferencesResponse {
+        credential_id: id,
+        credential_name: cred_name,
+        projects,
+        execution_environments,
+        pipelines,
+    }))
+}
+
+/// POST /api/credentials/{id}/test （统一连通性测试，按类型 test_driver 自动分发）
+pub async fn test_existing(
+    State(state): State<AppState>,
+    auth: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+    claims: Option<Extension<Claims>>,
+    body: Option<Json<TestCredentialRequest>>,
+) -> AppResult<Json<TestCredentialResponse>> {
+    let row: Option<(String, String, serde_json::Value, String, Option<Uuid>, Option<String>)> =
+        sqlx::query_as(
+            "SELECT c.name, c.cred_type, c.data, c.scope, c.project_id, ct.test_driver \
+             FROM credentials c JOIN credential_types ct ON ct.type_key = c.cred_type \
+             WHERE c.id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&state.db)
+        .await?;
+
+    let Some((cred_name, _cred_type, mut data, scope, project_id, test_driver)) = row else {
+        return Err(AppError::NotFound(format!("credential {id} not found")));
+    };
+    require_credential_read_access(&state.db, auth.as_ref().map(|e| &e.0), &scope, project_id).await?;
+
+    if let Some(key) = state
+        .current_config()
+        .auth
+        .resolved_encryption_key()
+        .or_else(sunmao_shared::crypto::load_encryption_key)
+    {
+        sunmao_shared::crypto::decrypt_sensitive_fields(&mut data, &key)
+            .map_err(|e| AppError::Internal(format!("Failed to decrypt credential: {e}")))?;
+    }
+
+    let req = body.map(|b| b.0).unwrap_or_default();
+    let res = match test_driver.as_deref() {
+        Some("git_host") => {
+            crate::handlers::git_host::test_git_token_data(
+                &state,
+                Some(id),
+                &data,
+                req.repo_url.as_deref(),
+            )
+            .await?
+        }
+        Some("registry") => {
+            let started = std::time::Instant::now();
+            let r = crate::handlers::registry_probe::probe_registry_data(&cred_name, &data).await?;
+            TestCredentialResponse {
+                ok: r.ok,
+                message: r.message,
+                driver: "registry".into(),
+                details: None,
+                login: None,
+                name: None,
+                account_url: None,
+                registry: r.registry,
+                status_code: r.status_code,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+            }
+        }
+        _ => {
+            return Err(AppError::Validation(format!(
+                "凭证 '{}' 所属类型不支持在线连通性测试",
+                cred_name
+            )));
+        }
+    };
+
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
+    log_audit_full(
+        &state,
+        "test_credential",
+        "credential",
+        Some(&id.to_string()),
+        &username,
+        "",
+        serde_json::json!({ "ok": res.ok, "driver": res.driver, "status_code": res.status_code }),
+    )
+    .await;
+
+    Ok(Json(res))
+}
+
+/// POST /api/credentials/test-draft （未保存表单草稿连通性测试）
+pub async fn test_draft(
+    State(state): State<AppState>,
+    Json(req): Json<TestDraftCredentialRequest>,
+) -> AppResult<Json<TestCredentialResponse>> {
+    let ctype = load_credential_type(&state.db, &req.cred_type).await?;
+    let res = match ctype.test_driver.as_deref() {
+        Some("git_host") => {
+            crate::handlers::git_host::test_git_token_data(
+                &state,
+                None,
+                &req.data,
+                req.repo_url.as_deref(),
+            )
+            .await?
+        }
+        Some("registry") => {
+            let started = std::time::Instant::now();
+            let r = crate::handlers::registry_probe::probe_registry_data("draft", &req.data).await?;
+            TestCredentialResponse {
+                ok: r.ok,
+                message: r.message,
+                driver: "registry".into(),
+                details: None,
+                login: None,
+                name: None,
+                account_url: None,
+                registry: r.registry,
+                status_code: r.status_code,
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+            }
+        }
+        _ => {
+            return Err(AppError::Validation(format!(
+                "凭证类型 '{}' 不支持在线连通性测试",
+                ctype.type_key
+            )));
+        }
+    };
+    Ok(Json(res))
 }
 
 /// DELETE /api/credentials/:id
@@ -501,7 +989,7 @@ pub async fn remove(
             .await?;
 
     let Some((scope, project_id)) = existing else {
-        return Err(sunmao_shared::AppError::NotFound(format!("credential {} not found", id)));
+        return Err(AppError::NotFound(format!("credential {} not found", id)));
     };
 
     if scope == "global" {
@@ -512,7 +1000,7 @@ pub async fn remove(
 
     let refs = crate::handlers::registry_probe::find_referencing_environments(&state.db, id).await?;
     if !refs.is_empty() {
-        return Err(sunmao_shared::AppError::Conflict(format!(
+        return Err(AppError::Conflict(format!(
             "该凭证正被执行环境（{}）引用，无法删除",
             refs.join("、")
         )));
@@ -525,20 +1013,22 @@ pub async fn remove(
         .map_err(|e| {
             if let Some(db_err) = e.as_database_error() {
                 if db_err.code().as_deref() == Some("23503") {
-                    return sunmao_shared::AppError::Conflict(
+                    return AppError::Conflict(
                         "该凭证正在被执行环境或其他资源引用，无法删除".into(),
                     );
                 }
             }
-            sunmao_shared::AppError::from(e)
+            AppError::from(e)
         })?;
 
     if result.rows_affected() == 0 {
-        return Err(sunmao_shared::AppError::NotFound(format!("credential {} not found", id)));
+        return Err(AppError::NotFound(format!("credential {} not found", id)));
     }
 
-    // 审计日志
-    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
     log_audit(&state, "delete_credential", "credential", Some(&id.to_string()), &username).await;
 
     Ok(StatusCode::NO_CONTENT)
@@ -661,6 +1151,7 @@ pub async fn generate_ssh_key(
         return Err(AppError::Validation("name is required".into()));
     }
 
+    let ctype = load_credential_type(&state.db, "ssh_key").await?;
     let comment = sanitize_ssh_comment(req.comment.as_deref().unwrap_or(""), name);
     let (private_key, public_key) = generate_ed25519_keypair(&comment).await?;
 
@@ -668,19 +1159,21 @@ pub async fn generate_ssh_key(
         "private_key": private_key,
         "public_key": public_key,
     });
+    let secret_keys = vec!["private_key".to_string(), "passphrase".to_string()];
     let cfg = state.current_config();
     if let Some(key) = cfg.auth.resolved_encryption_key() {
-        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &key)
+        sunmao_shared::crypto::encrypt_fields_by_keys(&mut data, &secret_keys, &key)
             .map_err(|e| AppError::Internal(format!("encryption error: {e}")))?;
     }
 
     let credential = sqlx::query_as::<_, Credential>(
-        r#"INSERT INTO credentials (name, cred_type, data, scope, project_id)
-           VALUES ($1, 'ssh_key', $2, $3, $4)
-           RETURNING id, name, cred_type, data, scope, project_id, created_at"#,
+        r#"INSERT INTO credentials (name, cred_type, description, data, secret_keys, scope, project_id)
+           VALUES ($1, 'ssh_key', '', $2, $3, $4, $5)
+           RETURNING id, name, cred_type, description, data, secret_keys, metadata, scope, project_id, expires_at, last_used_at, created_at, updated_at"#,
     )
     .bind(name)
     .bind(&data)
+    .bind(&secret_keys)
     .bind(&scope)
     .bind(project_id)
     .fetch_one(&state.db)
@@ -705,7 +1198,10 @@ pub async fn generate_ssh_key(
         None
     };
 
-    let username = claims.as_ref().map(|c| c.sub.clone()).unwrap_or_else(|| "system".to_string());
+    let username = claims
+        .as_ref()
+        .map(|c| c.sub.clone())
+        .unwrap_or_else(|| "system".to_string());
     log_audit_full(
         &state,
         "generate_ssh_key_credential",
@@ -718,8 +1214,7 @@ pub async fn generate_ssh_key(
     .await;
 
     let install_command = build_ssh_install_command(&public_key);
-    let mut resp = CredentialResponse::from(credential);
-    resp.project_name = project_name;
+    let resp = CredentialResponse::from_credential_and_type(credential, Some(&ctype), project_name);
 
     Ok((
         StatusCode::CREATED,
@@ -771,18 +1266,26 @@ mod tests {
             "private_key": priv_key,
             "public_key": pub_key,
         });
-        sunmao_shared::crypto::encrypt_sensitive_fields(&mut data, &enc_key).unwrap();
+        let secret_keys = vec!["private_key".to_string(), "passphrase".to_string()];
+        sunmao_shared::crypto::encrypt_fields_by_keys(&mut data, &secret_keys, &enc_key).unwrap();
         assert!(data["private_key"].as_str().unwrap().starts_with("enc:"));
         assert_eq!(data["public_key"].as_str().unwrap(), pub_key);
 
+        let now = Utc::now();
         let cred = Credential {
             id: Uuid::new_v4(),
             name: "edge-ssh".to_string(),
             cred_type: "ssh_key".to_string(),
+            description: String::new(),
             data,
+            secret_keys,
+            metadata: serde_json::json!({}),
             scope: "global".to_string(),
             project_id: None,
-            created_at: chrono::Utc::now(),
+            expires_at: None,
+            last_used_at: None,
+            created_at: now,
+            updated_at: now,
         };
         let resp = CredentialResponse::from(cred);
         assert_eq!(resp.public_key.as_deref(), Some(pub_key.as_str()));

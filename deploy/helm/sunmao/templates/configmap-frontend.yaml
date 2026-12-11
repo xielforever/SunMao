@@ -31,8 +31,14 @@ data:
             try_files $uri =404;
         }
 
+        # 禁止浏览器缓存入口 index.html，确保发版后立即加载新版本静态资源
+        location = /index.html {
+            add_header Cache-Control "no-cache, no-store, must-revalidate";
+        }
+
         # SPA fallback — 仅在不匹配上述静态规则时生效
         location / {
+            add_header Cache-Control "no-cache";
             try_files $uri $uri/ /index.html;
         }
 

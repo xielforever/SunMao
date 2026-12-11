@@ -158,14 +158,6 @@ const PipelineEditor: React.FC = () => {
   });
 
   const envOptions = [
-    {
-      label: '内置档位',
-      options: [
-        { value: 'kubernetes', label: 'kubernetes（当前 K8s 集群）' },
-        { value: 'local_docker', label: 'local_docker（本机 Docker）' },
-        { value: 'host', label: 'host（宿主机直跑）' },
-      ],
-    },
     ...(registeredClusters && registeredClusters.length > 0
       ? [
           {
@@ -178,6 +170,7 @@ const PipelineEditor: React.FC = () => {
                   <Space size={6}>
                     <span>{e.name}</span>
                     <Tag style={{ margin: 0, fontSize: 11 }}>{e.kind}</Tag>
+                    {e.is_default && <Tag color="blue" style={{ margin: 0, fontSize: 11 }}>默认</Tag>}
                     {e.last_test_ok === true && <Tag color="green" style={{ margin: 0, fontSize: 11 }}>连通</Tag>}
                     {e.last_test_ok === false && <Tag color="red" style={{ margin: 0, fontSize: 11 }}>异常</Tag>}
                   </Space>
@@ -186,6 +179,12 @@ const PipelineEditor: React.FC = () => {
           },
         ]
       : []),
+    {
+      label: '其他模式',
+      options: [
+        { value: 'host', label: 'host（控制面宿主机直跑，调试用）' },
+      ],
+    },
   ];
 
   const saveTemplateMut = useMutation({

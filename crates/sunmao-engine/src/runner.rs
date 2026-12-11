@@ -1447,43 +1447,7 @@ impl PipelineRunner {
                     node_name,
                 };
 
-                let kaniko_result = steps::kaniko_build::execute(kube, &params, log).await;
-                let named_cluster = requested.is_some() || ext_cred_id.is_some();
-                if kaniko_result.is_ok() || !capabilities.local_docker || named_cluster {
-                    return kaniko_result;
-                }
-                log.append("[docker] kubernetes build failed, falling back to local docker\n");
-                    let fallback = crate::clients::docker::RuntimeChoice::LocalDocker;
-                    let fallback_auth = self
-                        .load_docker_auth_context(build_id, project_id, masker, &fallback)
-                        .await?;
-                    let dockerfile_path = if std::path::Path::new(&dockerfile).is_absolute() {
-                        dockerfile.clone()
-                    } else {
-                        format!("{work_dir}/{dockerfile}")
-                    };
-                    let context_path = if std::path::Path::new(&context).is_absolute() {
-                        context.clone()
-                    } else {
-                        format!("{work_dir}/{context}")
-                    };
-                    let (build, push) = crate::clients::docker::plan_image_build(
-                        &fallback,
-                        &dockerfile_path,
-                        &context_path,
-                        &effective_dest,
-                    )
-                    .map_err(|err| anyhow::anyhow!(err))?;
-                    let built = crate::clients::docker::run_planned(&build, fallback_auth.as_ref(), log).await?;
-                    finish_shell_output(built, "docker build", log)?;
-                    if let Some((reg_host, username, password)) = dest_res.auth {
-                        let login = crate::clients::docker::plan_docker_login(&fallback, &reg_host, &username)
-                            .map_err(|err| anyhow::anyhow!(err))?;
-                        let logged = crate::clients::docker::run_with_secret_stdin(&login, fallback_auth.as_ref(), &password, log).await?;
-                        finish_shell_output(logged, "docker login", log)?;
-                    }
-                    let pushed = crate::clients::docker::run_planned(&push, fallback_auth.as_ref(), log).await?;
-                    return finish_shell_output(pushed, "docker push", log);
+                return steps::kaniko_build::execute(kube, &params, log).await;
             }
             StepDef::RenderTemplate { name: _, template, output, vars, .. } => {
                 let work_dir = format!("{}/{}", self.executor_config.work_dir, build_id);
@@ -2231,28 +2195,6 @@ impl PipelineRunner {
                             "Failed to cleanup ephemeral shell registry secret"
                         );
                     }
-                }
-                let named_cluster = requested.is_some() || ext_cred_id.is_some();
-                if kube_result.is_err() && capabilities.local_docker && !named_cluster {
-                    log.append("[shell] kubernetes failed, falling back to local docker\n");
-                    let fallback = crate::clients::docker::RuntimeChoice::LocalDocker;
-                    let fallback_auth = self
-                        .load_docker_auth_context(build_id, project_id, masker, &fallback)
-                        .await?;
-                    let ready_image = self
-                        .ensure_docker_image_ready(&fallback, fallback_auth.as_ref(), &img_res, log)
-                        .await?;
-                    return execute_local_docker_shell_with_secrets(
-                        &fallback,
-                        fallback_auth.as_ref(),
-                        &ready_image,
-                        &script,
-                        workspace_host_path.as_deref(),
-                        &resolved_shell,
-                        "local docker",
-                        log,
-                    )
-                    .await;
                 }
                 kube_result?;
                 Ok(None)

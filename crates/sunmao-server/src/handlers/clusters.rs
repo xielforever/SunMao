@@ -156,62 +156,6 @@ fn row_to_response(
     }
 }
 
-/// 当 SunMao 运行在 Kubernetes 集群内时，幂等注册一条 `in_cluster_kubernetes` 一等公民记录。
-pub async fn ensure_in_cluster_bootstrap(db: &sqlx::PgPool, build_namespace: &str) -> AppResult<()> {
-    let existing: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM container_clusters WHERE kind = 'in_cluster_kubernetes' LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await?;
-    if existing.is_some() {
-        return Ok(());
-    }
-
-    let has_k8s_default: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM container_clusters \
-         WHERE is_default AND kind IN ('kubernetes', 'in_cluster_kubernetes') AND 'build_runner' = ANY(roles))",
-    )
-    .fetch_one(db)
-    .await?;
-
-    let ns = if build_namespace.trim().is_empty() {
-        "sunmao-builds"
-    } else {
-        build_namespace.trim()
-    };
-
-    let candidate_name = {
-        let taken: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM container_clusters WHERE name = 'in-cluster')",
-        )
-        .fetch_one(db)
-        .await?;
-        if taken {
-            format!("in-cluster-{}", &Uuid::new_v4().to_string()[..6])
-        } else {
-            "in-cluster".to_string()
-        }
-    };
-
-    sqlx::query(
-        "INSERT INTO container_clusters \
-         (name, kind, description, auth_mode, runtime_adapter, roles, env_tag, \
-          scope, workspace_mode, k8s_namespace, enabled, is_default) \
-         VALUES ($1, 'in_cluster_kubernetes', $2, 'service_account', 'auto', \
-                 ARRAY['build_runner', 'deploy_target']::TEXT[], 'default', 'global', \
-                 'local_hostpath', $3, true, $4) \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(&candidate_name)
-    .bind("SunMao 控制面所在宿主 Kubernetes 集群（自动注册）")
-    .bind(ns)
-    .bind(!has_k8s_default)
-    .execute(db)
-    .await?;
-
-    Ok(())
-}
-
 fn normalize_scope(raw_scope: Option<&str>, project_id: Option<Uuid>) -> AppResult<(String, Option<Uuid>)> {
     let scope = raw_scope
         .map(str::trim)
@@ -504,30 +448,37 @@ pub async fn capabilities(
     )
     .fetch_one(&state.db)
     .await?;
+    let default_build_cluster: Option<(String, String)> = sqlx::query_as(
+        "SELECT name, kind FROM container_clusters \
+         WHERE enabled = true AND is_default = true AND 'build_runner' = ANY(roles) \
+         ORDER BY (kind = 'in_cluster_kubernetes') DESC, updated_at DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await?;
 
-    let (effective_default, desc) = if k8s_ok {
-        (
-            "in_cluster_kubernetes",
-            "当前 SunMao 运行在 Kubernetes 集群中；流水线留空构建集群时默认调度至本集群 Pod。",
-        )
-    } else if local_docker {
-        (
-            "docker_host",
-            "当前宿主检测到可用本地 Docker；流水线留空构建集群时默认使用本机 Docker。",
-        )
-    } else {
-        (
-            "host",
-            "控制面未处于 K8s 集群且无可用本地 Docker；建议登记容器集群或以宿主机进程模式运行。",
-        )
+    let (effective_default, desc) = match default_build_cluster {
+        Some((name, kind)) => (
+            kind.clone(),
+            format!("当前默认构建集群：「{name}」（{kind}）；流水线留空 build_cluster 时将调度至此集群。"),
+        ),
+        None => {
+            let hint = if k8s_ok {
+                "当前控制面运行在 K8s 集群内，尚未登记默认构建集群；请点击「登记当前宿主集群」或手动登记并设为默认。"
+            } else if local_docker {
+                "当前控制面检测到可用本机 Docker，尚未登记默认构建集群；请在「登记集群」中完成登记并设为默认。"
+            } else {
+                "尚未登记默认构建集群；请先前往「登记集群」登记容器集群并设为默认构建集群。"
+            };
+            ("none".to_string(), hint.to_string())
+        }
     };
 
     Ok(Json(ClusterCapabilitiesResponse {
         kubernetes: k8s_ok,
         local_docker,
         has_in_cluster_record,
-        effective_default: effective_default.to_string(),
-        default_tier_description: desc.to_string(),
+        effective_default,
+        default_tier_description: desc,
     }))
 }
 
@@ -657,6 +608,23 @@ pub async fn create(
         return Err(AppError::Validation("name is required".into()));
     }
     let kind = req.kind.trim().to_ascii_lowercase();
+    if kind == "in_cluster_kubernetes" {
+        if KubeClient::new().await.is_err() {
+            return Err(AppError::Validation(
+                "当前控制面未运行在 Kubernetes 集群内（无法读取 ServiceAccount 凭据），不可登记本集群 K8s".into(),
+            ));
+        }
+        let exists_in_cluster: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM container_clusters WHERE kind = 'in_cluster_kubernetes')",
+        )
+        .fetch_one(&state.db)
+        .await?;
+        if exists_in_cluster {
+            return Err(AppError::Conflict(
+                "当前宿主 Kubernetes 集群已登记，请直接编辑现有记录或删除后重新登记".into(),
+            ));
+        }
+    }
     let roles = normalize_roles(&req.roles)?;
     let (scope, project_id) = normalize_scope(Some(&req.scope), req.project_id)?;
     let allowed_namespaces = normalize_allowed_namespaces(&req.allowed_namespaces);
@@ -2273,21 +2241,15 @@ pub async fn remove(
 ) -> AppResult<StatusCode> {
     require_global(auth.as_ref().map(|e| &e.0), "cluster.manage")?;
 
-    let existing: Option<(String, String)> =
-        sqlx::query_as("SELECT name, kind FROM container_clusters WHERE id = $1")
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM container_clusters WHERE id = $1")
             .bind(id)
             .fetch_optional(&state.db)
             .await?;
 
-    let Some((cluster_name, kind)) = existing else {
+    let Some((cluster_name,)) = existing else {
         return Err(AppError::NotFound(format!("container_cluster {id} not found")));
     };
-
-    if kind == "in_cluster_kubernetes" {
-        return Err(AppError::Conflict(
-            "本集群内建记录 (in_cluster_kubernetes) 不允许删除，如需停用可将其 enabled 设为 false".into(),
-        ));
-    }
 
     if !query.force {
         let refs = collect_cluster_pipeline_references(&state.db, &cluster_name).await?;

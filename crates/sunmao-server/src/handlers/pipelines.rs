@@ -15,8 +15,7 @@ use crate::middleware::audit::log_audit;
 use crate::middleware::auth::{AuthUser, Claims};
 use crate::middleware::rbac::{require_pipeline, require_project};
 use sunmao_engine::clients::docker::{
-    analyze_pipeline_images, normalize_target_platform, ImageDependencyKind, ImageProfilePlan,
-    RegistryBindingPlan,
+    analyze_pipeline_images, ImageDependencyKind, ImageProfilePlan, RegistryBindingPlan,
 };
 use sunmao_shared::dto::{
     ClusterRegistryBindingInput, CreatePipelineRequest, LastBuildSummary, ListResponse,
@@ -600,36 +599,17 @@ async fn analyze_pipeline_for_validate(
                     pull_policy: profile_plan.pull_policy.as_str().to_string(),
                 });
             }
-            "local_docker" => {
-                env_summary = Some(PipelineValidateEnvSummary {
-                    id: None,
-                    name: "local_docker".to_string(),
-                    kind: "docker_host".to_string(),
-                    is_default: false,
-                    enabled: true,
-                    last_test_ok: None,
-                    target_platform: Some(normalize_target_platform(std::env::consts::ARCH)),
-                    image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
-                    pull_policy: profile_plan.pull_policy.as_str().to_string(),
-                });
-            }
-            "kubernetes" => {
-                env_summary = Some(PipelineValidateEnvSummary {
-                    id: None,
-                    name: "kubernetes".to_string(),
-                    kind: "in_cluster_kubernetes".to_string(),
-                    is_default: false,
-                    enabled: true,
-                    last_test_ok: None,
-                    target_platform: None,
-                    image_auth_policy: profile_plan.image_auth_policy.as_str().to_string(),
-                    pull_policy: profile_plan.pull_policy.as_str().to_string(),
-                });
-            }
             other => {
-                push_warn(format!("流水线指定的构建集群「{other}」未在平台登记"));
+                push_warn(format!(
+                    "流水线指定的构建集群「{other}」未在平台登记，请先前往「容器集群」完成登记"
+                ));
             }
         }
+    } else {
+        push_warn(
+            "尚未在「容器集群」中登记并设置默认构建集群（build_runner），触发构建前请先登记并设为默认"
+                .to_string(),
+        );
     }
 
     let toolchain_row: Option<serde_json::Value> = sqlx::query_scalar(

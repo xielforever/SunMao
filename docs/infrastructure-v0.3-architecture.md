@@ -185,12 +185,12 @@ CREATE TABLE IF NOT EXISTS platform_settings (
      - `docker_host` 必须为 `None`；
      - `k8s_namespace` 可选（留空时回退有效工具链基线的 `build_namespace`）；
      - 若库中已存在一条 `in_cluster_kubernetes`，重复创建返回 `409 Conflict`。
-2. **启动自动纳管（Self-Bootstrap）**：
-   - `sunmao-server` 启动并在执行完迁移与初始化 `KubeClient::new()` 后，若检测到当前运行在 Kubernetes 集群内且 `execution_environments` 中尚无 `kind = 'in_cluster_kubernetes'` 记录：
-     - 自动插入默认条目 `name = 'in-cluster'`、`kind = 'in_cluster_kubernetes'`、`auth_mode = 'service_account'`、`k8s_namespace = <executor.build_namespace>`；若当前 `k8s` 档尚无其他 `is_default = true` 环境，则同步设 `is_default = true`。
-     - 运维首次打开「执行环境」即可直接看到本集群条目，直接绑定 Harbor 仓、配置 `registry_mirrors` 并运行预检。
-3. **`select_runtime` 与 `load_env_image_context` 跨档误捞修复**：
-   - `crates/sunmao-plan/src/lib.rs` 中 `EnvKind` 增加 `InClusterKubernetes`，`select_runtime` 选中时返回 `RuntimeChoice::Kubernetes { name: Some(env.name), credential_id: None, namespace: env.k8s_namespace }`。
+2. **统一显式登记（含 `in_cluster_kubernetes`）与顶部引导**：
+   - 取消服务端启动时静默自动插库（`in-cluster`）；`in_cluster_kubernetes`、`kubernetes`、`docker_host` 统一通过「容器集群 → 登记集群」表单显式创建、编辑与删除（沿用统一的引用校验/`force=true` 规则）。
+   - `GET /api/clusters/capabilities` 检测到控制面运行在 K8s 集群内且尚未登记 `in_cluster_kubernetes` 时，界面顶部展示「登记当前宿主集群」快捷按钮，点击后预填 `in_cluster_kubernetes` + `service_account` 打开同一创建弹窗确认提交。
+3. **`select_runtime` 严格显式调度与跨档隔离**：
+   - **严格显式登记**：留空 `build_cluster` 时仅从已登记且启用的默认 `build_runner` 集群中调度，未登记默认集群时直接明确报错（不隐式回退宿主 K8s / 本机 Docker / 宿主机直跑；也不接受未登记的 `"kubernetes"` / `"local_docker"` 魔术名，仅保留 `"host"` 调试用）。
+   - `crates/sunmao-plan/src/lib.rs` 中 `EnvKind` 增加 `InClusterKubernetes`，`select_runtime` 选中时返回 `RuntimeChoice::Kubernetes { name: Some(env.name), credential_id: None, namespace: env.k8s_namespace }`；K8s 构建/Shell 步骤失败后不再静默回退 `LocalDocker`。
    - **修复 `runner.rs` `load_env_image_context`**：
      - 改造 `load_env_image_context` 接收 `tier: Option<&str>`（`"k8s"` 或 `"docker"`）与 `env_name: Option<&str>`；
      - 若 `env_name` 非空则精确按 `name = $1` 查询；
@@ -735,7 +735,7 @@ flowchart LR
 
 | 波次 | 验收标准（含正向与反向拦截校验） |
 | --- | --- |
-| **P0** | 1. **本集群自动纳管与跨档隔离**：在 `node101` 启动后无需手工录入，执行环境页自动出现 `in-cluster`（`in_cluster_kubernetes`），可在线绑定 Harbor 仓、配 `registry_mirrors` 并通过 `SelfSubjectAccessReview` 与镜像预检；同时存在默认 `remote_docker` 时，K8s 构建不会误捞 Docker `image_profile`。<br>2. **工具链与严格 RBAC**：修改 `toolchain_baseline`（如新增 `helm_images` 条目、改 `kaniko_image`）无需重启 Pod 立即生效；未显式授予 `toolchain.*` 的仅 `environment.manage` 用户访问工具链 API 返回 `403 Forbidden`。<br>3. **`[swr]` 清理与托管 Chart**：代码库及部署模板不再包含 `SwrConfig`/`[swr]`；外部 K8s 环境通过 Secret `.tar.gz` 成功部署平台托管 `helm_charts` 且完成后无残留 Secret。 |
+| **P0** | 1. **本集群显式纳管与跨档隔离**：在 `node101` 启动后可在「容器集群」通过统一创建流程（含顶部「登记当前宿主集群」快捷预填）显式登记 `in_cluster_kubernetes`（支持编辑与删除），未登记默认构建集群时触发构建显式报错不隐式回退；可在线绑定 Harbor 仓、配 `registry_mirrors` 并通过 `SelfSubjectAccessReview` 与镜像预检；同时存在默认 `docker_host` 时，K8s 构建不会误捞 Docker `image_profile`。<br>2. **工具链与严格 RBAC**：修改 `toolchain_baseline`（如新增 `helm_images` 条目、改 `kaniko_image`）无需重启 Pod 立即生效；未显式授予 `toolchain.*` 的仅 `cluster.manage` 用户访问工具链 API 返回 `403 Forbidden`。<br>3. **`[swr]` 清理与托管 Chart**：代码库及部署模板不再包含 `SwrConfig`/`[swr]`；外部 K8s 环境通过 Secret `.tar.gz` 成功部署平台托管 `helm_charts` 且完成后无残留 Secret。 |
 | **P1** | 1. **制品仓库资产化**：存量 `registry` 凭据平滑迁移为 `artifact_registries`；可在 `10.40.64.101:30002` 下建多个不同角色凭据的仓库、建匿名公共仓、建 `helm_http` 仓并成功解析 `index.yaml`；未授 `registry.*` 权限用户被 `403` 拦截。<br>2. **代码托管源与三级 Webhook**：登记自建 GitLab 或 Gitee 为 `git_provider` 并配置独立 Webhook Secret，新建项目可通过选源搜索仓库自动建项，Webhook 按 `项目 > git_provider > Nacos` 正确验签；引用中的凭据/仓库/Git 源删除返回 `409`。 |
 | **P2** | 1. **主机资产与 Docker 复用**：登记 2 台主机并完成 SSH + Docker 探测，一键将其中一台纳管为 `docker_host` 集群（`auth_mode = 'ssh_host'`）；通过 `ssh_host_groups` 在 `ssh_deploy` 仅传 `host_group` 按序完成滚动部署。<br>2. **角色隔离与命名空间白名单**：仅勾选 `deploy_target` 的生产集群拒绝用作 `build_cluster`；`deploy` / `helm_deploy` / `health_check` 统一通过 `target_cluster` 部署到不同 K8s 集群，越权命名空间触发白名单拦截。<br>3. **双工作区与 Chart 版本**：分别验证 `object_store`（MinIO/S3）与 `kube_pvc`（RWX）下外部/多节点 K8s 连续执行 `git_clone` → `kaniko_build` → `helm_deploy` 且正常清理与失败保留 GC；`helm_chart_versions` 支持发布多版本、流水线锁定版本部署与回滚。<br>4. **权限迁移与严格校验**：`0022` 迁移后原 `environment.manage` 自动变为 `cluster.manage`，而无 `host.*` 权限用户访问主机管理返回 `403`。 |
 

@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter, Routes, Route } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ConfigProvider, App as AntApp } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
@@ -65,6 +65,7 @@ const App: React.FC = () => {
                     <Route path="/approvals" element={<Approvals />} />
                     <Route path="/templates" element={<Templates />} />
                     <Route path="/clusters" element={<Clusters />} />
+                    <Route path="/environments" element={<Navigate to="/clusters" replace />} />
                     <Route path="/hosts" element={<Hosts />} />
                     <Route path="/registries" element={<Registries />} />
                     <Route path="/git-providers" element={<GitProviders />} />

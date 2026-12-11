@@ -173,6 +173,7 @@ const Clusters: React.FC = () => {
     onSuccess: () => {
       message.success(editing ? '容器集群已更新' : '容器集群已创建');
       queryClient.invalidateQueries({ queryKey: ['clusters'] });
+      queryClient.invalidateQueries({ queryKey: ['cluster-capabilities'] });
       setModalOpen(false);
     },
     onError: (e: Error) => message.error(e.message),
@@ -203,6 +204,7 @@ const Clusters: React.FC = () => {
     onSuccess: () => {
       message.success('容器集群已删除');
       queryClient.invalidateQueries({ queryKey: ['clusters'] });
+      queryClient.invalidateQueries({ queryKey: ['cluster-capabilities'] });
     },
     onError: (e: Error) => message.error(e.message),
   });
@@ -226,6 +228,30 @@ const Clusters: React.FC = () => {
       s3_tls_verify: true,
       enabled: true,
       is_default: false,
+    });
+    setModalOpen(true);
+  };
+
+  const openCreateInCluster = () => {
+    setEditing(null);
+    setDraftResult(null);
+    form.resetFields();
+    form.setFieldsValue({
+      name: 'in-cluster',
+      kind: 'in_cluster_kubernetes',
+      auth_mode: 'service_account',
+      runtime_adapter: 'auto',
+      roles: ['build_runner', 'deploy_target'],
+      env_tag: 'default',
+      workspace_mode: 'local_hostpath',
+      pvc_mode: 'dynamic_per_build',
+      pvc_size: '10Gi',
+      s3_region: 'us-east-1',
+      s3_prefix: 'builds/',
+      s3_force_path_style: true,
+      s3_tls_verify: true,
+      enabled: true,
+      is_default: true,
     });
     setModalOpen(true);
   };
@@ -319,9 +345,16 @@ const Clusters: React.FC = () => {
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
       {caps && (
         <Alert
-          type={caps.kubernetes ? 'info' : 'warning'}
+          type={caps.effective_default === 'none' ? 'warning' : 'info'}
           showIcon
-          message={`宿主调度能力：${caps.default_tier_description}`}
+          message={caps.default_tier_description}
+          action={
+            caps.kubernetes && !caps.has_in_cluster_record && canManage ? (
+              <Button size="small" type="primary" onClick={openCreateInCluster}>
+                登记当前宿主集群
+              </Button>
+            ) : undefined
+          }
         />
       )}
 
@@ -494,7 +527,7 @@ const Clusters: React.FC = () => {
                   {canManage && (
                     <Button size="small" icon={<EditOutlined />} onClick={() => openEdit(r)} />
                   )}
-                  {canManage && r.kind !== 'in_cluster_kubernetes' && (
+                  {canManage && (
                     <Popconfirm
                       title={`确定删除容器集群「${r.name}」？`}
                       onConfirm={() => deleteMut.mutate({ id: r.id })}
@@ -547,10 +580,42 @@ const Clusters: React.FC = () => {
             <Form.Item name="kind" label="集群类型" rules={[{ required: true }]} style={{ flex: 1 }}>
               <Select
                 disabled={editing?.kind === 'in_cluster_kubernetes'}
+                onChange={(val: ClusterKind) => {
+                  setDraftResult(null);
+                  if (val === 'in_cluster_kubernetes') {
+                    form.setFieldsValue({
+                      auth_mode: 'service_account',
+                      runtime_adapter: 'auto',
+                      credential_id: undefined,
+                      ssh_host_id: undefined,
+                      docker_host: undefined,
+                    });
+                  } else if (val === 'kubernetes') {
+                    form.setFieldsValue({
+                      auth_mode: 'kubeconfig',
+                      runtime_adapter: 'auto',
+                      ssh_host_id: undefined,
+                      docker_host: undefined,
+                    });
+                  } else {
+                    form.setFieldsValue({
+                      auth_mode: 'local',
+                      k8s_namespace: undefined,
+                    });
+                  }
+                }}
                 options={[
-                  ...(editing?.kind === 'in_cluster_kubernetes'
-                    ? [{ value: 'in_cluster_kubernetes', label: 'in_cluster_kubernetes（本集群）' }]
-                    : []),
+                  {
+                    value: 'in_cluster_kubernetes',
+                    label: !caps?.kubernetes
+                      ? 'in_cluster_kubernetes（当前非集群内环境，不可用）'
+                      : caps?.has_in_cluster_record && editing?.kind !== 'in_cluster_kubernetes'
+                      ? 'in_cluster_kubernetes（当前宿主 K8s · 已登记）'
+                      : 'in_cluster_kubernetes（当前宿主 K8s · ServiceAccount）',
+                    disabled: !editing
+                      ? !caps?.kubernetes || !!caps?.has_in_cluster_record
+                      : editing.kind !== 'in_cluster_kubernetes',
+                  },
                   { value: 'kubernetes', label: 'kubernetes（外部集群 kubeconfig）' },
                   { value: 'docker_host', label: 'docker_host（Docker / Podman 节点）' },
                 ]}
@@ -635,6 +700,15 @@ const Clusters: React.FC = () => {
                 </Form.Item>
               )}
             </>
+          )}
+
+          {kindWatch === 'in_cluster_kubernetes' && (
+            <Alert
+              type="info"
+              showIcon
+              style={{ marginBottom: 12 }}
+              message="将使用当前 SunMao Pod 挂载的 ServiceAccount 自动认证宿主 Kubernetes 集群，无需选择 Kubeconfig 凭据。"
+            />
           )}
 
           {kindWatch === 'kubernetes' && (

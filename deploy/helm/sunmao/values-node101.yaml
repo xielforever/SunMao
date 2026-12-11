@@ -28,7 +28,7 @@ server:
   image:
     repository: 10.40.64.101:30002/sunmao/sunmao-server
     # 构建推送时按实际镜像 Tag 覆盖
-    tag: v0.3.0
+    tag: v0.3.1
     pullPolicy: IfNotPresent
   resources:
     requests:
@@ -44,7 +44,7 @@ frontend:
   image:
     repository: 10.40.64.101:30002/sunmao/sunmao-frontend
     # 构建推送时按实际镜像 Tag 覆盖
-    tag: v0.3.0
+    tag: v0.3.1
     pullPolicy: IfNotPresent
 
 config:

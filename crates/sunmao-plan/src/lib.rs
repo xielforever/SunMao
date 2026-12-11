@@ -213,56 +213,54 @@ pub fn select_runtime(
                     "container cluster '{name}' does not have 'build_runner' role"
                 ));
             }
+            if env.kind == EnvKind::InClusterKubernetes && !capabilities.kubernetes {
+                return Err(format!(
+                    "container cluster '{name}' (in_cluster_kubernetes) 要求控制面运行在 Kubernetes 集群内"
+                ));
+            }
+            if env.kind == EnvKind::DockerHost
+                && env.auth_mode == DockerAuthMode::Local
+                && !capabilities.local_docker
+            {
+                return Err(format!(
+                    "container cluster '{name}' (local docker) 未检测到可用本机 Docker"
+                ));
+            }
             return runtime_from_registered(env);
         }
         return match name {
-            "kubernetes" | "cluster" if capabilities.kubernetes => Ok(RuntimeChoice::Kubernetes {
-                name: None,
-                credential_id: None,
-                namespace: None,
-            }),
             "host" => Ok(RuntimeChoice::Host),
-            "local" | "local_docker" if capabilities.local_docker => Ok(RuntimeChoice::LocalDocker),
-            _ => Err(format!("container cluster '{name}' not found")),
+            _ => Err(format!(
+                "container cluster '{name}' not found — 请先前往「基础设施 → 容器集群」完成登记"
+            )),
         };
     }
 
-    if capabilities.kubernetes {
-        if let Some(default_k8s) = environments
-            .iter()
-            .find(|env| env.enabled && env.is_default && env.is_k8s() && env.has_role("build_runner"))
-        {
-            return runtime_from_registered(default_k8s);
+    if let Some(default_k8s) = environments
+        .iter()
+        .find(|env| env.enabled && env.is_default && env.is_k8s() && env.has_role("build_runner"))
+    {
+        if default_k8s.kind == EnvKind::InClusterKubernetes && !capabilities.kubernetes {
+            return Err(format!(
+                "默认构建集群 '{}' (in_cluster_kubernetes) 要求控制面运行在 Kubernetes 集群内",
+                default_k8s.name
+            ));
         }
-        if let Some(in_cluster) = environments.iter().find(|env| {
-            env.enabled && env.kind == EnvKind::InClusterKubernetes && env.has_role("build_runner")
-        }) {
-            return runtime_from_registered(in_cluster);
-        }
-        return Ok(RuntimeChoice::Kubernetes {
-            name: None,
-            credential_id: None,
-            namespace: None,
-        });
-    }
-    if let Some(default_k8s) = environments.iter().find(|env| {
-        env.enabled
-            && env.is_default
-            && env.kind == EnvKind::Kubernetes
-            && env.has_role("build_runner")
-    }) {
         return runtime_from_registered(default_k8s);
     }
     if let Some(default_docker) = environments
         .iter()
         .find(|env| env.enabled && env.is_default && !env.is_k8s() && env.has_role("build_runner"))
     {
+        if default_docker.auth_mode == DockerAuthMode::Local && !capabilities.local_docker {
+            return Err(format!(
+                "默认构建集群 '{}' (local docker) 未检测到可用本机 Docker",
+                default_docker.name
+            ));
+        }
         return runtime_from_registered(default_docker);
     }
-    if capabilities.local_docker {
-        return Ok(RuntimeChoice::LocalDocker);
-    }
-    Ok(RuntimeChoice::Host)
+    Err("未配置默认构建集群：请先前往「基础设施 → 容器集群」登记集群，并勾选 build_runner 角色且设为默认构建集群".to_string())
 }
 
 fn runtime_from_registered(env: &ExecutionEnvironment) -> Result<RuntimeChoice, String> {
@@ -870,6 +868,25 @@ mod tests {
         }
     }
 
+    fn in_cluster(name: &str, default: bool) -> ExecutionEnvironment {
+        ExecutionEnvironment {
+            name: name.to_string(),
+            kind: EnvKind::InClusterKubernetes,
+            docker_host: None,
+            auth_mode: DockerAuthMode::None,
+            runtime_adapter: RuntimeAdapter::Auto,
+            recommended_adapter: None,
+            credential_id: None,
+            ssh_host_id: None,
+            k8s_namespace: Some("sunmao".to_string()),
+            roles: vec!["build_runner".to_string(), "deploy_target".to_string()],
+            allowed_namespaces: Vec::new(),
+            workspace_mode: "local_hostpath".to_string(),
+            enabled: true,
+            is_default: default,
+        }
+    }
+
     fn caps(kubernetes: bool, local_docker: bool) -> DeploymentCapabilities {
         DeploymentCapabilities {
             kubernetes,
@@ -882,17 +899,27 @@ mod tests {
     }
 
     #[test]
-    fn cluster_wins_when_both_exist_and_unnamed() {
-        let envs = vec![local("lab", true), remote("edge")];
+    fn unnamed_fails_without_registered_default() {
+        assert!(select_runtime(None, &[], caps(true, true)).is_err());
+        assert!(select_runtime(None, &[], caps(false, true)).is_err());
+        assert!(select_runtime(None, &[], caps(false, false)).is_err());
+        let non_default = vec![in_cluster("in-cluster", false), local("lab", false)];
+        assert!(select_runtime(None, &non_default, caps(true, true)).is_err());
+    }
+
+    #[test]
+    fn registered_in_cluster_wins_over_default_docker() {
+        let envs = vec![local("lab", true), in_cluster("in-cluster", true), remote("edge")];
         let choice = select_runtime(None, &envs, caps(true, true)).unwrap();
         assert_eq!(
             choice,
             RuntimeChoice::Kubernetes {
-                name: None,
+                name: Some("in-cluster".to_string()),
                 credential_id: None,
-                namespace: None,
+                namespace: Some("sunmao".to_string()),
             }
         );
+        assert!(select_runtime(None, &envs[..2], caps(false, true)).is_err());
     }
 
     #[test]
@@ -918,15 +945,21 @@ mod tests {
     }
 
     #[test]
-    fn only_docker_uses_local_docker() {
-        let choice = select_runtime(None, &[], caps(false, true)).unwrap();
+    fn registered_local_docker_works_when_default() {
+        let envs = vec![local("local-docker", true)];
+        let choice = select_runtime(None, &envs, caps(false, true)).unwrap();
         assert_eq!(choice, RuntimeChoice::LocalDocker);
+        assert!(select_runtime(None, &envs, caps(false, false)).is_err());
     }
 
     #[test]
-    fn host_install_uses_host() {
-        let choice = select_runtime(None, &[], caps(false, false)).unwrap();
-        assert_eq!(choice, RuntimeChoice::Host);
+    fn explicit_host_works_while_unregistered_magic_names_fail() {
+        assert_eq!(
+            select_runtime(Some("host"), &[], caps(false, false)).unwrap(),
+            RuntimeChoice::Host
+        );
+        assert!(select_runtime(Some("kubernetes"), &[], caps(true, true)).is_err());
+        assert!(select_runtime(Some("local_docker"), &[], caps(false, true)).is_err());
     }
 
     #[test]
